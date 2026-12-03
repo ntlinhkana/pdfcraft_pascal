@@ -48,7 +48,7 @@ function CombineFilesDialog(Owner: TForm; const Theme: TChromeTheme; PickFiles: 
 function CommandPalette(Owner: TForm; const Items: TPaletteItems; const Theme: TChromeTheme;
   Dark: Boolean; TopOffset: Integer; out Choice: Integer): Boolean;
 function PropertiesDialog(Owner: TForm; Info: TJSONObject; Editable: Boolean;
-  out Changes: TJSONObject): Boolean;
+  out Changes: TJSONObject; SecurityTab: Boolean = False): Boolean;
 function FormFieldPropertiesDialog(Owner: TForm; const FieldInfo: TFormField;
   Info: TJSONObject; out Changes: TJSONObject): Boolean;
 
@@ -1338,7 +1338,7 @@ begin
 end;
 
 function PropertiesDialog(Owner: TForm; Info: TJSONObject; Editable: Boolean;
-  out Changes: TJSONObject): Boolean;
+  out Changes: TJSONObject; SecurityTab: Boolean): Boolean;
 const
   Labels: array[0..5] of string = ('&Title', '&Author', '&Subject', '&Keywords', '&Creator', '&Producer');
   Keys: array[0..5] of string = ('title', 'author', 'subject', 'keywords', 'creator', 'producer');
@@ -1515,8 +1515,16 @@ begin
     AddLabel(Form, Advanced, UTF8String('Linearized  ·  ') + YesNo(Info.Get('linearized', False)), 14, 211, nil);
     AddButton(Form, 'Close', 16, mrCancel);
     if Editable then AddButton(Form, 'Apply', 126, mrOk);
-    Pages.ActivePage := Description;
-    Form.ActiveControl := Edits[0];
+    if SecurityTab then
+    begin
+      Pages.ActivePage := Security;
+      Form.ActiveControl := Pages;
+    end
+    else
+    begin
+      Pages.ActivePage := Description;
+      Form.ActiveControl := Edits[0];
+    end;
     repeat
       Result := Form.ShowModal = mrOk;
       if not Result then Exit;

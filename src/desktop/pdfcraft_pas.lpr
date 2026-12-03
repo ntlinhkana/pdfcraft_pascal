@@ -33,6 +33,7 @@ begin
   {$ifdef PAS_PORT_HEAP}
   SetHeapTraceOutput(AppDataFolder + '\heap-' + IntToStr(GetCurrentProcessId) + '.log');
   {$endif}
+  Application.Scaled := True;
   Application.Initialize;
   Application.Title := 'PdfCraft-Pas';
   try

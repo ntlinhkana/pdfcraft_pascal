@@ -6,7 +6,7 @@ interface
 
 uses Classes, SysUtils, Types, Controls, Graphics, Forms, StdCtrls, ExtCtrls,
   ComCtrls, Dialogs, Menus, ActnList, LCLType, LMessages, fpjson, pcbase, pcdocument, pcsession,
-  pccommands, pccontrol, pcview, pcgrid, pcdialogs, pcsettings, pcedits, pcchrome, pcreviewpanel, pcfind;
+  pccommands, pccontrol, pcview, pcgrid, pcdialogs, pcsettings, pcedits, pcchrome, pcbookmarktree, pcreviewpanel, pcfind;
 
 type
   TDesktopAction = (daOpen, daNew, daSave, daSaveAs, daClose, daReopen, daReveal,
@@ -30,7 +30,7 @@ type
     daCommentLock, daCommentHistory, daCommentImport, daCommentExport, daCommentExportSelected,
     daCommentAuthor, daFillInitials, daFillText, daFillDate, daFillCheck, daFillCross,
     daFillDot, daFillLine, daFillLock, daFillPreferences, daFillMove, daPrintArea, daPreviousView,
-    daNextView, daEnhanceScan, daScrollSpeed, daA11yAlt, daFindReplace);
+    daNextView, daEnhanceScan, daScrollSpeed, daA11yAlt, daFindReplace, daShortcuts, daSecurityInfo);
   TToolMode = (tmAll, tmRead, tmEdit, tmConvert, tmSign);
   TInspectorSection = (isPages, isBookmarks, isComments, isFields, isLayers, isAttachments);
 
@@ -70,6 +70,10 @@ type
     FActionList: TActionList;
     FMenu: TPopupMenu;
     FTabPopup: TPopupMenu;
+    FMenuGroups: array of TPopupMenu;
+    FMenuButtons: array of TChromeButton;
+    FCompactMenu: TChromeButton;
+    FCaptionButtons: array[0..2] of TChromeButton;
     FLayoutMenu, FPageMenu, FArtworkMenu, FReviewMenu: TPopupMenu;
     FHeader, FBar, FFindBar, FReplaceBar, FOrganizerBar, FBody, FTools, FInspector: TPanel;
     FStatusBand, FInspectorRail, FInspectorPages, FInspectorHeader, FRailNavigation: TPanel;
@@ -80,6 +84,7 @@ type
     FStatus, FFormNotice, FHomeHint, FStartHint: TLabel;
     FTabs: TDocumentStrip;
     FThemeButton, FHomeButton, FPaletteButton, FInfoButton, FSaveButton, FSaveAsButton, FPrintButton: TChromeButton;
+    FSecurityButton, FUnlockButton, FNoticeIcon: TChromeButton;
     FHighlightButton, FSelectButton, FHandButton, FToolsBack: TChromeButton;
     FFindCaseButton, FFindWordButton, FReplaceOne, FReplaceAll: TChromeButton;
     FHomeCards: array[0..5] of TChromeButton;
@@ -93,7 +98,9 @@ type
     FViewer: TPageView;
     FGrid, FThumbs: TPageGrid;
     FInspectorActive, FPageTab, FOutlineTab, FCommentTab, FFormTab, FLayerTab, FAttachmentTab: TPanel;
-    FBookmarkTree: TTreeView;
+    FBookmarkTree: TBookmarkTree;
+    FBuildingBookmarks, FBookmarksCurrent, FInspectorChosen: Boolean;
+    FOutlineSession, FOutlineQuery: string;
     FCommentList: TReviewList;
     FCommentScan: TCommentScan;
     FCommentStamp: string;
@@ -124,6 +131,8 @@ type
     procedure ChangeVisibility;
     procedure ResizeCommands(Sender: TObject);
     procedure ShowMenu(Sender: TObject);
+    procedure ShowShortcuts(Sender: TObject);
+    procedure CaptionCommand(Sender: TObject);
     procedure ShowPageLayouts(Sender: TObject);
     procedure OpenFromTab(Sender: TObject);
     procedure CloseFromTab(Sender: TObject; Index: Integer);
@@ -196,6 +205,7 @@ type
     procedure StepMatch(Delta: Integer);
     procedure OutlineChanged(Sender: TObject);
     procedure OpenBookmark(Sender: TObject);
+    procedure BookmarkExpansion(Sender: TObject; Node: TTreeNode);
     procedure EditFieldEvent(Sender: TObject);
     procedure ToggleLayerEvent(Sender: TObject);
     procedure AttachmentEvent(Sender: TObject);
@@ -263,6 +273,7 @@ type
     procedure ControlPointer(const Method: string; Params: TJSONObject);
     procedure ControlKey(Params: TJSONObject);
   protected
+    procedure CreateParams(var Params: TCreateParams); override;
     procedure CreateWnd; override;
     procedure KeyDown(var Key: Word; Shift: TShiftState); override;
   public
@@ -278,8 +289,8 @@ function ParseLayout(const Value: string): TViewLayout;
 
 implementation
 
-uses Windows, Math, StrUtils, Clipbrd, ShellApi, LCLIntf, Base64, pcpages, pcocr, pcocrview,
-  pcprinting, pcextradialogs, pcforms, pcicons, pcgeometry, pcredactview, pcinitialview, pcprintview, pcsource,
+uses Windows, Math, StrUtils, LCLProc, Registry, Clipbrd, ShellApi, LCLIntf, Base64, pcpages, pcocr, pcocrview,
+  pcwindowframe, pcprinting, pcextradialogs, pcforms, pcicons, pcgeometry, pcredactview, pcinitialview, pcprintview, pcsource,
   pcfillmarks, pcfilldialog, pcscanclean, pcscancleanview, pcmpedittext;
 
 type
@@ -317,7 +328,8 @@ const
     'Import comments…', 'Export comments…', 'Export selected comments…', 'Comment author…',
     'Place initials…', 'Type form text…', 'Place date', 'Place checkmark', 'Place cross', 'Place dot',
     'Place line', 'Lock Fill & Sign items', 'Fill & Sign settings…', 'Move or resize placed item…', 'Print selected area',
-    'Previous view', 'Next view', 'Enhance scanned file…', 'Scroll speed…', 'Add alternate text…', 'Find and replace');
+    'Previous view', 'Next view', 'Enhance scanned file…', 'Scroll speed…', 'Add alternate text…', 'Find and replace',
+    'Keyboard shortcuts…', 'Security settings');
 
   HomeTools: array[0..18] of TDesktopAction = (
     daExportText, daTypedSignature, daEditContent, daNew, daCombine, daOrganize,
@@ -340,14 +352,14 @@ const
     daFormCreate, daFormImport, daFormExport);
   ModeLabels: array[TToolMode] of string = ('All tools', 'Read', 'Edit', 'Convert', 'E-Sign');
   ModeStarts: array[TToolMode] of Integer = (111, 200, 261, 312, 397);
-  ModeWidths: array[TToolMode] of Integer = (90, 57, 54, 81, 75);
+  ModeWidths: array[TToolMode] of Integer = (78, 57, 52, 72, 62);
   SectionLabels: array[TInspectorSection] of string = ('Pages', 'Bookmarks', 'Comments',
     'Fields', 'Layers', 'Attachments');
   SectionGlyphs: array[TInspectorSection] of Word = (IconPages, IconBookmark, IconComment,
     IconField, IconLayer, IconAttachment);
 
-  FirstToolsWidth = 300;
-  FirstInspectorWidth = 365;
+  FirstToolsWidth = 272;
+  FirstInspectorWidth = 340;
   HomeCards: array[0..5] of TDesktopAction = (daOrganize, daNote, daFormCreate, daEditContent, daProtect, daOpen);
   HomeCardDetails: array[0..5] of string = ('Page grid · Rotate · Extract',
     'Notes · Highlight text · Ink', 'Create fields · Fill forms',
@@ -381,7 +393,7 @@ const
     'comment.author', 'sign.fill.initials', 'sign.fill.text', 'sign.fill.date', 'sign.fill.check',
     'sign.fill.cross', 'sign.fill.dot', 'sign.fill.line', 'sign.fill.lock', 'sign.fill.preferences', 'sign.fill.move',
     'doc.print-area', 'view.previous_view', 'view.next_view', 'ocr.enhance', 'view.scroll_speed', 'a11y.alt_text',
-    'edit.replace');
+    'edit.replace', 'help.shortcuts', 'doc.security-settings');
   LayoutNames: array[TViewLayout] of string = ('continuous', 'single', 'two-up', 'two-up-continuous',
     'two-up-cover', 'two-up-continuous-cover');
   ScrollSpeedNames: array[TScrollSpeed] of string = ('Slow', 'Normal', 'Fast');
@@ -474,12 +486,12 @@ begin
   Name := 'PdfCraftPasWindow';
   Caption := 'PdfCraft-Pas';
   Font.Name := WorkbenchFontName;
-  Font.Height := -15;
+  Font.Height := -14;
   KeyPreview := True;
-  Width := EnsureRange(Screen.WorkAreaWidth - 40, 820, 1600);
-  Height := EnsureRange(Screen.WorkAreaHeight - 40, 625, 1000);
+  Width := EnsureRange(MulDiv(Screen.WorkAreaWidth, 96, Screen.PixelsPerInch) - 40, 820, 1440);
+  Height := EnsureRange(MulDiv(Screen.WorkAreaHeight, 96, Screen.PixelsPerInch) - 40, 520, 920);
   Constraints.MinWidth := 820;
-  Constraints.MinHeight := 625;
+  Constraints.MinHeight := 520;
   Position := poScreenCenter;
   AllowDropFiles := True;
   OnDropFiles := @DropFiles;
@@ -491,7 +503,16 @@ begin
   FSettings := TDesktopSettings.Create;
   FToolsShown := FSettings.Data.Get('tools_open', True);
   FInspectorShown := FSettings.Data.Get('inspector_open', True);
-  FDark := FSettings.Data.Get('dark', False);
+  if FSettings.Data.Find('dark') <> nil then FDark := FSettings.Data.Booleans['dark']
+  else
+    with TRegistry.Create(KEY_READ) do
+    try
+      RootKey := HKEY_CURRENT_USER;
+      FDark := OpenKeyReadOnly('Software\Microsoft\Windows\CurrentVersion\Themes\Personalize') and
+        ValueExists('AppsUseLightTheme') and (ReadInteger('AppsUseLightTheme') = 0);
+    finally
+      Free;
+    end;
   FDefaultLayout := TViewLayout(EnsureRange(FSettings.Data.Get('layout', 0), 0, Ord(High(TViewLayout))));
   FFindAt := -1;
   FToolGroup := -1;
@@ -532,9 +553,16 @@ begin
   inherited Destroy;
 end;
 
+procedure TMainWindow.CreateParams(var Params: TCreateParams);
+begin
+  inherited CreateParams(Params);
+  if BorderStyle = bsSizeable then Params.Style := Params.Style and not WS_CAPTION;
+end;
+
 procedure TMainWindow.CreateWnd;
 begin
   inherited CreateWnd;
+  IntegrateCaption(Self);
   if FFindWorker <> nil then FFindWorker.NotifyWindow(Handle);
 end;
 
@@ -547,19 +575,35 @@ end;
 procedure TMainWindow.BuildActions;
 var
   CommandAction, A: TDesktopAction;
-  Main: TMenuItem;
-  procedure Put(const TabName: string; const Items: array of TDesktopAction);
-  var
-    A: TDesktopAction;
-    Node: TMenuItem;
+  FileGroup, EditGroup, Group, Sub: TMenuItem;
+  I: Integer;
+
+  function NewGroup(const Title: string): TMenuItem;
   begin
-    Main := MakeMenuItem(FMenu, FMenu.Items, TabName);
-    for A in Items do
+    Result := MakeMenuItem(FMenu, FMenu.Items, Title);
+  end;
+
+  procedure Put(Parent: TMenuItem; const Items: array of TDesktopAction);
+  var
+    Item: TDesktopAction;
+  begin
+    for Item in Items do MakeMenuItem(FMenu, Parent, '').Action := FActions[Item];
+  end;
+
+  procedure CopyItems(Source, Dest: TMenuItem; Popup: TPopupMenu);
+  var
+    I: Integer;
+    CopyItem: TMenuItem;
+  begin
+    for I := 0 to Source.Count - 1 do
     begin
-      Node := MakeMenuItem(FMenu, Main, '');
-      Node.Action := FActions[A];
+      CopyItem := MakeMenuItem(Popup, Dest, Source[I].Caption);
+      CopyItem.Action := Source[I].Action;
+      CopyItem.OnClick := Source[I].OnClick;
+      if Source[I].Count > 0 then CopyItems(Source[I], CopyItem, Popup);
     end;
   end;
+
   procedure Key(A: TDesktopAction; Code: Word; Shift: TShiftState);
   begin
     FActions[A].ShortCut := ShortCut(Code, Shift);
@@ -596,29 +640,46 @@ begin
   Key(daPreviousView, VK_OEM_4, [ssCtrl]);
   Key(daNextView, VK_OEM_6, [ssCtrl]);
   FMenu := TPopupMenu.Create(Self);
-  Put('&File', [daOpen, daNew, daFromText, daFromImage, daFromClipboard, daSave, daSaveAs,
+  FileGroup := NewGroup('&File');
+  Put(FileGroup, [daOpen, daCombine, daCompare, daNew, daFromText, daFromImage, daFromClipboard, daSave, daSaveAs,
     daClose, daCloseAll, daReopen, daReveal, daRenameTab, daReloadFile, daRevisions,
     daProperties, daPrint, daPrintArea, daQuit]);
-  Put('&Edit', [daUndo, daRedo, daCopy, daFind, daFindReplace, daFindNext, daFindPrevious, daPalette,
+  EditGroup := NewGroup('&Edit');
+  Put(EditGroup, [daUndo, daRedo, daCopy, daFind, daFindReplace, daFindNext, daFindPrevious, daPalette,
     daEditContent, daChooseArtwork, daAddText, daEditText, daAddImage, daAddLink, daDecorate]);
-  Put('&View', [daContinuous, daSingle, daTwoUp, daTwoUpContinuous, daTwoUpCover, daTwoUpContinuousCover,
+  Group := NewGroup('&View');
+  Put(Group, [daContinuous, daSingle, daTwoUp, daTwoUpContinuous, daTwoUpCover, daTwoUpContinuousCover,
     daFitPage, daFitWidth, daFitHeight, daZoomIn, daZoomOut,
     daViewRotate, daPrevious, daNext, daPreviousView, daNextView, daRead, daAccessibleText, daFull, daDark,
     daScrollSpeed, daTools, daInspector]);
-  Put('&Pages', [daOrganize, daRotatePages, daDeletePages, daMoveEarlier, daMoveLater,
+  Sub := MakeMenuItem(FMenu, EditGroup, '&Pages');
+  Put(Sub, [daOrganize, daRotatePages, daDeletePages, daMoveEarlier, daMoveLater,
     daDuplicatePages, daReversePages, daReplacePages, daInsertBlank, daInsertPdf,
     daCombine, daExtract, daSplit, daPageLabel, daCrop,
     daAddBookmark, daEditBookmark, daDeleteBookmark]);
-  Put('&Review', [daSelect, daHand, daNote, daHighlight, daUnderline, daStrikeout, daSquare,
+  Sub := MakeMenuItem(FMenu, EditGroup, '&Review');
+  Put(Sub, [daSelect, daHand, daNote, daHighlight, daUnderline, daStrikeout, daSquare,
     daCircle, daLine, daInk, daTextBox, daReply, daEditComment, daDeleteComment, daFlatten,
     daCommentStatus, daCommentCheck, daCommentLock, daCommentHistory, daCommentImport, daCommentExport,
     daCommentExportSelected, daCommentAuthor]);
-  Put('&Sign', SignTools);
-  Put('&Document', [daProtect, daUnlock, daUnprotect, daEditForm, daClearForm,
+  Put(NewGroup('&Sign'), SignTools);
+  Sub := MakeMenuItem(FMenu, FileGroup, '&Document');
+  Put(Sub, [daProtect, daUnlock, daUnprotect, daEditForm, daClearForm,
     daFormCreate, daFormImport, daFormExport, daLayer,
     daAttachment, daOpenAttachment, daAddAttachment, daDeleteAttachment,
     daLanguage, daA11y, daA11yAlt, daSanitize, daReduce, daCompare, daExportPng, daExportText]);
-  Put('&Scan', [daOcr, daOcrFolder, daEnhanceScan]);
+  Sub := MakeMenuItem(FMenu, FileGroup, '&Scan');
+  Put(Sub, [daOcr, daOcrFolder, daEnhanceScan]);
+  Group := NewGroup('&Window');
+  Put(Group, [daReopen, daClose, daCloseAll, daReveal, daTools, daInspector, daFull]);
+  Group := NewGroup('&Help');
+  Put(Group, [daShortcuts, daPalette]);
+  SetLength(FMenuGroups, FMenu.Items.Count);
+  for I := 0 to High(FMenuGroups) do
+  begin
+    FMenuGroups[I] := TPopupMenu.Create(Self);
+    CopyItems(FMenu.Items[I], FMenuGroups[I].Items, FMenuGroups[I]);
+  end;
   FTabPopup := TPopupMenu.Create(Self);
   MakeMenuItem(FTabPopup, FTabPopup.Items, 'Close tab').OnClick := @ClosePopup;
   MakeMenuItem(FTabPopup, FTabPopup.Items, '').Action := FActions[daReopen];
@@ -646,6 +707,27 @@ var
   Section: TInspectorSection;
   X, I: Integer;
 
+  procedure AddCaptionButton(Index: Integer; const Title, Symbol: string);
+  var
+    B: TChromeButton;
+  begin
+    B := TCaptionButton.Create(Self);
+    B.Parent := FHeader;
+    B.Caption := Symbol;
+    B.Width := 46;
+    B.OnClick := @CaptionCommand;
+    if Index = 1 then B.Name := 'MaximizeButton';
+    B.AccessibleName := Title;
+    B.Hint := Title;
+    B.ShowHint := True;
+    B.Tag := Index;
+    B.Align := alRight;
+    B.Left := 0;
+    B.Font.Name := 'Segoe MDL2 Assets';
+    B.Font.Height := -12;
+    FCaptionButtons[Index] := B;
+  end;
+
   function ActionButton(Parent: TWinControl; A: TDesktopAction; W: Integer;
     const ShortName: string = ''; Glyph: Word = 0; IconOnly: Boolean = False): TChromeButton;
   begin
@@ -659,6 +741,16 @@ var
     Result.Hint := ActionLabels[A];
     Result.ShowHint := True;
     Inc(X, W + 3);
+  end;
+
+  function PanelWidth(const Key: string; DefaultWidth, Minimum, Maximum: Integer): Integer;
+  var
+    Saved: Integer;
+  begin
+    Saved := FSettings.Data.Get(Key, 0);
+    if Saved > 0 then
+      DefaultWidth := MulDiv(Saved, 96, Max(1, FSettings.Data.Get('panel_ppi', Screen.PixelsPerInch)));
+    Result := EnsureRange(DefaultWidth, Minimum, Maximum);
   end;
 
   function InspectorPage(const Title: string): TPanel;
@@ -717,14 +809,24 @@ begin
     FStatus.Font.Height := -12;
     FStatus.AccessibleName := 'Document status';
 
-    FHeader := AddPanel(Self, Self, alTop, 43);
+    FHeader := TCaptionBand.Create(Self);
+    FHeader.Parent := Self;
+    FHeader.Caption := '';
+    FHeader.BevelOuter := bvNone;
+    FHeader.ParentBackground := False;
+    FHeader.Align := alTop;
+    FHeader.Height := 38;
     FHeader.Top := 0;
     FHomeButton := ButtonAt(Self, FHeader, 'Home', 5, 4, 38, @ShowHome, IconHome, True);
     FHomeButton.Align := alLeft;
     FHomeButton.BorderSpacing.Around := 4;
-    X := FHeader.Width - 43;
+    AddCaptionButton(0, 'Minimize window', UTF8String(''));
+    AddCaptionButton(1, 'Maximize or restore window', UTF8String(''));
+    AddCaptionButton(2, 'Close window', UTF8String(''));
+    X := 0;
     FThemeButton := ActionButton(FHeader, daDark, 38, '', IconMoon, True);
     FThemeButton.Align := alRight;
+    FThemeButton.Left := 0;
     FThemeButton.BorderSpacing.Around := 4;
     FTabs := TDocumentStrip.Create(Self);
     FTabs.Parent := FHeader;
@@ -734,16 +836,24 @@ begin
     FTabs.OnOpen := @OpenFromTab;
     FTabs.OnClose := @CloseFromTab;
 
-    FBar := AddPanel(Self, Self, alTop, 52);
+    FBar := AddPanel(Self, Self, alTop, 42);
     FBar.Top := 44;
-    Button := ButtonAt(Self, FBar, 'Menu', 8, 8, 92, @ShowMenu, IconPanel);
+    FCompactMenu := ButtonAt(Self, FBar, 'Menu', 4, 4, 80, @ShowMenu, IconPanel);
+    SetLength(FMenuButtons, Length(FMenuGroups));
+    for I := 0 to High(FMenuGroups) do
+    begin
+      Button := ButtonAt(Self, FBar, StripHotkey(FMenu.Items[I].Caption), 0, 2, 55, @ShowMenu);
+      Button.Tag := I;
+      Button.AccessibleRole := larMenuItem;
+      FMenuButtons[I] := Button;
+    end;
     FBarSeparator := AddPanel(Self, FBar, alNone, 1);
     FBarSeparator.SetBounds(102, 14, 1, 24);
     for Mode := Low(TToolMode) to High(TToolMode) do
     begin
       FModeButtons[Mode] := ButtonAt(Self, FBar, ModeLabels[Mode], ModeStarts[Mode], 4,
         ModeWidths[Mode], @ChooseMode);
-      FModeButtons[Mode].Height := 46;
+      FModeButtons[Mode].Height := 38;
       FModeButtons[Mode].Style := cbMode;
       FModeButtons[Mode].Tag := Ord(Mode);
     end;
@@ -795,8 +905,7 @@ begin
     FReplaceAll.Style := cbOutline;
 
     FBody := AddPanel(Self, Self, alClient, 0);
-    FTools := AddPanel(Self, FBody, alLeft, EnsureRange(FSettings.Data.Get('tools_width',
-      Round(FirstToolsWidth * Min(ClientWidth, 1600) / 1600)), 150, 460));
+    FTools := AddPanel(Self, FBody, alLeft, PanelWidth('tools_width', FirstToolsWidth, 150, 460));
     FTools.Constraints.MinWidth := 150;
     FTools.Constraints.MaxWidth := 460;
     FTools.Left := 0;
@@ -813,7 +922,7 @@ begin
     Button.BorderSpacing.Around := 7;
     FToolList := AddList(Self, FTools, 'Tools');
     FToolList.Style := lbOwnerDrawFixed;
-    FToolList.ItemHeight := 44;
+    FToolList.ItemHeight := 30;
     FToolList.OnDrawItem := @PaintTool;
     FToolList.OnMouseUp := @ToolMouseUp;
     FToolList.OnKeyDown := @PageKey;
@@ -872,9 +981,8 @@ begin
     RailAction(daZoomIn, 254, IconZoomIn);
     RailAction(daZoomOut, 291, IconZoomOut);
 
-    FInspector := AddPanel(Self, FBody, alRight, EnsureRange(FSettings.Data.Get('inspector_width',
-      Round(FirstInspectorWidth * Min(ClientWidth, 1600) / 1600)), 225, 520));
-    FInspector.Constraints.MinWidth := 225;
+    FInspector := AddPanel(Self, FBody, alRight, PanelWidth('inspector_width', FirstInspectorWidth, 180, 520));
+    FInspector.Constraints.MinWidth := 180;
     FInspector.Constraints.MaxWidth := 520;
     FInspector.Left := FInspectorRail.Left - FInspector.Width;
     FInspectorSplit := TSplitter.Create(Self);
@@ -882,7 +990,7 @@ begin
     FInspectorSplit.Left := FInspector.Left - 4;
     FInspectorSplit.Align := alRight;
     FInspectorSplit.Width := 2;
-    FInspectorSplit.MinSize := 225;
+    FInspectorSplit.MinSize := 180;
     FInspectorSplit.AccessibleName := 'Resize inspector panel';
     FInspectorHeader := AddPanel(Self, FInspector, alTop, 46);
     FInspectorTitle := AddLabel(Self, FInspectorHeader, 'Pages', 15, 13, True);
@@ -915,16 +1023,20 @@ begin
     FOutlineFind.Align := alTop;
     FOutlineFind.BorderSpacing.Around := 10;
     FOutlineFind.TextHint := 'Search bookmarks';
+    FOutlineFind.BorderSpacing.Bottom := 6;
     FOutlineFind.AccessibleName := 'Search bookmarks';
     FOutlineFind.OnChange := @OutlineChanged;
     FOutlineFind.OnKeyDown := @FindKey;
-    FBookmarkTree := TTreeView.Create(Self);
+    FBookmarkTree := TBookmarkTree.Create(Self);
     FBookmarkTree.Parent := FOutlineTab;
     FBookmarkTree.Align := alClient;
     FBookmarkTree.ReadOnly := True;
     FBookmarkTree.BorderStyle := bsNone;
     FBookmarkTree.AccessibleName := 'Document bookmarks';
-    FBookmarkTree.OnDblClick := @OpenBookmark;
+    FBookmarkTree.OnActivateRow := @OpenBookmark;
+    FBookmarkTree.AccessibleRole := larTreeView;
+    FBookmarkTree.OnExpanded := @BookmarkExpansion;
+    FBookmarkTree.OnCollapsed := @BookmarkExpansion;
     FBookmarkTree.OnKeyDown := @PageKey;
 
     FCommentTab := InspectorPage('Comments');
@@ -979,13 +1091,23 @@ begin
     FReader := AddPanel(Self, FBody, alClient, 0);
     FFormBand := AddPanel(Self, FReader, alTop, 47);
     FFormBand.Top := 0;
-    Button := ButtonAt(Self, FFormBand, 'Form fields', 12, 5, 28, @ToggleFieldHighlight, IconField, True);
-    FFormNotice := AddLabel(Self, FFormBand, '', 44, 10);
-    Button := ButtonAt(Self, FFormBand, 'Dismiss form notice', 145, 6, 30, @DismissFormNotice, IconClose, True);
+    FNoticeIcon := ButtonAt(Self, FFormBand, 'Form fields', 6, 1, 27, @ToggleFieldHighlight, IconField, True);
+    FFormNotice := AddLabel(Self, FFormBand, '', 37, 8);
+    FFormNotice.AutoSize := False;
+    FFormNotice.WordWrap := True;
+    FFormNotice.Anchors := [akLeft, akTop, akRight];
+    FFormNotice.Width := Max(50, FFormBand.ClientWidth - 80);
+    FFormNotice.Height := 38;
+    X := 10;
+    FUnlockButton := ActionButton(FFormBand, daUnlock, 84, 'Unlock…');
+    FUnlockButton.Style := cbOutline;
+    FSecurityButton := ActionButton(FFormBand, daSecurityInfo, 140);
+    FSecurityButton.Style := cbOutline;
+    Button := ButtonAt(Self, FFormBand, 'Dismiss document notice', 145, 6, 30, @DismissFormNotice, IconClose, True);
     Button.Align := alRight;
     Button.BorderSpacing.Around := 6;
     FHighlightButton := ButtonAt(Self, FFormBand, 'Highlight fields', 0, 6, 130, @ToggleFieldHighlight);
-    FHighlightButton.Align := alRight;
+    FHighlightButton.Left := X;
     FHighlightButton.Style := cbPill;
     FHighlightButton.BorderSpacing.Around := 7;
     FFormBand.Visible := False;
@@ -1123,43 +1245,68 @@ end;
 
 procedure TMainWindow.ResizeCommands(Sender: TObject);
 var
-  AfterSave: Integer;
+  I, X, Tray, SearchWidth, MenuWidth: Integer;
+  Mode: TToolMode;
+  Wide: Boolean;
 begin
-  if FPrintButton = nil then Exit;
-  if FBar.ClientWidth < 1000 then
+  if (FPrintButton = nil) or (Length(FMenuButtons) = 0) then Exit;
+  X := Scale96ToForm(4);
+  MenuWidth := 0;
+  Canvas.Font.Assign(Font);
+  for I := 0 to High(FMenuButtons) do
+  begin
+    FMenuButtons[I].Width := Canvas.TextWidth(FMenuButtons[I].Caption) + Scale96ToForm(18);
+    Inc(MenuWidth, FMenuButtons[I].Width);
+  end;
+  Wide := FBar.ClientWidth >= MenuWidth + Scale96ToForm(530);
+  FCompactMenu.Visible := not Wide;
+  for I := 0 to High(FMenuButtons) do
+  begin
+    FMenuButtons[I].Visible := Wide;
+    if Wide then
+    begin
+      FMenuButtons[I].SetBounds(X, Scale96ToForm(2), FMenuButtons[I].Width, Scale96ToForm(36));
+      Inc(X, FMenuButtons[I].Width);
+    end;
+  end;
+  if not Wide then Inc(X, FCompactMenu.Width);
+  FBarSeparator.Left := X;
+  Inc(X, Scale96ToForm(8));
+  for Mode := Low(TToolMode) to High(TToolMode) do
+  begin
+    FModeButtons[Mode].Visible := Mode <> tmRead;
+    if Mode = tmRead then Continue;
+    FModeButtons[Mode].SetBounds(X, 0, Scale96ToForm(ModeWidths[Mode]), FBar.ClientHeight);
+    Inc(X, FModeButtons[Mode].Width);
+  end;
+  Tray := FBar.ClientWidth - X - Scale96ToForm(12);
+  FSaveAsButton.Visible := Tray >= Scale96ToForm(300);
+  SearchWidth := Tray - Scale96ToForm(130);
+  if FSaveAsButton.Visible then Dec(SearchWidth, Scale96ToForm(90));
+  FPaletteButton.IconOnly := SearchWidth < Scale96ToForm(200);
+  if FPaletteButton.IconOnly then
   begin
     FPaletteButton.Style := cbPlain;
-    FPaletteButton.IconOnly := True;
-    FPaletteButton.Width := 35;
+    SearchWidth := Scale96ToForm(34);
   end
   else
   begin
     FPaletteButton.Style := cbOutline;
-    FPaletteButton.IconOnly := False;
-    FPaletteButton.Width := 289;
+    SearchWidth := Min(Scale96ToForm(255), SearchWidth);
   end;
-  FPaletteButton.Top := 9;
-  FPaletteButton.Height := 36;
-  FInfoButton.Left := FPaletteButton.Width + 14;
-  FSaveButton.Left := FInfoButton.Left + FInfoButton.Width + 7;
-  FSaveAsButton.Visible := FBar.ClientWidth >= 725;
-  AfterSave := FSaveButton.Left + FSaveButton.Width + 7;
+  X := 0;
+  FPaletteButton.SetBounds(X, Scale96ToForm(4), SearchWidth, Scale96ToForm(34));
+  X := SearchWidth + Scale96ToForm(6);
+  FInfoButton.Left := X;
+  FSaveButton.Left := X + FInfoButton.Width + Scale96ToForm(4);
+  X := FSaveButton.Left + FSaveButton.Width + Scale96ToForm(4);
   if FSaveAsButton.Visible then
   begin
-    FSaveAsButton.Left := AfterSave;
-    Inc(AfterSave, FSaveAsButton.Width + 7);
+    FSaveAsButton.Left := X;
+    Inc(X, FSaveAsButton.Width + Scale96ToForm(4));
   end;
-  FPrintButton.Left := AfterSave;
-  FInfoButton.Top := 9;
-  FSaveButton.Top := 9;
-  FSaveAsButton.Top := 9;
-  FPrintButton.Top := 9;
-  FInfoButton.Height := 36;
-  FSaveButton.Height := 36;
-  FSaveAsButton.Height := 36;
-  FPrintButton.Height := 36;
-  FCommandsTray.Width := FPrintButton.Left + FPrintButton.Width + 14;
-  FPaletteButton.Invalidate;
+  FPrintButton.Left := X;
+  FCommandsTray.Width := X + FPrintButton.Width + Scale96ToForm(8);
 end;
 
 procedure TMainWindow.SetTheme;
@@ -1220,6 +1367,7 @@ begin
     FHomeCards[I].GlyphTone := ToolTone(HomeCards[I], FDark);
   FToolsSplit.Color := FTheme.Border;
   FInspectorSplit.Color := FTheme.Border;
+  FBookmarkTree.UseTheme(FTheme);
   FTabs.UseTheme(FTheme);
   FViewer.UseTheme(FTheme.Workspace, clWhite, FTheme.Border, FTheme.Text, FTheme.Accent);
   FGrid.UseTheme(FTheme.Workspace, FTheme.Text, FTheme.Selected, FTheme.Accent);
@@ -1237,6 +1385,7 @@ end;
 procedure TMainWindow.ChangeVisibility;
 var
   HasDocument: Boolean;
+  I: Integer;
   S: TPdfSession;
 begin
   S := ActiveSession;
@@ -1244,6 +1393,7 @@ begin
   DisableAlign;
   try
     FHeader.Visible := not FReading;
+    for I := 0 to High(FCaptionButtons) do FCaptionButtons[I].Visible := not FFull;
     FTools.Visible := FToolsShown and not FReading;
     FToolsSplit.Visible := FTools.Visible;
     FInspector.Visible := HasDocument and FInspectorShown and not FReading;
@@ -1259,18 +1409,34 @@ begin
     FGrid.Visible := FOrganizerBar.Visible;
     FViewer.Visible := HasDocument and not FGrid.Visible;
     FFormBand.Visible := HasDocument and not FOrganizing and not FReading and (FView <> nil) and
-      (FView.FormCount > 0) and not FView.FormNoticeDismissed;
+      ((FView.FormCount > 0) or FSecurityButton.Visible) and not FView.FormNoticeDismissed;
     FHome.Visible := not HasDocument;
     FQuickTools.Visible := HasDocument and not FOrganizing and not FReading;
     if FQuickTools.Visible then
     begin
-      FQuickTools.Top := 22;
+      FQuickTools.Top := Scale96ToForm(22);
       if FFormBand.Visible then FQuickTools.Top := FQuickTools.Top + FFormBand.Height;
       FQuickTools.BringToFront;
     end;
     FHomeButton.Selected := not HasDocument;
   finally
     EnableAlign;
+  end;
+end;
+
+procedure TMainWindow.ShowShortcuts(Sender: TObject);
+var
+  A: TDesktopAction;
+  Lines: TStringList;
+begin
+  Lines := TStringList.Create;
+  try
+    for A := Low(A) to High(A) do
+      if FActions[A].ShortCut <> 0 then
+        Lines.Add(ShortCutToText(FActions[A].ShortCut) + '   ' + FActions[A].Caption);
+    ShowPlainText(Self, 'Keyboard shortcuts', Lines.Text);
+  finally
+    Lines.Free;
   end;
 end;
 
@@ -1281,7 +1447,17 @@ var
 begin
   C := TControl(Sender);
   P := C.ClientToScreen(Types.Point(0, C.Height + 2));
-  FMenu.PopUp(P.X, P.Y);
+  if C = FCompactMenu then FMenu.PopUp(P.X, P.Y)
+  else FMenuGroups[C.Tag].PopUp(P.X, P.Y);
+end;
+
+procedure TMainWindow.CaptionCommand(Sender: TObject);
+begin
+  case TControl(Sender).Tag of
+    0: WindowState := wsMinimized;
+    1: if WindowState = wsMaximized then WindowState := wsNormal else WindowState := wsMaximized;
+    2: Close;
+  end;
 end;
 
 procedure TMainWindow.ShowPageLayouts(Sender: TObject);
@@ -1344,17 +1520,17 @@ var
   Cols, CardWidth, ItemWidth, I, Rows: Integer;
 begin
   if (FHomeCard = nil) or (FHomeCards[High(FHomeCards)] = nil) then Exit;
-  Cols := EnsureRange((FHomeCard.ClientWidth - 40 + CardGap) div 175, 1, 5);
+  Cols := EnsureRange((ScaleFormTo96(FHomeCard.ClientWidth) - 40 + CardGap) div 175, 1, 5);
   Rows := (Length(FHomeCards) + Cols - 1) div Cols;
-  CardWidth := EnsureRange((FHomeCard.ClientWidth - 40 - (Cols - 1) * CardGap) div Cols, 65, 211);
+  CardWidth := EnsureRange((ScaleFormTo96(FHomeCard.ClientWidth) - 40 - (Cols - 1) * CardGap) div Cols, 65, 211);
   for I := 0 to High(FHomeCards) do
   begin
     ItemWidth := CardWidth;
     if HomeCards[I] = daOpen then ItemWidth := Min(ItemWidth, 189);
-    FHomeCards[I].SetBounds(20 + (I mod Cols) * (CardWidth + CardGap),
-      58 + (I div Cols) * (CardHeight + CardGap), ItemWidth, CardHeight);
+    FHomeCards[I].SetBounds(Scale96ToForm(20 + (I mod Cols) * (CardWidth + CardGap)),
+      Scale96ToForm(58 + (I div Cols) * (CardHeight + CardGap)), Scale96ToForm(ItemWidth), Scale96ToForm(CardHeight));
   end;
-  FHomeCard.Height := 80 + Rows * CardHeight + (Rows - 1) * CardGap;
+  FHomeCard.Height := Scale96ToForm(80 + Rows * CardHeight + (Rows - 1) * CardGap);
 end;
 
 procedure TMainWindow.ResizeHomeStart(Sender: TObject);
@@ -1363,25 +1539,26 @@ var
   Button: TChromeButton;
 begin
   if FStartButtons[High(FStartButtons)] = nil then Exit;
-  X := 19;
-  Y := 76;
+  X := Scale96ToForm(19);
+  Y := Scale96ToForm(76);
   for I := 0 to High(FStartButtons) do
   begin
     Button := FStartButtons[I];
-    if (X > 19) and (X + Button.Width > FStartCard.ClientWidth - 19) then
+    if (X > Scale96ToForm(19)) and (X + Button.Width > FStartCard.ClientWidth - Scale96ToForm(19)) then
     begin
-      X := 19;
-      Inc(Y, 40);
+      X := Scale96ToForm(19);
+      Inc(Y, Scale96ToForm(40));
     end;
     Button.Left := X;
     Button.Top := Y;
-    Inc(X, Button.Width + 12);
+    Inc(X, Button.Width + Scale96ToForm(12));
   end;
-  if FStartCard.Height <> Y + 49 then FStartCard.Height := Y + 49;
+  FStartCard.Height := Y + Scale96ToForm(49);
 end;
 
 procedure TMainWindow.ChooseInspector(Sender: TObject);
 begin
+  FInspectorChosen := True;
   ShowInspector(TInspectorSection(TChromeButton(Sender).Tag), True);
 end;
 
@@ -1621,9 +1798,9 @@ begin
     if LCLType.odFocused in State then ChromeCard(C, Bounds, Back, FTheme.Accent)
     else ChromeCard(C, Bounds, Back, Back);
   end;
-  DrawChromeIcon(C, Types.Rect(Bounds.Left + 15, Bounds.Top, Bounds.Left + 37, Bounds.Bottom),
-    Glyph, Tone, 20);
-  Inc(Bounds.Left, 48);
+  DrawChromeIcon(C, Types.Rect(Bounds.Left + Scale96ToForm(8), Bounds.Top,
+    Bounds.Left + Scale96ToForm(30), Bounds.Bottom), Glyph, Tone, Scale96ToForm(18));
+  Inc(Bounds.Left, Scale96ToForm(36));
   Dec(Bounds.Right, 6);
   DrawChromeText(C, Bounds, FToolList.Items[Index], Fore);
 end;
@@ -1819,6 +1996,12 @@ begin
     'bookmarks': ShowInspector(isBookmarks);
     'layers': ShowInspector(isLayers);
     'attachments': ShowInspector(isAttachments);
+    else if FInspectorShown and not FInspectorChosen and (FViews.Count = 1) and
+      not View.OpensFullScreen and not View.OpensRead then
+    begin
+      FBookmarks := View.Session.Doc.Bookmarks;
+      if Length(FBookmarks) > 0 then ShowInspector(isBookmarks);
+    end;
   end;
   if View.OpensRead and not FReading then DispatchAction(daRead);
   if View.OpensFullScreen and not FFull then DispatchAction(daFull);
@@ -1902,6 +2085,7 @@ begin
     if ChangedDocument or ((Session <> nil) and (Session.Version <> FSnapshotVersion)) then
     begin
       FBookmarks := nil;
+      FBookmarksCurrent := False;
       FNeedsInspector := True;
       if Session <> nil then
       begin
@@ -1912,8 +2096,34 @@ begin
         except
           on E: EPdf do FView.FormCount := 0;
         end;
-        if FView.FormCount = 1 then FFormNotice.Caption := 'This document contains 1 interactive form field.'
+        FSecurityButton.Visible := Session.Doc.Access.Encrypted and not Session.Doc.Access.Owner
+          and not ([pcModify, pcAssemble] <= Session.Doc.Access.Allowed);
+        FUnlockButton.Visible := FSecurityButton.Visible;
+        FHighlightButton.Visible := FView.FormCount > 0;
+        if FView.FormCount = 0 then FFormNotice.Caption := ''
+        else if FView.FormCount = 1 then FFormNotice.Caption := 'This document contains 1 interactive form field.'
         else FFormNotice.Caption := Format('This document contains %d interactive form fields.', [FView.FormCount]);
+        if FSecurityButton.Visible then
+        begin
+          FNoticeIcon.Glyph := IconLock;
+          FNoticeIcon.AccessibleName := 'Security settings';
+          FNoticeIcon.Action := FActions[daSecurityInfo];
+          FFormNotice.Caption := Trim(FFormNotice.Caption + ' This document is secured. Some changes are restricted by its security settings.');
+        end
+        else
+        begin
+          FNoticeIcon.Action := nil;
+          FNoticeIcon.Glyph := IconField;
+          FNoticeIcon.AccessibleName := 'Form fields';
+          FNoticeIcon.OnClick := @ToggleFieldHighlight;
+        end;
+        FFormBand.Height := Scale96ToForm(84);
+        FSecurityButton.Top := Scale96ToForm(46);
+        FUnlockButton.Top := FSecurityButton.Top;
+        FHighlightButton.Top := FSecurityButton.Top;
+        if FSecurityButton.Visible then
+          FHighlightButton.Left := FSecurityButton.Left + FSecurityButton.Width + Scale96ToForm(4)
+        else FHighlightButton.Left := Scale96ToForm(10);
       end;
       FindChanged(Self);
     end;
@@ -1947,7 +2157,7 @@ var
 begin
   S := ActiveSession;
   case CommandAction of
-    daOpen, daNew, daPalette, daTools, daInspector, daRead, daFull, daDark, daCombine,
+    daOpen, daNew, daShortcuts, daPalette, daTools, daInspector, daRead, daFull, daDark, daCombine,
     daOcrFolder, daFromText, daFromImage, daFromClipboard, daFillPreferences, daScrollSpeed, daQuit:
       Exit(True);
     daReopen: Exit(FClosed <> '');
@@ -2203,12 +2413,13 @@ var
   ParentNode: TTreeNode;
   IncludeItem: array of Boolean;
   Nodes: array of TTreeNode;
-  DisplayText, Filter: string;
+  Filter, DisplayText: string;
 begin
   S := ActiveSession;
   if S = nil then
   begin
     FBookmarkTree.Items.Clear;
+    FOutlineSession := '';
     FCommentList.Clear;
     FFields.Clear;
     FLayers.Clear;
@@ -2219,13 +2430,14 @@ begin
     FThumbs.ShowPage(FViewer.Page)
   else if FInspectorActive = FOutlineTab then
   begin
-    if Length(FBookmarks) = 0 then FBookmarks := S.Doc.Bookmarks;
+    Filter := UTF8Encode(UnicodeLowerCase(UTF8Decode(Trim(FOutlineFind.Text))));
+    if FBookmarksCurrent and (FOutlineSession = S.Id) and (FOutlineQuery = Filter) then Exit;
+    if not FBookmarksCurrent then FBookmarks := S.Doc.Bookmarks;
     if Length(FView.Expanded) <> Length(FBookmarks) then
     begin
       SetLength(FView.Expanded, Length(FBookmarks));
       for I := 0 to High(FBookmarks) do FView.Expanded[I] := True;
     end;
-    Filter := UTF8Encode(UnicodeLowerCase(UTF8Decode(Trim(FOutlineFind.Text))));
     SetLength(IncludeItem, Length(FBookmarks));
     SetLength(Nodes, Length(FBookmarks));
     for I := 0 to High(FBookmarks) do
@@ -2238,6 +2450,10 @@ begin
           J := FBookmarks[J].Parent;
         end;
       end;
+    Selected := -1;
+    if (FOutlineSession = S.Id) and (FBookmarkTree.Selected <> nil) then
+      Selected := Integer(PtrUInt(FBookmarkTree.Selected.Data)) - 1;
+    FBuildingBookmarks := True;
     FBookmarkTree.Items.BeginUpdate;
     try
       FBookmarkTree.Items.Clear;
@@ -2246,15 +2462,20 @@ begin
         if not IncludeItem[I] then Continue;
         ParentNode := nil;
         if FBookmarks[I].Parent >= 0 then ParentNode := Nodes[FBookmarks[I].Parent];
-        DisplayText := FBookmarks[I].Title;
-        if FBookmarks[I].Page > 0 then DisplayText := DisplayText + UTF8String('  ·  ') + S.Doc.PageLabel(FBookmarks[I].Page);
-        Nodes[I] := FBookmarkTree.Items.AddChildObject(ParentNode, DisplayText, Pointer(PtrInt(I + 1)));
+        Nodes[I] := FBookmarkTree.Items.AddChildObject(ParentNode, FBookmarks[I].Title, Pointer(PtrInt(I + 1)));
+        if FBookmarks[I].Page > 0 then TBookmarkNode(Nodes[I]).PageLabel := S.Doc.PageLabel(FBookmarks[I].Page);
       end;
       for I := High(Nodes) downto 0 do
         if (Nodes[I] <> nil) and ((Filter <> '') or FView.Expanded[I]) then Nodes[I].Expand(False);
+      if (Selected >= 0) and (Selected < Length(Nodes)) and (Nodes[Selected] <> nil) then
+        FBookmarkTree.Selected := Nodes[Selected];
     finally
       FBookmarkTree.Items.EndUpdate;
+      FBuildingBookmarks := False;
     end;
+    FBookmarksCurrent := True;
+    FOutlineSession := S.Id;
+    FOutlineQuery := Filter;
   end
   else if FInspectorActive = FCommentTab then RefreshComments
   else if FInspectorActive = FFormTab then
@@ -2704,20 +2925,19 @@ begin
 end;
 
 procedure TMainWindow.OutlineChanged(Sender: TObject);
-var
-  I, Index: Integer;
-  Node: TTreeNode;
 begin
   if FChanging or (FView = nil) then Exit;
-  if FView.BookmarkFilter = '' then
-    for I := 0 to FBookmarkTree.Items.Count - 1 do
-    begin
-      Node := FBookmarkTree.Items[I];
-      Index := Integer(PtrUInt(Node.Data)) - 1;
-      if (Index >= 0) and (Index <= High(FView.Expanded)) then FView.Expanded[Index] := Node.Expanded;
-    end;
   FView.BookmarkFilter := FOutlineFind.Text;
   FNeedsInspector := True;
+end;
+
+procedure TMainWindow.BookmarkExpansion(Sender: TObject; Node: TTreeNode);
+var
+  Index: PtrInt;
+begin
+  if FBuildingBookmarks or FChanging or (FView = nil) or (FView.BookmarkFilter <> '') then Exit;
+  Index := Integer(PtrUInt(Node.Data)) - 1;
+  if (Index >= 0) and (Index < Length(FView.Expanded)) then FView.Expanded[Index] := Node.Expanded;
 end;
 
 procedure TMainWindow.OpenBookmark(Sender: TObject);
@@ -3920,7 +4140,8 @@ begin
     daCompare: CompareFiles;
     daExtract: Extract;
     daSplit: Split;
-    daProperties:
+    daShortcuts: ShowShortcuts(Self);
+    daProperties, daSecurityInfo:
       begin
         Info := Command('doc_info', TJSONObject.Create(['fonts', True]));
         try
@@ -3930,7 +4151,7 @@ begin
           finally
             OpenInfo.Free;
           end;
-          if PropertiesDialog(Self, TJSONObject(Info), pcModify in S.Doc.Access.Allowed, Changes) then
+          if PropertiesDialog(Self, TJSONObject(Info), pcModify in S.Doc.Access.Allowed, Changes, CommandAction = daSecurityInfo) then
             Apply('doc_set_metadata', Changes);
         finally
           Info.Free;
@@ -4071,7 +4292,18 @@ procedure TMainWindow.KeyDown(var Key: Word; Shift: TShiftState);
 var
   A: TDesktopAction;
   Binding: TShortCut;
+  I: Integer;
 begin
+  if FBar.Visible and (((Key = VK_F10) and (Shift = [])) or (Shift = [ssAlt])) then
+    for I := 0 to High(FMenuButtons) do
+      if ((Key = VK_F10) and (I = 0)) or
+         (Key = Ord(UpCase(FMenuButtons[I].Caption[1]))) then
+      begin
+        Key := 0;
+        if FMenuButtons[I].Visible then FMenuButtons[I].SetFocus else FCompactMenu.SetFocus;
+        if FMenuButtons[I].Visible then ShowMenu(FMenuButtons[I]) else ShowMenu(FCompactMenu);
+        Exit;
+      end;
   if (Shift = [ssAlt]) and (Key in [VK_LEFT, VK_RIGHT]) and (FView <> nil) then
   begin
     if Key = VK_LEFT then DispatchAction(daPreviousView) else DispatchAction(daNextView);
@@ -4163,6 +4395,7 @@ begin
   RememberView;
   FSettings.Data.Booleans['tools_open'] := FToolsShown;
   FSettings.Data.Booleans['inspector_open'] := FInspectorShown;
+  FSettings.Data.Integers['panel_ppi'] := PixelsPerInch;
   FSettings.Data.Integers['tools_width'] := FTools.Width;
   FSettings.Data.Integers['inspector_width'] := FInspector.Width;
   FSettings.Data.Booleans['dark'] := FDark;
@@ -4487,6 +4720,33 @@ var
   FocusOnly, FocusValue: Boolean;
   Limit: Integer;
 
+  procedure OutlineRows(Tree: TBookmarkTree; Depth: Integer);
+  var
+    Node: TTreeNode;
+    Box: TRect;
+    Offset: TPoint;
+    Focused: Boolean;
+  begin
+    if (RoleFilter <> '') and (RoleFilter <> 'treeitem') then Exit;
+    Offset := Tree.ClientToScreen(Types.Point(0, 0));
+    Node := Tree.TopItem;
+    while (Node <> nil) and (Result.Count < Limit) do
+    begin
+      Box := Node.DisplayRect(False);
+      if Box.Top >= Tree.ClientHeight then Break;
+      Focused := Tree.Focused and Node.Selected;
+      if ((Query = '') or (Pos(Query, LowerCase(Node.Text + ' treeitem')) > 0))
+        and (not FocusOnly or (Focused = FocusValue)) then
+        Result.Add(TJSONObject.Create(['label', Node.Text, 'role', 'treeitem',
+          'depth', Depth + Node.Level, 'value', TBookmarkNode(Node).PageLabel,
+          'selected', Node.Selected, 'expanded', Node.Expanded, 'has_children', Node.HasChildren,
+          'focused', Focused, 'enabled', Tree.Enabled, 'clickable', True,
+          'rect', TJSONObject.Create(['x', Offset.X - Origin.X + Box.Left, 'y', Offset.Y - Origin.Y + Box.Top,
+          'width', Box.Width, 'height', Box.Height])]));
+      Node := Node.GetNextVisible;
+    end;
+  end;
+
   procedure Visit(Control: TControl; Depth: Integer);
   var
     Name, Role: string;
@@ -4518,6 +4778,7 @@ var
       if Control is TCustomEdit then Row.Add('editable', not TCustomEdit(Control).ReadOnly);
       Result.Add(Row);
     end;
+    if Control is TBookmarkTree then OutlineRows(TBookmarkTree(Control), Depth + 1);
     if Control is TWinControl then
       for J := 0 to TWinControl(Control).ControlCount - 1 do Visit(TWinControl(Control).Controls[J], Depth + 1);
   end;
@@ -4962,8 +5223,8 @@ begin
   begin
     FToolsShown := True;
     FInspectorShown := True;
-    FTools.Width := FirstToolsWidth;
-    FInspector.Width := FirstInspectorWidth;
+    FTools.Width := Scale96ToForm(FirstToolsWidth);
+    FInspector.Width := Scale96ToForm(FirstInspectorWidth);
     ChangeVisibility;
     UpdateCommands;
     Exit(ControlState);

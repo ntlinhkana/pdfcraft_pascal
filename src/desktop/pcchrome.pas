@@ -4,7 +4,7 @@ unit pcchrome;
 
 interface
 
-uses Classes, SysUtils, Types, Windows, Graphics, Controls, ExtCtrls, LCLType;
+uses Classes, SysUtils, Types, Windows, Graphics, Controls, ExtCtrls, LCLType, LMessages;
 
 type
   TChromeTheme = record
@@ -66,6 +66,10 @@ type
     FActive, FHover, FScroll: Integer;
     FOnChange, FOnOpen: TNotifyEvent;
     FOnClose: TTabIndexEvent;
+    FOpenButton: TChromeButton;
+    procedure OpenClick(Sender: TObject);
+    procedure PlaceOpenButton;
+    procedure WMHitTest(var Msg: TLMessage); message LM_NCHITTEST;
     function TabWidth(Index: Integer): Integer;
     function TabRect(Index: Integer): TRect;
     function CloseRect(Index: Integer): TRect;
@@ -392,7 +396,7 @@ begin
   end;
   if FIconOnly then
   begin
-    DrawChromeIcon(Canvas, R, FGlyph, Fore);
+    DrawChromeIcon(Canvas, R, FGlyph, Fore, Scale96ToForm(17));
     Exit;
   end;
   InflateRect(R, -Min(9, Width div 5), 0);
@@ -402,14 +406,14 @@ begin
     if FShortcut = '' then
     begin
       TextWidth := Canvas.TextWidth(Caption);
-      X := Max(X, (Width - TextWidth - 25) div 2);
+      X := Max(X, (Width - TextWidth - Scale96ToForm(25)) div 2);
     end;
-    G := Types.Rect(X, R.Top, X + 18, R.Bottom);
+    G := Types.Rect(X, R.Top, X + Scale96ToForm(18), R.Bottom);
     IconColor := Fore;
     if Enabled and (FStyle <> cbPrimary) then IconColor := FTheme.Accent;
     if Enabled and (FGlyphTone <> clDefault) then IconColor := FGlyphTone;
-    DrawChromeIcon(Canvas, G, FGlyph, IconColor);
-    R.Left := G.Right + 6;
+    DrawChromeIcon(Canvas, G, FGlyph, IconColor, Scale96ToForm(16));
+    R.Left := G.Right + Scale96ToForm(6);
   end;
   if FShortcut <> '' then
   begin
@@ -514,6 +518,12 @@ begin
   FTheme := WorkbenchTheme(False);
   FTabs := TStringList.Create;
   FTabs.OnChange := @TabsChanged;
+  FOpenButton := TChromeButton.Create(Self);
+  FOpenButton.Parent := Self;
+  FOpenButton.Caption := 'Open…';
+  FOpenButton.AccessibleName := 'Open…';
+  FOpenButton.Glyph := IconAdd;
+  FOpenButton.OnClick := @OpenClick;
 end;
 
 destructor TDocumentStrip.Destroy;
@@ -522,53 +532,83 @@ begin
   inherited Destroy;
 end;
 
+procedure TDocumentStrip.OpenClick(Sender: TObject);
+begin
+  if Assigned(FOnOpen) then FOnOpen(Self);
+end;
+
+procedure TDocumentStrip.PlaceOpenButton;
+var
+  R: TRect;
+begin
+  if (Parent = nil) or (FOpenButton = nil) then Exit;
+  R := OpenRect;
+  FOpenButton.BoundsRect := R;
+end;
+
+procedure TDocumentStrip.WMHitTest(var Msg: TLMessage);
+var
+  P: TPoint;
+begin
+  P := ScreenToClient(Types.Point(SmallInt(LOWORD(Msg.LParam)), SmallInt(HIWORD(Msg.LParam))));
+  if (IndexOfTabAt(P.X, P.Y) < 0) and not PtInRect(OpenRect, P) then
+    Msg.Result := HTTRANSPARENT
+  else inherited;
+end;
+
 procedure TDocumentStrip.UseTheme(const Theme: TChromeTheme);
 begin
   FTheme := Theme;
+  Color := Theme.TabBand;
+  FOpenButton.UseTheme(Theme);
   Invalidate;
 end;
 
 function TDocumentStrip.TabWidth(Index: Integer): Integer;
 begin
-  Result := EnsureRange(Length(UTF8Decode(FTabs[Index])) * 9 + 80, 132, 280);
+  Canvas.Font.Assign(Font);
+  Result := EnsureRange(Canvas.TextWidth(FTabs[Index]) + Scale96ToForm(46),
+    Scale96ToForm(100), Scale96ToForm(264));
 end;
 
 function TDocumentStrip.TabRect(Index: Integer): TRect;
 var
   I, X: Integer;
 begin
-  X := 3 - FScroll;
-  for I := 0 to Index - 1 do Inc(X, TabWidth(I) + 3);
-  Result := Types.Rect(X, 5, X + TabWidth(Index), Height - 3);
+  X := Scale96ToForm(3) - FScroll;
+  for I := 0 to Index - 1 do Inc(X, TabWidth(I) + Scale96ToForm(3));
+  Result := Types.Rect(X, Scale96ToForm(4), X + TabWidth(Index), Height - Scale96ToForm(2));
 end;
 
 function TDocumentStrip.CloseRect(Index: Integer): TRect;
 begin
   Result := TabRect(Index);
-  Result.Left := Result.Right - 30;
-  Dec(Result.Right, 6);
+  Result.Left := Result.Right - Scale96ToForm(27);
+  Dec(Result.Right, Scale96ToForm(3));
 end;
 
 function TDocumentStrip.TotalWidth: Integer;
 var
   I: Integer;
 begin
-  Result := 3;
-  for I := 0 to FTabs.Count - 1 do Inc(Result, TabWidth(I) + 3);
-  Inc(Result, 88);
+  Result := Scale96ToForm(3);
+  for I := 0 to FTabs.Count - 1 do Inc(Result, TabWidth(I) + Scale96ToForm(3));
+  Inc(Result, Scale96ToForm(96));
 end;
 
 function TDocumentStrip.OpenRect: TRect;
 var
   X: Integer;
 begin
-  X := TotalWidth - 83 - FScroll;
-  Result := Types.Rect(X, 5, X + 79, Height - 4);
+  X := Max(0, Min(ClientWidth - Scale96ToForm(94), TotalWidth - Scale96ToForm(94) - FScroll));
+  Result := Types.Rect(X, Scale96ToForm(3), Min(ClientWidth, X + Scale96ToForm(92)), Height - Scale96ToForm(3));
 end;
 
 procedure TDocumentStrip.ScrollTo(Value: Integer);
 begin
+  if Parent = nil then Exit;
   FScroll := EnsureRange(Value, 0, Max(0, TotalWidth - ClientWidth));
+  PlaceOpenButton;
   Invalidate;
 end;
 
@@ -584,7 +624,7 @@ begin
   begin
     R := TabRect(Value);
     if R.Left < 0 then ScrollTo(FScroll + R.Left - 3)
-    else if R.Right > ClientWidth then ScrollTo(FScroll + R.Right - ClientWidth + 3);
+    else if R.Right > ClientWidth - Scale96ToForm(96) then ScrollTo(FScroll + R.Right - ClientWidth + Scale96ToForm(96));
   end;
   Invalidate;
   if SelectionChanged and Assigned(FOnChange) then FOnChange(Self);
@@ -600,6 +640,7 @@ function TDocumentStrip.IndexOfTabAt(X, Y: Integer): Integer;
 var
   I: Integer;
 begin
+  if X >= OpenRect.Left then Exit(-1);
   for I := 0 to FTabs.Count - 1 do
     if PtInRect(TabRect(I), Types.Point(X, Y)) then Exit(I);
   Result := -1;
@@ -630,10 +671,7 @@ begin
     Title := FTabs[I];
     Dirty := Pos(UTF8String('● '), Title) = 1;
     if Dirty then System.Delete(Title, 1, Length(UTF8String('● ')));
-    G := Types.Rect(R.Left + 10, R.Top, R.Left + 29, R.Bottom);
-    if I = FActive then Tone := FTheme.Accent else Tone := FTheme.Muted;
-    DrawChromeIcon(Canvas, G, IconDocument, Tone, 14);
-    CaptionBounds := Types.Rect(G.Right + 5, R.Top, R.Right - 33, R.Bottom);
+    CaptionBounds := Types.Rect(R.Left + Scale96ToForm(10), R.Top, CloseRect(I).Left, R.Bottom);
     DrawChromeText(Canvas, CaptionBounds, Title, FTheme.Text);
     G := CloseRect(I);
     if Dirty and (I <> FHover) then
@@ -643,16 +681,9 @@ begin
       Canvas.Ellipse(G.Left + 8, (G.Top + G.Bottom) div 2 - 3,
         G.Left + 14, (G.Top + G.Bottom) div 2 + 3);
     end
-    else DrawChromeIcon(Canvas, G, IconClose, FTheme.Muted, 9);
+    else DrawChromeIcon(Canvas, G, IconClose, FTheme.Muted, Scale96ToForm(12));
   end;
-  R := OpenRect;
-  if R.Left < ClientWidth then
-  begin
-    if FHover = -2 then ChromeCard(Canvas, R, FTheme.Hover, FTheme.Hover);
-    DrawChromeIcon(Canvas, Types.Rect(R.Left + 4, R.Top, R.Left + 25, R.Bottom), IconAdd, FTheme.Text, 13);
-    Inc(R.Left, 29);
-    DrawChromeText(Canvas, R, 'Open', FTheme.Text);
-  end;
+
 end;
 
 procedure TDocumentStrip.MouseMove(Shift: TShiftState; X, Y: Integer);
