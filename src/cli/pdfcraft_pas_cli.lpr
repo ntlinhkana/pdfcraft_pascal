@@ -30,7 +30,7 @@ const
     '  edit PDF [--rotate RANGE:DEGREES] [--delete RANGE] [--title TITLE] --out PDF' + LineEnding +
     '  combine PDF PDF... --out PDF' + LineEnding +
     '  extract PDF --pages RANGE --out PDF' + LineEnding +
-    '  split PDF (--every N | --breaks RANGE) --out-dir DIR' + LineEnding +
+    '  split PDF (--every N | --before RANGE) --out-dir DIR' + LineEnding +
     '  tools [--compact]' + LineEnding +
     '  run TOOL KEY=VALUE... [--root DIR]' + LineEnding +
     '  run --script FILE [--root DIR] [--report]' + LineEnding +
@@ -432,9 +432,15 @@ begin
         'split':
           begin
             Range := Parser.Option('--breaks');
+            Before := Parser.Option('--before');
+            if Before <> '' then
+            begin
+              if Range <> '' then raise EPdf.Create('Supply one of --before and --breaks');
+              Range := Before;
+            end;
             Value := Parser.Option('--every');
             Output := Parser.Option('--out-dir');
-            if (Range = '') = (Value = '') then raise EPdf.Create('Supply --every or --breaks');
+            if (Range = '') = (Value = '') then raise EPdf.Create('Supply --every or --before');
             if Output = '' then raise EPdf.Create('--out-dir is required');
           end;
         else raise EPdf.Create('Unknown command ' + Action);
@@ -502,7 +508,7 @@ begin
             Obj := TJSONObject.Create(['out_dir', Output]);
             try
               if Value <> '' then Obj.Add('every', RequireInt(Value, 'Interval', 1, MaxPages))
-              else Obj.Add('breaks', Range);
+              else Obj.Add('before', Range);
               Emit(Commands.Execute('doc_split', Obj));
             finally
               Obj.Free;

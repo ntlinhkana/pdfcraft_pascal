@@ -65,7 +65,7 @@ uses Math, Types, StrUtils, JSONParser, JSONScanner, Base64, pcpages, pcedits, p
   pcredactsearch, pcfillmarks;
 
 const
-  ToolSpecs: array[0..35] of TToolSpec = (
+  ToolSpecs: array[0..37] of TToolSpec = (
     (Name:'doc_open'; Title:'Open PDF'; Description:'Open a PDF in the current workspace.';
       Arguments:'path:s! password:s'; ReadOnly:False; Compact:True),
     (Name:'doc_create'; Title:'Create PDF'; Description:'Create a blank PDF or convert a text, image, or Office file.';
@@ -82,6 +82,10 @@ const
       Arguments:'doc:i'; ReadOnly:False; Compact:True),
     (Name:'doc_redo'; Title:'Redo edit'; Description:'Reapply the next revision of the PDF.';
       Arguments:'doc:i'; ReadOnly:False; Compact:True),
+    (Name:'edit_undo'; Title:'Undo edit'; Description:'Restore the previous revision of the specified PDF.';
+      Arguments:'doc:i!'; ReadOnly:False; Compact:True),
+    (Name:'edit_redo'; Title:'Redo edit'; Description:'Reapply the next revision of the specified PDF.';
+      Arguments:'doc:i!'; ReadOnly:False; Compact:True),
     (Name:'doc_unlock'; Title:'Unlock owner permissions'; Description:'Open the current PDF using the owner password.';
       Arguments:'doc:i password:s!'; ReadOnly:False; Compact:False),
     (Name:'doc_set_metadata'; Title:'Edit document properties'; Description:'Update PDF Info and optional initial view settings together.';
@@ -120,7 +124,7 @@ const
     (Name:'page_extract'; Title:'Extract pages'; Description:'Copy selected pages to a new document.';
       Arguments:'doc:i pages:p! out:s separate:b out_dir:s delete:b'; ReadOnly:False; Compact:False),
     (Name:'doc_split'; Title:'Split document'; Description:'Split the PDF at regular intervals or before specified pages.';
-      Arguments:'doc:i every:i breaks:p bookmarks:b max_mb:n out_dir:s!'; ReadOnly:False; Compact:False),
+      Arguments:'doc:i every:i before:p breaks:p bookmarks:b max_mb:n out_dir:s!'; ReadOnly:False; Compact:False),
     (Name:'layer_list'; Title:'Layers'; Description:'List optional-content groups and their default visibility.';
       Arguments:'doc:i'; ReadOnly:True; Compact:False),
     (Name:'layer_set'; Title:'Change layer visibility'; Description:'Show or hide an optional-content group by its one-based index.';
@@ -1987,6 +1991,7 @@ var
   Megabytes: Double;
   WantsDelete: Boolean;
   Lease, Secondary: TPathLease;
+  BeforePages: TJSONData;
 
   function KeepRotated(Page: Integer): Boolean;
   var
@@ -2059,16 +2064,11 @@ begin
   end;
   Session := Document(Args);
   N := Session.Doc.PageCount;
-  BeforePage := IntArg(Args, 'before', N + 1, 1, N + 1);
-  if Args.Find('at') <> nil then
-  begin
-    if Args.Find('before') <> nil then raise EPdf.Create('Supply at or before once');
-    BeforePage := IntArg(Args, 'at', N + 1, 1, N + 1);
-  end;
   if Tool = 'doc_split' then
   begin
+    BeforePages := Args.Find('before');
     Modes := Ord(Args.Find('every') <> nil) + Ord(Args.Find('breaks') <> nil) +
-      Ord(Args.Get('bookmarks', False)) + Ord(Args.Find('max_mb') <> nil);
+      Ord(BeforePages <> nil) + Ord(Args.Get('bookmarks', False)) + Ord(Args.Find('max_mb') <> nil);
     if Modes <> 1 then raise EPdf.Create('Choose a page interval, custom breaks, bookmarks, or a maximum file size');
     if Args.Find('every') <> nil then
     begin
@@ -2124,7 +2124,11 @@ begin
         end;
       end;
     end
-    else Breaks := JobPages(Args.Find('breaks'), N);
+    else
+    begin
+      if BeforePages = nil then BeforePages := Args.Find('breaks');
+      Breaks := JobPages(BeforePages, N);
+    end;
     if Length(Breaks) > 999 then raise EPdf.Create('Split is limited to 1000 output files');
     J := 1;
     for I in Breaks do
@@ -2163,6 +2167,12 @@ begin
       Secondary.Free;
     end;
     Exit;
+  end;
+  BeforePage := IntArg(Args, 'before', N + 1, 1, N + 1);
+  if Args.Find('at') <> nil then
+  begin
+    if Args.Find('before') <> nil then raise EPdf.Create('Supply at or before once');
+    BeforePage := IntArg(Args, 'at', N + 1, 1, N + 1);
   end;
   case Tool of
     'page_rotate':
@@ -2915,8 +2925,8 @@ begin
         FWorkspace.Close(Session, Args.Get('discard_changes', False));
         Exit(TJSONObject.Create(['closed', True]));
       end;
-    'doc_undo': Session.Undo;
-    'doc_redo': Session.Redo;
+    'doc_undo', 'edit_undo': Session.Undo;
+    'doc_redo', 'edit_redo': Session.Redo;
     'doc_unlock': Session.Unlock(Args.Strings['password']);
     'doc_set_metadata':
       begin
