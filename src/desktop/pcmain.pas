@@ -4549,8 +4549,8 @@ begin
     daZoomIn: FViewer.Zoom := FViewer.EffectiveZoom * 1.2;
     daZoomOut: FViewer.Zoom := FViewer.EffectiveZoom / 1.2;
     daViewRotate: FViewer.Rotation := FViewer.Rotation + 1;
-    daPrevious: ViewerNavigate(Self, FViewer.Page - 1);
-    daNext: ViewerNavigate(Self, FViewer.Page + 1);
+    daPrevious: FViewer.StepReadingPage(-1);
+    daNext: FViewer.StepReadingPage(1);
     daPreviousView: StepViewHistory(False);
     daNextView: StepViewHistory(True);
     daEditToolbar: FQuickTools.ShowEditor;

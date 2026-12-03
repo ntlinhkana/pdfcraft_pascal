@@ -157,6 +157,7 @@ type
     procedure SetPage(Value: Integer);
     procedure NavigatePage(Value: Integer);
     function TurnAtVerticalEdge(Direction: Integer): Boolean;
+    procedure ReadHorizontally(Direction, Distance: Integer; TurnImmediately: Boolean);
     procedure SetZoom(Value: Double);
     procedure SetLayout(Value: TViewLayout);
     procedure SetRightBinding(Value: Boolean);
@@ -207,6 +208,7 @@ type
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
     procedure Attach(Session: TPdfSession);
+    function StepReadingPage(Direction: Integer): Boolean;
     procedure MatchOverlay(const Items: TTextMatches; Current: Integer);
     procedure FocusMatch(const Match: TTextMatch);
     procedure ClearSelection;
@@ -1071,29 +1073,67 @@ begin
   else Page := Value;
 end;
 
-function TPageView.TurnAtVerticalEdge(Direction: Integer): Boolean;
+function TPageView.StepReadingPage(Direction: Integer): Boolean;
 var
   First, Next: Integer;
 begin
   Result := False;
-  if (FLayout in FlowLayouts) or (Direction = 0) then Exit;
+  if (FPage < 1) or (FPage > Length(FSize)) or (Direction = 0) then Exit;
   First := SpreadStart(FPage - 1);
   if Direction > 0 then
   begin
-    if FOffsetY < FDocH - ClientHeight then Exit;
     Next := SpreadEnd(First) + 1;
     if Next >= Length(FSize) then Exit;
   end
   else
   begin
-    if (FOffsetY > 0) or (First = 0) then Exit;
+    if First = 0 then Exit;
     Next := SpreadStart(First - 1);
   end;
   NavigatePage(Next + 1);
-  // Going backwards returns to the reading edge of the previous spread.
-  if Direction < 0 then SetOffset(FOffsetX, FDocH - ClientHeight, False);
   FLastWheelTime := 0;
   Result := True;
+end;
+
+function TPageView.TurnAtVerticalEdge(Direction: Integer): Boolean;
+begin
+  Result := False;
+  if (FLayout in FlowLayouts) or
+    ((Direction > 0) and (FOffsetY < FDocH - ClientHeight)) or
+    ((Direction < 0) and (FOffsetY > 0)) then Exit;
+  Result := StepReadingPage(Direction);
+  if Result and (Direction < 0) then SetOffset(FOffsetX, FDocH - ClientHeight, False);
+end;
+
+procedure TPageView.ReadHorizontally(Direction, Distance: Integer; TurnImmediately: Boolean);
+var
+  First, Last, Current, Limit, Next, LeftEdge, RightEdge: Integer;
+  CanPan: Boolean;
+begin
+  if (FPage < 1) or (FPage > Length(FSize)) then Exit;
+  if TurnImmediately then
+  begin
+    StepReadingPage(Direction);
+    Exit;
+  end;
+  // In continuous view the scrollbar spans the widest row in the document.
+  // Arrow keys and the resulting reading edge belong to the visible spread.
+  Limit := FSize[FPage - 1].RowScrollWidth;
+  Current := Min(FOffsetX, Limit);
+  First := SpreadStart(FPage - 1);
+  Last := SpreadEnd(First);
+  LeftEdge := Min(FSize[First].Left, FSize[Last].Left);
+  RightEdge := Max(FSize[First].Left + FSize[First].Width, FSize[Last].Left + FSize[Last].Width);
+  if Direction < 0 then CanPan := Current > LeftEdge
+  else CanPan := Current + ClientWidth < RightEdge;
+  Next := EnsureRange(Current + Direction * Distance, 0, Limit);
+  if CanPan and (Next <> Current) then
+    SetOffset(Next, FOffsetY, False)
+  else if StepReadingPage(Direction) then
+  begin
+    if Direction > 0 then Next := 0 else Next := FSize[FPage - 1].RowScrollWidth;
+    SetOffset(Next, FOffsetY, False);
+  end;
 end;
 
 procedure TPageView.SetZoom(Value: Double);
@@ -2188,7 +2228,7 @@ procedure TPageView.KeyDown(var Key: Word; Shift: TShiftState);
 var
   R, Area: TRect;
   Position: TPoint;
-  Distance: Integer;
+  Distance, Direction: Integer;
 begin
   if (FMarkId <> '') and (Key = VK_ESCAPE) then
   begin
@@ -2244,14 +2284,19 @@ begin
   begin
     Distance := MulDiv(KeyScrollPixels[FScrollSpeed], FDisplayPPI, 96);
     case Key of
-      VK_PRIOR: NavigatePage(Page - 1);
-      VK_NEXT: NavigatePage(Page + 1);
+      VK_PRIOR, VK_NEXT:
+        begin
+          if Key = VK_PRIOR then Direction := -1 else Direction := 1;
+          if (FLayout in FlowLayouts) and not (ssCtrl in Shift) then
+            SetOffset(FOffsetX, FOffsetY + Direction * Max(Distance, ClientHeight - Distance))
+          else StepReadingPage(Direction);
+        end;
       VK_HOME: NavigatePage(1);
       VK_END: NavigatePage(FSession.Doc.PageCount);
       VK_UP: if not TurnAtVerticalEdge(-1) then SetOffset(FOffsetX, FOffsetY - Distance);
       VK_DOWN: if not TurnAtVerticalEdge(1) then SetOffset(FOffsetX, FOffsetY + Distance);
-      VK_LEFT: SetOffset(FOffsetX - Distance, FOffsetY);
-      VK_RIGHT: SetOffset(FOffsetX + Distance, FOffsetY);
+      VK_LEFT: ReadHorizontally(-1, Distance, ssCtrl in Shift);
+      VK_RIGHT: ReadHorizontally(1, Distance, ssCtrl in Shift);
       else
       begin
         inherited KeyDown(Key, Shift);
