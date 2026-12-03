@@ -360,10 +360,9 @@ end;
 procedure RunRenderWorker;
 var
   Input, Output, ReplySignal, BufferMap, InputMap, CancelEvent: THandle;
-  MappedPixels, MappedPdf: Pointer;
+  MappedPixels: Pointer;
   Req: TRequest;
   Doc: TPdfDocument;
-  Bytes: TBytes;
   Password, Detail: RawByteString;
   Size, Capacity: LongInt;
 begin
@@ -399,20 +398,11 @@ begin
               if Password <> '' then ReadPipe(Input, Password[1], Length(Password), False);
               InputMap := THandle(Req.Shared);
               try
-                MappedPdf := MapViewOfFile(InputMap, FILE_MAP_READ, 0, 0, Req.DataLength);
-                if MappedPdf = nil then RaiseLastOSError;
-                try
-                  SetLength(Bytes, Req.DataLength);
-                  Move(MappedPdf^, Bytes[0], Length(Bytes));
-                finally
-                  UnmapViewOfFile(MappedPdf);
-                end;
+                Doc := TPdfDocument.CreateRenderSnapshot(InputMap, Req.DataLength, UTF8String(Password));
               finally
                 CloseHandle(InputMap);
+                Password := '';
               end;
-              Doc := TPdfDocument.Create(Bytes, UTF8String(Password));
-              Bytes := nil;
-              Password := '';
             end;
           OperationBuffer:
             begin

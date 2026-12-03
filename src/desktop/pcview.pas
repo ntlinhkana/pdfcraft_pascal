@@ -5,10 +5,14 @@ unit pcview;
 interface
 
 uses Classes, SysUtils, Types, Windows, Math, Controls, Graphics, Forms, StdCtrls,
-  ExtCtrls, LCLType, LMessages, pcbase, pcdocument, pcsession, pcrenderpipe;
+  LCLType, LMessages, pcbase, pcdocument, pcsession, pcrenderpipe, pcscrollclock;
+
+const
+  TileReadyMessage = WM_USER + $199;
 
 type
   TViewLayout = (vlContinuous, vlSingle, vlTwoUp, vlTwoUpContinuous, vlTwoUpCover, vlTwoUpContinuousCover);
+  TScrollSpeed = (ssSlow, ssNormal, ssFast);
   TPagePlacement = record
     Left, Top, Width, Height, RowBottom: Integer;
   end;
@@ -46,6 +50,12 @@ type
   end;
   TTileCache = array of TTile;
 
+  TScrollStatistics = record
+    Inputs, Frames, Interruptions, Resizes: Int64;
+    DeltaX, DeltaY: Int64;
+    LastFrameMs, MaxFrameMs: Double;
+  end;
+
   TTileWorker = class(TThread)
   private
     FGuard: TRTLCriticalSection;
@@ -59,6 +69,8 @@ type
     FGeneration, FRunningGeneration: QWord;
     FOutdatedSince: QWord;
     FCancelledForScroll: Boolean;
+    FNotifyWindow: HWND;
+    FReleaseDocument: Boolean;
     function Cancelled: Boolean;
     procedure QueueNeeded(const Job: TTileJob);
   protected
@@ -66,9 +78,10 @@ type
   public
     constructor Create;
     destructor Destroy; override;
-    procedure Clear;
+    procedure Clear(ReleaseDocument: Boolean = False);
     procedure Enqueue(const Job: TTileJob);
     procedure ReplaceJobs(const Jobs: TTileJobs);
+    procedure NotifyWindow(Window: HWND);
     function Take(out Tile: TTile): Boolean;
   end;
 
@@ -77,7 +90,16 @@ type
     FSession: TPdfSession;
     FVersion: Integer;
     FWorker, FPreviewWorker: TTileWorker;
-    FTimer: TTimer;
+    FScrollClock: TScrollFrameClock;
+    FScrollTime, FScrollFrequency: Int64;
+    FScrollSequence: WParam;
+    FScrollTarget: TPoint;
+    FScrollX, FScrollY: Double;
+    FLayoutWidth, FLayoutHeight: Integer;
+    FScrollSpeed: TScrollSpeed;
+    FWheelRemainderX, FWheelRemainderY: Integer;
+    FWheelAnimating: Boolean;
+    FScrollStatistics: TScrollStatistics;
     FStamp, FTick: QWord;
     FCache, FPreviews: TTileCache;
     FCacheBytes: Integer;
@@ -112,10 +134,15 @@ type
     FArtworkPreview, FArtworkPreviewVisible: TPdfRect;
     FGripBox: TRect;
     FReportedError: string;
-    procedure Poll(Sender: TObject);
+    procedure PaintReadyTiles(var Message: TLMessage); message TileReadyMessage;
+    procedure ScrollFrame(var Message: TLMessage); message ScrollFrameMessage;
+    function WheelPixels(Delta: Integer; Horizontal: Boolean): Integer;
+    procedure AnimateWheel(X, Y: Integer; Smooth: Boolean);
+    procedure SetScrollSpeed(Value: TScrollSpeed);
+    procedure StopWheelScroll;
     procedure ReadDimensions;
     procedure Arrange;
-    procedure SetOffset(X, Y: Integer; TrackPage: Boolean = True);
+    procedure SetOffset(X, Y: Integer; TrackPage: Boolean = True; FromWheel: Boolean = False);
     procedure SetPage(Value: Integer);
     procedure NavigatePage(Value: Integer);
     procedure SetZoom(Value: Double);
@@ -144,13 +171,15 @@ type
     function SpreadStart(Index: Integer): Integer;
     function SpreadEnd(Index: Integer): Integer;
     function PagePoint(Index: Integer; const P: TPoint): TPoint;
-    procedure InvalidateTiles;
+    procedure InvalidateTiles(ReleaseDocument: Boolean = False);
     procedure UpdateScrollbars;
     procedure ScrollMessage(var Message: TLMScroll; Horizontal: Boolean);
     procedure WMHScroll(var Message: TLMScroll); message LM_HSCROLL;
     procedure WMVScroll(var Message: TLMScroll); message LM_VSCROLL;
   protected
     procedure CreateParams(var Params: TCreateParams); override;
+    procedure CreateWnd; override;
+    procedure DestroyWnd; override;
     procedure Resize; override;
     procedure Paint; override;
     procedure KeyDown(var Key: Word; Shift: TShiftState); override;
@@ -158,6 +187,7 @@ type
     procedure MouseMove(Shift: TShiftState; X, Y: Integer); override;
     procedure MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
     function DoMouseWheel(Shift: TShiftState; WheelDelta: Integer; MousePos: TPoint): Boolean; override;
+    function DoMouseWheelHorz(Shift: TShiftState; WheelDelta: Integer; MousePos: TPoint): Boolean; override;
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
@@ -178,6 +208,10 @@ type
     function PageRenderQuality: string;
     property Page: Integer read FPage write SetPage;
     property FirstMatchPaintAt: QWord read FFirstMatchPaintAt;
+    property OffsetX: Integer read FOffsetX;
+    property OffsetY: Integer read FOffsetY;
+    property ScrollStatistics: TScrollStatistics read FScrollStatistics;
+    property ScrollSpeed: TScrollSpeed read FScrollSpeed write SetScrollSpeed;
     property Zoom: Double read FZoom write SetZoom;
     property EffectiveZoom: Double read FFit;
     property Layout: TViewLayout read FLayout write SetLayout;
@@ -219,6 +253,8 @@ const
   VisiblePriority = 1;
   NearbyPriority = 2;
   ScrollCancelDelay = 48;
+  WheelLinePixels: array[TScrollSpeed] of Integer = (50, 100, 200);
+  KeyScrollPixels: array[TScrollSpeed] of Integer = (20, 40, 80);
 
 function SameSurface(const A, B: TTileKey): Boolean;
 begin
@@ -310,7 +346,7 @@ begin
   inherited Destroy;
 end;
 
-procedure TTileWorker.Clear;
+procedure TTileWorker.Clear(ReleaseDocument: Boolean);
 begin
   EnterCriticalSection(FGuard);
   try
@@ -319,9 +355,11 @@ begin
     FFailed := nil;
     Inc(FGeneration);
     FOutdatedSince := 0;
+    FReleaseDocument := FReleaseDocument or ReleaseDocument;
   finally
     LeaveCriticalSection(FGuard);
   end;
+  if ReleaseDocument then SetEvent(FWake);
 end;
 
 procedure TTileWorker.QueueNeeded(const Job: TTileJob);
@@ -350,6 +388,17 @@ begin
     LeaveCriticalSection(FGuard);
   end;
   SetEvent(FWake);
+end;
+
+procedure TTileWorker.NotifyWindow(Window: HWND);
+begin
+  EnterCriticalSection(FGuard);
+  try
+    FNotifyWindow := Window;
+    if (Window <> 0) and (Length(FDone) > 0) then PostMessage(Window, TileReadyMessage, 0, 0);
+  finally
+    LeaveCriticalSection(FGuard);
+  end;
 end;
 
 procedure TTileWorker.ReplaceJobs(const Jobs: TTileJobs);
@@ -420,15 +469,17 @@ var
   Tile: TTile;
   Renderer: TPdfRenderClient;
   I: Integer;
-  HasJob: Boolean;
+  HasJob, ReleaseDocument: Boolean;
 begin
   InitWorker;
-  Renderer := TPdfRenderClient.Create(@Cancelled);
+  Renderer := nil;
   try
     while not Terminated do
     begin
       EnterCriticalSection(FGuard);
       try
+        ReleaseDocument := FReleaseDocument;
+        FReleaseDocument := False;
         HasJob := Length(FJobs) > 0;
         if HasJob then
         begin
@@ -445,6 +496,7 @@ begin
       finally
         LeaveCriticalSection(FGuard);
       end;
+      if ReleaseDocument then FreeAndNil(Renderer);
       if not HasJob then
       begin
         WaitForSingleObject(FWake, INFINITE);
@@ -453,6 +505,7 @@ begin
       Tile := Default(TTile);
       Tile.Key := Job.Key;
       try
+        if Renderer = nil then Renderer := TPdfRenderClient.Create(@Cancelled);
         Tile.Pixels := Renderer.Render(Job.Bytes, Job.Password, Job.Key.Page, Job.Key.Width, Job.Key.Height,
           Job.Key.Rotation, Job.Area, True, False, Job.HighlightFields);
       except
@@ -480,6 +533,8 @@ begin
         begin
           SetLength(FDone, I + 1);
           FDone[I] := Tile;
+          if (I = 0) and (FNotifyWindow <> 0) then
+            PostMessage(FNotifyWindow, TileReadyMessage, 0, 0);
         end;
       finally
         LeaveCriticalSection(FGuard);
@@ -498,6 +553,7 @@ begin
   AccessibleName := 'PDF page view';
   AccessibleDescription := 'Use Page Up and Page Down to move between pages.';
   FPage := 1;
+  FScrollSpeed := ssNormal;
   FForward := True;
   FVersion := -1;
   FZoom := 0;
@@ -514,18 +570,36 @@ begin
   FAccent := RGBToColor(36, 103, 218);
   FWorker := TTileWorker.Create;
   FPreviewWorker := TTileWorker.Create;
-  FTimer := TTimer.Create(Self);
-  FTimer.Interval := 16;
-  FTimer.OnTimer := @Poll;
-  FTimer.Enabled := True;
+  if HandleAllocated then
+  begin
+    FWorker.NotifyWindow(Handle);
+    FPreviewWorker.NotifyWindow(Handle);
+  end;
+  QueryPerformanceFrequency(FScrollFrequency);
 end;
 
 destructor TPageView.Destroy;
 begin
-  if FTimer <> nil then FTimer.Enabled := False;
+  StopWheelScroll;
+  FreeAndNil(FScrollClock);
   FreeAndNil(FPreviewWorker);
   FreeAndNil(FWorker);
   inherited Destroy;
+end;
+
+procedure TPageView.CreateWnd;
+begin
+  inherited CreateWnd;
+  if FWorker <> nil then FWorker.NotifyWindow(Handle);
+  if FPreviewWorker <> nil then FPreviewWorker.NotifyWindow(Handle);
+end;
+
+procedure TPageView.DestroyWnd;
+begin
+  StopWheelScroll;
+  if FWorker <> nil then FWorker.NotifyWindow(0);
+  if FPreviewWorker <> nil then FPreviewWorker.NotifyWindow(0);
+  inherited DestroyWnd;
 end;
 
 procedure TPageView.CreateParams(var Params: TCreateParams);
@@ -544,15 +618,15 @@ begin
   Invalidate;
 end;
 
-procedure TPageView.InvalidateTiles;
+procedure TPageView.InvalidateTiles(ReleaseDocument: Boolean);
 begin
   Inc(FStamp);
   FCache := nil;
   FCacheBytes := 0;
   FPreviews := nil;
   FReportedError := '';
-  if FWorker <> nil then FWorker.Clear;
-  if FPreviewWorker <> nil then FPreviewWorker.Clear;
+  if FWorker <> nil then FWorker.Clear(ReleaseDocument);
+  if FPreviewWorker <> nil then FPreviewWorker.Clear(ReleaseDocument);
 end;
 
 procedure TPageView.Attach(Session: TPdfSession);
@@ -561,11 +635,14 @@ var
 begin
   NewView := FSession <> Session;
   if not NewView and (Session <> nil) and (FVersion = Session.Version) then Exit;
+  StopWheelScroll;
   if NewView then
   begin
     FPage := 1;
     FOffsetX := 0;
     FOffsetY := 0;
+    FWheelRemainderX := 0;
+    FWheelRemainderY := 0;
   end;
   FSession := Session;
   FVersion := -1;
@@ -574,7 +651,7 @@ begin
   FMatchPage := -1;
   ClearSelection;
   ClearArtwork;
-  InvalidateTiles;
+  InvalidateTiles(Session = nil);
   ReadDimensions;
   Arrange;
 end;
@@ -718,24 +795,38 @@ begin
     end;
     Row := RowEnd + 1;
   end;
-  SetOffset(FOffsetX, FOffsetY, False);
+  SetOffset(FOffsetX, FOffsetY, False, FWheelAnimating);
   UpdateScrollbars;
   Invalidate;
 end;
 
 procedure TPageView.Resize;
 var
-  Y, P: Integer;
+  Y, P, PriorX, PriorY: Integer;
 begin
   inherited Resize;
   if FWorker = nil then Exit;
+  if (FLayoutWidth = ClientWidth) and (FLayoutHeight = ClientHeight) then Exit;
+  FLayoutWidth := ClientWidth;
+  FLayoutHeight := ClientHeight;
+  if FWheelAnimating then Inc(FScrollStatistics.Resizes);
+  PriorX := FOffsetX;
+  PriorY := FOffsetY;
   P := FPage - 1;
   if (FLayout in FlowLayouts) and (P >= 0) and (P <= High(FSize)) then
     Y := FOffsetY - FSize[P].Top
   else Y := -PageGap;
   Arrange;
   if (FLayout in FlowLayouts) and (P >= 0) and (P <= High(FSize)) then
-    SetOffset(FOffsetX, FSize[P].Top + Y, False);
+    SetOffset(FOffsetX, FSize[P].Top + Y, False, FWheelAnimating);
+  if FWheelAnimating then
+  begin
+    // Preserve the wheel travel if chrome or scrollbar changes resize the viewer mid-scroll.
+    FScrollX := FOffsetX;
+    FScrollY := FOffsetY;
+    FScrollTarget.X := EnsureRange(Int64(FScrollTarget.X) + FOffsetX - PriorX, 0, Max(0, FDocW - ClientWidth));
+    FScrollTarget.Y := EnsureRange(Int64(FScrollTarget.Y) + FOffsetY - PriorY, 0, Max(0, FDocH - ClientHeight));
+  end;
 end;
 
 procedure TPageView.UpdateScrollbars;
@@ -829,14 +920,18 @@ begin
   while (Result < Length(FSize)) and (FSize[Result].Top < Int64(FOffsetY) + ClientHeight) do Inc(Result);
 end;
 
-procedure TPageView.SetOffset(X, Y: Integer; TrackPage: Boolean);
+procedure TPageView.SetOffset(X, Y: Integer; TrackPage, FromWheel: Boolean);
 var
   P: Integer;
+  MovedX, MovedY: Boolean;
 begin
+  if not FromWheel then StopWheelScroll;
   X := EnsureRange(X, 0, Max(0, FDocW - ClientWidth));
   Y := EnsureRange(Y, 0, Max(0, FDocH - ClientHeight));
-  if (FOffsetX = X) and (FOffsetY = Y) then Exit;
-  if Y <> FOffsetY then FForward := Y > FOffsetY;
+  MovedX := FOffsetX <> X;
+  MovedY := FOffsetY <> Y;
+  if not (MovedX or MovedY) then Exit;
+  if MovedY then FForward := Y > FOffsetY;
   FOffsetX := X;
   FOffsetY := Y;
   if TrackPage and (FLayout in FlowLayouts) then
@@ -848,13 +943,19 @@ begin
       if Assigned(FOnPage) then FOnPage(Self, P);
     end;
   end;
-  UpdateScrollbars;
+  if FromWheel and HandleAllocated then
+  begin
+    if MovedX then Windows.SetScrollPos(Handle, SB_HORZ, FOffsetX, True);
+    if MovedY then Windows.SetScrollPos(Handle, SB_VERT, FOffsetY, True);
+  end
+  else UpdateScrollbars;
   Invalidate;
 end;
 
 procedure TPageView.SetPage(Value: Integer);
 begin
   if Length(FBaseSize) = 0 then Exit;
+  StopWheelScroll;
   Value := EnsureRange(Value, 1, Length(FBaseSize));
   if FLayout in FlowLayouts then
   begin
@@ -883,6 +984,7 @@ var
 begin
   if Value > 0 then Value := EnsureRange(Value, 0.05, 32.0);
   if Abs(Value - FZoom) < 0.00001 then Exit;
+  StopWheelScroll;
   Position := 0;
   if (FLayout in FlowLayouts) and (FPage <= Length(FSize)) then
     Position := (FOffsetY - FSize[FPage - 1].Top) / Max(1, FSize[FPage - 1].Height);
@@ -895,6 +997,7 @@ end;
 procedure TPageView.SetLayout(Value: TViewLayout);
 begin
   if Value = FLayout then Exit;
+  StopWheelScroll;
   FLayout := Value;
   FOffsetX := 0;
   FOffsetY := 0;
@@ -905,6 +1008,7 @@ end;
 procedure TPageView.SetRightBinding(Value: Boolean);
 begin
   if FRightBinding = Value then Exit;
+  StopWheelScroll;
   FRightBinding := Value;
   Arrange;
 end;
@@ -913,6 +1017,7 @@ procedure TPageView.SetRotation(Value: Integer);
 begin
   Value := (Value mod 4 + 4) mod 4;
   if Value = FRotation then Exit;
+  StopWheelScroll;
   FRotation := Value;
   Arrange;
   SetPage(FPage);
@@ -950,13 +1055,17 @@ begin
     if Cache[I].Recent < Cache[Result].Recent then Result := I;
 end;
 
-procedure TPageView.Poll(Sender: TObject);
+procedure TPageView.PaintReadyTiles(var Message: TLMessage);
 var
   Tile: TTile;
-  Oldest, Bytes: Integer;
+  Oldest, Bytes, First, Last: Integer;
   HaveNewTiles: Boolean;
 begin
+  Message.Result := 0;
+  if (FWorker = nil) or (FPreviewWorker = nil) then Exit;
   HaveNewTiles := False;
+  First := FirstVisible;
+  Last := LastVisible;
   while FPreviewWorker.Take(Tile) do
   begin
     if Tile.Key.Stamp <> FStamp then Continue;
@@ -965,7 +1074,7 @@ begin
     if Length(FPreviews) >= PreviewCount then Delete(FPreviews, OldestTile(FPreviews), 1);
     SetLength(FPreviews, Length(FPreviews) + 1);
     FPreviews[High(FPreviews)] := Tile;
-    HaveNewTiles := True;
+    HaveNewTiles := HaveNewTiles or ((Tile.Key.Page >= First) and (Tile.Key.Page <= Last));
   end;
   while FWorker.Take(Tile) do
   begin
@@ -983,12 +1092,12 @@ begin
     FCache[High(FCache)] := Tile;
     Inc(FCacheBytes, Bytes);
     if (Tile.Error <> '') and (FReportedError <> Tile.Error) and
-      (Tile.Key.Page >= FirstVisible) and (Tile.Key.Page <= LastVisible) then
+      (Tile.Key.Page >= First) and (Tile.Key.Page <= Last) then
     begin
       FReportedError := Tile.Error;
       if Assigned(FOnError) then FOnError(Self, Tile.Error);
     end;
-    HaveNewTiles := True;
+    HaveNewTiles := HaveNewTiles or ((Tile.Key.Page >= First) and (Tile.Key.Page <= Last));
   end;
   if HaveNewTiles then Invalidate;
 end;
@@ -1184,7 +1293,7 @@ begin
       if I = FMatchPage then
       begin
         if PaintRects(Index, FMatches[I].Rects, RGBToColor(180, 95, 0)) and (FFirstMatchPaintAt = 0) then
-          FFirstMatchPaintAt := GetTickCount64;
+          FFirstMatchPaintAt := MonotonicMicroseconds;
       end
       else PaintRects(Index, FMatches[I].Rects, RGBToColor(209, 156, 18));
     end;
@@ -1624,6 +1733,7 @@ var
   PX, PY: Double;
 begin
   inherited MouseDown(Button, Shift, X, Y);
+  if FSession <> nil then StopWheelScroll;
   if (FSession <> nil) and (FMode = 'edit content') and (Button in [mbLeft, mbRight]) then
   begin
     try
@@ -1751,6 +1861,127 @@ begin
   end;
 end;
 
+procedure TPageView.StopWheelScroll;
+begin
+  if not FWheelAnimating then Exit;
+  if (FOffsetX <> FScrollTarget.X) or (FOffsetY <> FScrollTarget.Y) then
+    Inc(FScrollStatistics.Interruptions);
+  FWheelAnimating := False;
+  if FScrollClock <> nil then FScrollClock.Disable;
+end;
+
+procedure TPageView.SetScrollSpeed(Value: TScrollSpeed);
+begin
+  if Value = FScrollSpeed then Exit;
+  FScrollSpeed := Value;
+  FWheelRemainderX := 0;
+  FWheelRemainderY := 0;
+end;
+
+function TPageView.WheelPixels(Delta: Integer; Horizontal: Boolean): Integer;
+const
+  GetWheelScrollChars = $006C;
+var
+  Units: DWORD;
+  Distance, Pending: Int64;
+  Remainder: PInteger;
+begin
+  Units := 3;
+  if Horizontal then
+  begin
+    SystemParametersInfoW(GetWheelScrollChars, 0, @Units, 0);
+    Remainder := @FWheelRemainderX;
+  end
+  else
+  begin
+    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, @Units, 0);
+    Remainder := @FWheelRemainderY;
+  end;
+  if Units = WHEEL_PAGESCROLL then
+  begin
+    if Horizontal then Distance := ClientWidth else Distance := ClientHeight;
+  end
+  else Distance := Int64(Min(Units, DWORD(100))) * Scale96ToScreen(WheelLinePixels[FScrollSpeed]);
+  Pending := Int64(Delta) * Distance + Remainder^;
+  Result := Pending div WHEEL_DELTA;
+  Remainder^ := Pending mod WHEEL_DELTA;
+end;
+
+procedure TPageView.AnimateWheel(X, Y: Integer; Smooth: Boolean);
+var
+  Started: Boolean;
+begin
+  if (X = 0) and (Y = 0) then Exit;
+  Inc(FScrollStatistics.Inputs);
+  Inc(FScrollStatistics.DeltaX, X);
+  Inc(FScrollStatistics.DeltaY, Y);
+  if not FWheelAnimating and ((FScrollFrequency <= 0) or not Smooth or not ScrollAnimationAllowed) then
+  begin
+    SetOffset(FOffsetX + X, FOffsetY + Y);
+    Exit;
+  end;
+  Started := not FWheelAnimating;
+  if Started then FScrollTarget := Types.Point(FOffsetX, FOffsetY);
+  FScrollTarget.X := EnsureRange(Int64(FScrollTarget.X) + X, 0, Max(0, FDocW - ClientWidth));
+  FScrollTarget.Y := EnsureRange(Int64(FScrollTarget.Y) + Y, 0, Max(0, FDocH - ClientHeight));
+  if (FScrollTarget.X = FOffsetX) and (FScrollTarget.Y = FOffsetY) then
+  begin
+    StopWheelScroll;
+    Exit;
+  end;
+  if Started then
+  begin
+    if FScrollClock = nil then
+      try
+        FScrollClock := TScrollFrameClock.Create;
+      except
+        on EOSError do
+        begin
+          SetOffset(FScrollTarget.X, FScrollTarget.Y);
+          Exit;
+        end;
+      end;
+    FScrollX := FOffsetX;
+    FScrollY := FOffsetY;
+    QueryPerformanceCounter(FScrollTime);
+    FWheelAnimating := True;
+    FScrollSequence := FScrollClock.Enable(Handle, MonitorRefreshRate(Handle));
+  end;
+end;
+
+procedure TPageView.ScrollFrame(var Message: TLMessage);
+const
+  ResponseTime = 0.015;
+var
+  Current, Painted: Int64;
+  Step: Double;
+  X, Y: Integer;
+begin
+  Message.Result := 0;
+  if not FWheelAnimating or (Message.WParam <> FScrollSequence) then Exit;
+  try
+    QueryPerformanceCounter(Current);
+    Step := 1 - Exp((FScrollTime - Current) / (FScrollFrequency * ResponseTime));
+    FScrollTime := Current;
+    FScrollX := FScrollX + (FScrollTarget.X - FScrollX) * Step;
+    FScrollY := FScrollY + (FScrollTarget.Y - FScrollY) * Step;
+    X := Round(FScrollX);
+    Y := Round(FScrollY);
+    if (X <> FOffsetX) or (Y <> FOffsetY) then
+    begin
+      Inc(FScrollStatistics.Frames);
+      SetOffset(X, Y, True, True);
+      UpdateWindow(Handle);
+      QueryPerformanceCounter(Painted);
+      FScrollStatistics.LastFrameMs := (Painted - Current) * 1000.0 / FScrollFrequency;
+      FScrollStatistics.MaxFrameMs := Max(FScrollStatistics.LastFrameMs, FScrollStatistics.MaxFrameMs);
+    end;
+    if (FOffsetX = FScrollTarget.X) and (FOffsetY = FScrollTarget.Y) then StopWheelScroll;
+  finally
+    FScrollClock.FrameFinished(Message.WParam);
+  end;
+end;
+
 function TPageView.DoMouseWheel(Shift: TShiftState; WheelDelta: Integer; MousePos: TPoint): Boolean;
 begin
   Result := FSession <> nil;
@@ -1758,19 +1989,26 @@ begin
   if ssCtrl in Shift then
     Zoom := FFit * Power(1.15, WheelDelta / 120)
   else if ssShift in Shift then
-    SetOffset(FOffsetX - WheelDelta, FOffsetY)
+    AnimateWheel(WheelPixels(-WheelDelta, True), 0, Abs(WheelDelta) >= WHEEL_DELTA)
   else if not (FLayout in FlowLayouts) and (FDocH <= ClientHeight) then
   begin
     if WheelDelta < 0 then Page := SpreadEnd(SpreadStart(Page - 1)) + 2
     else if WheelDelta > 0 then Page := SpreadStart(Max(0, SpreadStart(Page - 1) - 1)) + 1;
   end
-  else SetOffset(FOffsetX, FOffsetY - WheelDelta);
+  else AnimateWheel(0, WheelPixels(-WheelDelta, False), Abs(WheelDelta) >= WHEEL_DELTA);
+end;
+
+function TPageView.DoMouseWheelHorz(Shift: TShiftState; WheelDelta: Integer; MousePos: TPoint): Boolean;
+begin
+  Result := FSession <> nil;
+  if Result then AnimateWheel(WheelPixels(WheelDelta, True), 0, Abs(WheelDelta) >= WHEEL_DELTA);
 end;
 
 procedure TPageView.KeyDown(var Key: Word; Shift: TShiftState);
 var
   R, Area: TRect;
   Position: TPoint;
+  Distance: Integer;
 begin
   if (FMarkId <> '') and (Key = VK_ESCAPE) then
   begin
@@ -1823,21 +2061,24 @@ begin
     end;
   end;
   if FSession <> nil then
+  begin
+    Distance := Scale96ToScreen(KeyScrollPixels[FScrollSpeed]);
     case Key of
       VK_PRIOR: NavigatePage(Page - 1);
       VK_NEXT: NavigatePage(Page + 1);
       VK_HOME: NavigatePage(1);
       VK_END: NavigatePage(FSession.Doc.PageCount);
-      VK_UP: SetOffset(FOffsetX, FOffsetY - 38);
-      VK_DOWN: SetOffset(FOffsetX, FOffsetY + 38);
-      VK_LEFT: SetOffset(FOffsetX - 38, FOffsetY);
-      VK_RIGHT: SetOffset(FOffsetX + 38, FOffsetY);
+      VK_UP: SetOffset(FOffsetX, FOffsetY - Distance);
+      VK_DOWN: SetOffset(FOffsetX, FOffsetY + Distance);
+      VK_LEFT: SetOffset(FOffsetX - Distance, FOffsetY);
+      VK_RIGHT: SetOffset(FOffsetX + Distance, FOffsetY);
       else
       begin
         inherited KeyDown(Key, Shift);
         Exit;
       end;
     end;
+  end;
   Key := 0;
 end;
 

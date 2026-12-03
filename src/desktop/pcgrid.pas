@@ -145,7 +145,7 @@ begin
     FSession := Session;
     Inc(FStamp);
     FCache := nil;
-    FWorker.Clear;
+    FWorker.Clear(Session = nil);
     FLabel := nil;
     N := 0;
     if Session <> nil then

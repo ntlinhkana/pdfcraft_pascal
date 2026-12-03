@@ -4,7 +4,7 @@ unit pcdocument;
 
 interface
 
-uses SysUtils, Types, pcbase, pcgeometry, pcqpdf, pcmupdfapi;
+uses SysUtils, Types, pcbase, pcgeometry, pcqpdf, pcmupdfapi, pcmptext;
 
 const
   ArtworkCropTag = 'PdfCraftPasCrop';
@@ -34,6 +34,16 @@ type
     Rects: TPdfRects;
   end;
   TTextMatches = array of TTextMatch;
+
+  TPdfSearchPage = class
+  private
+    FPage: Integer;
+    FChars: TPCMCharArray;
+    FIndex: TPCMSearchIndex;
+  public
+    function Search(const Needle: TPCMSearchIndex; Limit: Integer; WholeWord: Boolean): TTextMatches;
+    function MemoryBytes: SizeUInt;
+  end;
 
   TFormField = record
     Name, Value, ExportValue, Tooltip: string;
@@ -77,11 +87,13 @@ type
 
   TPdfDocument = class
   private
-    FBytes, FRepairedBytes: TBytes;
+    FBytes: TBytes;
+    FReconstructed: Boolean;
     FRepairs: TStringArray;
     FPassword: UTF8String;
     FCount, FFormType: Integer;
     FAccess: TPdfAccess;
+    FMappedBytes: Pointer;
     FMuDoc, FMuPage: Pointer;
     FMuIndex: Integer;
     FMuInfo: TPCMDocInfo;
@@ -92,8 +104,10 @@ type
     function MuText(Index: Integer; out Count: Integer): PPCMChar;
     function PixelMatrix(Index, Width, Height, Rotation: Integer): TPdfAffine;
     function GetAccess: TPdfAccess;
+    procedure OpenNative(Data: Pointer; Count: SizeUInt; const Password: UTF8String);
   public
     constructor Create(const Bytes: TBytes; const Password: UTF8String);
+    constructor CreateRenderSnapshot(Mapping: THandle; ByteCount: SizeUInt; const Password: UTF8String);
     destructor Destroy; override;
     procedure Require(Capability: TPdfCapability);
     function OpenObjects: TQPdf;
@@ -110,6 +124,7 @@ type
     function TextPosition(Index: Integer; X, Y, Tolerance: Double): Integer;
     function SearchPage(Index: Integer; const Value: string; Limit: Integer;
       CaseSensitive: Boolean = False; WholeWord: Boolean = False): TTextMatches;
+    function IndexSearchPage(Index: Integer; CaseSensitive: Boolean): TPdfSearchPage;
     function Bookmarks: TBookmarks;
     function AttachmentNames: TStringArray;
     function Attachment(Index: Integer): TBytes;
@@ -134,7 +149,7 @@ type
       Buffer: Pointer; BufferLength: SizeUInt; WithAnnotations, ForPrint, HighlightFields: Boolean;
       CancelEvent: THandle = 0);
     property Bytes: TBytes read FBytes;
-    property RepairedBytes: TBytes read FRepairedBytes;
+    property Reconstructed: Boolean read FReconstructed;
     property Repairs: TStringArray read FRepairs;
     property Password: UTF8String read FPassword;
     property PageCount: Integer read FCount;
@@ -144,61 +159,70 @@ type
 
 implementation
 
-uses Classes, Math, Windows, pcpassword, pcqpdfapi, pcmptext, pcartwork, pcmpedittext;
+uses Classes, Math, Windows, pcpassword, pcqpdfapi, pcartwork, pcmpedittext;
 
 const
   MaxTextChars = 2000000;
   MaxBitmapPixels = 32 * 1024 * 1024;
 
 constructor TPdfDocument.Create(const Bytes: TBytes; const Password: UTF8String);
+begin
+  inherited Create;
+  InitCriticalSection(FMuLock);
+  FBytes := Bytes;
+  OpenNative(Pointer(FBytes), Length(FBytes), Password);
+end;
+
+constructor TPdfDocument.CreateRenderSnapshot(Mapping: THandle; ByteCount: SizeUInt;
+  const Password: UTF8String);
+begin
+  inherited Create;
+  InitCriticalSection(FMuLock);
+  if (ByteCount = 0) or (ByteCount > MaxPdfBytes) then
+    raise EPdf.Create('The render snapshot is empty or exceeds the file size limit');
+  FMappedBytes := MapViewOfFile(Mapping, FILE_MAP_READ, 0, 0, ByteCount);
+  if FMappedBytes = nil then RaiseLastOSError;
+  OpenNative(FMappedBytes, ByteCount, Password);
+end;
+
+procedure TPdfDocument.OpenNative(Data: Pointer; Count: SizeUInt; const Password: UTF8String);
 var
   Tried: UTF8String;
   Status: LongInt;
   Failure: TPCMError;
-  Repaired: TQPdf;
 begin
-  inherited Create;
-  InitCriticalSection(FMuLock);
   FMuIndex := -1;
-
-  FBytes := Bytes;
-  if (Length(FBytes) = 0) or (Length(FBytes) > MaxPdfBytes) then
+  if (Data = nil) or (Count = 0) or (Count > MaxPdfBytes) then
     raise EPdf.Create('The PDF is empty or exceeds the file size limit');
   if Pos(#0, Password) > 0 then raise EPdf.Create('A PDF password cannot contain a NUL character');
   if Length(Password) > 4096 then raise EPdf.Create('PDF password is too long');
   FPassword := Password;
 
   PCMLoad;
-  Status := PCMDocOpen(Pointer(FBytes), Length(FBytes), PAnsiChar(FPassword), FMuDoc, FMuInfo, Failure);
+  Status := PCMDocOpen(Data, Count, PAnsiChar(FPassword), FMuDoc, FMuInfo, Failure);
   if (Status = PCM_PASSWORD) and (Password <> '') then
   begin
     Tried := SecretPrep(Password);
     if Tried <> Password then
     begin
       FPassword := Tried;
-      Status := PCMDocOpen(Pointer(FBytes), Length(FBytes), PAnsiChar(FPassword), FMuDoc, FMuInfo, Failure);
+      Status := PCMDocOpen(Data, Count, PAnsiChar(FPassword), FMuDoc, FMuInfo, Failure);
     end;
   end;
   PCMCheck(Status, Failure, 'Open PDF');
   FCount := FMuInfo.PageCount;
   FFormType := FMuInfo.FormType;
   FAccess := GetAccess;
-  if FMuInfo.Repaired <> 0 then
-  begin
+  FReconstructed := FMuInfo.Repaired <> 0;
+  if FReconstructed then
     FRepairs := TStringArray.Create('Reconstructed the PDF structure before opening');
-    Repaired := OpenObjects;
-    try
-      FRepairedBytes := Repaired.Rewrite;
-    finally
-      Repaired.Free;
-    end;
-  end;
 end;
 
 destructor TPdfDocument.Destroy;
 begin
   if FMuPage <> nil then PCMPageDrop(FMuPage);
   if FMuDoc <> nil then PCMDocDrop(FMuDoc);
+  if FMappedBytes <> nil then UnmapViewOfFile(FMappedBytes);
   DoneCriticalSection(FMuLock);
   inherited Destroy;
 end;

@@ -14,6 +14,10 @@ type
   end;
   TRevisionHistory = array of TRevision;
 
+  TSaveTiming = record
+    PrepareMs, VerifyMs, ConflictCheckMs, TemporaryFileMs, ValidationMs, TotalMs: Double;
+  end;
+
   TPdfSession = class
   private
     FDocument: TPdfDocument;
@@ -24,6 +28,7 @@ type
     FSaveWarning: Boolean;
     FIndex, FVersion, FNumber, FOpenPage: Integer;
     FFileStamp: Int64;
+    FSaveTiming: TSaveTiming;
     function GetDirty: Boolean;
     function UndoName: string;
     function RedoName: string;
@@ -55,6 +60,7 @@ type
     property Number: Integer read FNumber;
     property SaveMethod: string read FSaveMethod;
     property SaveWarning: Boolean read FSaveWarning;
+    property SaveTiming: TSaveTiming read FSaveTiming;
     property SavedBytes: TBytes read FSaved;
     property SavedPassword: UTF8String read FSavedPassword;
     property OpenPage: Integer read FOpenPage;
@@ -99,8 +105,23 @@ type
   TPdfOutputCheck = class
     Password: UTF8String;
     HasWarnings: Boolean;
+    ElapsedMs: Double;
     procedure Check(const Path: string);
   end;
+
+var
+  SaveCounterFrequency: Int64;
+
+function SaveCounter: Int64;
+begin
+  QueryPerformanceCounter(Result);
+end;
+
+function SaveMilliseconds(Started: Int64): Double;
+begin
+  if SaveCounterFrequency > 0 then Result := (SaveCounter - Started) * 1000.0 / SaveCounterFrequency
+  else Result := 0.0;
+end;
 
 procedure TPdfOutputCheck.Check(const Path: string);
 const
@@ -112,7 +133,9 @@ var
   Secret: RawByteString;
   I, Count: Integer;
   Deadline: QWord;
+  Started: Int64;
 begin
+  Started := SaveCounter;
   Job := TProcess.Create(nil);
   try
     Job.CurrentDirectory := AppFolder;
@@ -164,6 +187,7 @@ begin
       Job.WaitOnExit(1000);
     end;
     Job.Free;
+    ElapsedMs := SaveMilliseconds(Started);
   end;
 end;
 
@@ -391,19 +415,23 @@ var
   Working, Pending, Replacement: TPdfDocument;
   History: TRevisionHistory;
   Verifier: TPdfOutputCheck;
+  Started, Stage: Int64;
 begin
+  FSaveTiming := Default(TSaveTiming);
+  Started := SaveCounter;
   if Target = '' then Destination := FPath else Destination := AbsolutePath(Target);
   if Destination = '' then raise EPdf.Create('An output path is required for a new PDF');
   InPlace := (FPath <> '') and SamePath(FPath, Destination);
   Signed := Length(FDocument.Signatures) > 0;
   NeedsEdit := (EditName <> '') and not BytesEqual(FDocument.Bytes, EditData);
   if InPlace and not Full and not Dirty and not NeedsEdit and
-    ((Length(FDocument.RepairedBytes) = 0) or Signed) then
+    (not FDocument.Reconstructed or Signed) then
   begin
     if not FileExists(Destination) then
       raise EPdfSaveConflict.Create('The original PDF is no longer at its saved location. Choose another location to save it.');
     FSaveMethod := 'unchanged';
     FSaveWarning := False;
+    FSaveTiming.TotalMs := SaveMilliseconds(Started);
     Exit;
   end;
   if Full and Signed then raise EPdfPermission.Create('A full rewrite would invalidate the existing signatures');
@@ -419,8 +447,7 @@ begin
       Working := Pending;
     end;
     Bytes := Working.Bytes;
-    if not Signed and (Length(Working.RepairedBytes) > 0) then Bytes := Working.RepairedBytes;
-    if not Signed and (Full or not InPlace) then
+    if not Signed and (Full or not InPlace or Working.Reconstructed) then
     begin
       Q := Working.OpenObjects;
       try
@@ -439,6 +466,8 @@ begin
         Q.Free;
       end;
     end;
+    FSaveTiming.PrepareMs := SaveMilliseconds(Started);
+    Stage := SaveCounter;
     try
       VerifyPdf(Bytes, Working.Password, not Signed);
     except
@@ -455,6 +484,7 @@ begin
         end;
       end;
     end;
+    FSaveTiming.VerifyMs := SaveMilliseconds(Stage);
     if not BytesEqual(Bytes, Working.Bytes) then Replacement := TPdfDocument.Create(Bytes, Working.Password)
     else if Pending <> nil then
     begin
@@ -474,6 +504,7 @@ begin
     if InPlace and HasPdfPrefix(FSaved, Bytes) then Method := 'incremental';
     Verifier := TPdfOutputCheck.Create;
     Verifier.Password := Working.Password;
+    Stage := SaveCounter;
     SaveLock := LockSave(Destination);
     try
       if InPlace then
@@ -487,6 +518,8 @@ begin
         if not BytesEqual(Existing, FSaved) then
           raise EPdfSaveConflict.Create('The PDF changed on disk. Choose a different name to keep your work.');
       end;
+      FSaveTiming.ConflictCheckMs := SaveMilliseconds(Stage);
+      Stage := SaveCounter;
       try
         WriteAtomic(Destination, Bytes, True, @Verifier.Check);
       except
@@ -494,6 +527,7 @@ begin
           if InPlace then raise EPdfSaveConflict.Create('Windows could not replace the original PDF. ' + E.Message)
           else raise EPdf.Create('Windows could not save to the chosen location. ' + E.Message);
       end;
+      FSaveTiming.TemporaryFileMs := SaveMilliseconds(Stage) - Verifier.ElapsedMs;
     finally
       ReleaseMutex(SaveLock);
       CloseHandle(SaveLock);
@@ -525,6 +559,8 @@ begin
     FSaveMethod := Method;
     FSaveWarning := Verifier.HasWarnings;
   finally
+    if Verifier <> nil then FSaveTiming.ValidationMs := Verifier.ElapsedMs;
+    FSaveTiming.TotalMs := SaveMilliseconds(Started);
     Verifier.Free;
     Replacement.Free;
     Pending.Free;
@@ -718,4 +754,6 @@ begin
   raise EPdf.Create('No such open document');
 end;
 
+initialization
+  QueryPerformanceFrequency(SaveCounterFrequency);
 end.

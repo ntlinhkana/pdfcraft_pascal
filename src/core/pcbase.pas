@@ -43,6 +43,7 @@ type
 
 procedure InitPlatform;
 procedure InitWorker;
+function MonotonicMicroseconds: QWord;
 function Arguments: TStringArray;
 function AppFolder: string;
 function AppDataFolder: string;
@@ -93,6 +94,7 @@ var
   NumberFormat: TFormatSettings;
   InputBuffer: array[0..8191] of AnsiChar;
   InputPos, InputEnd: DWORD;
+  PerformanceFrequency: Int64;
 
 procedure InitPlatform;
 begin
@@ -108,6 +110,16 @@ procedure InitWorker;
 begin
   // The native libraries expect floating-point exceptions to be masked on every thread.
   SetExceptionMask([Low(TFPUException)..High(TFPUException)]);
+end;
+
+function MonotonicMicroseconds: QWord;
+var
+  Counter: Int64;
+begin
+  if (PerformanceFrequency > 0) and QueryPerformanceCounter(Counter) then
+    Result := QWord(Counter div PerformanceFrequency) * 1000000 +
+      QWord((Counter mod PerformanceFrequency) * 1000000 div PerformanceFrequency)
+  else Result := GetTickCount64 * 1000;
 end;
 
 function Arguments: TStringArray;
@@ -655,5 +667,6 @@ begin
 end;
 
 initialization
+  QueryPerformanceFrequency(PerformanceFrequency);
   InitPlatform;
 end.

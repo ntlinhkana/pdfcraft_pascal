@@ -5,7 +5,7 @@ unit pcmain;
 interface
 
 uses Classes, SysUtils, Types, Controls, Graphics, Forms, StdCtrls, ExtCtrls,
-  ComCtrls, Dialogs, Menus, ActnList, LCLType, fpjson, pcbase, pcdocument, pcsession,
+  ComCtrls, Dialogs, Menus, ActnList, LCLType, LMessages, fpjson, pcbase, pcdocument, pcsession,
   pccommands, pccontrol, pcview, pcgrid, pcdialogs, pcsettings, pcedits, pcchrome, pcreviewpanel, pcfind;
 
 type
@@ -30,7 +30,7 @@ type
     daCommentLock, daCommentHistory, daCommentImport, daCommentExport, daCommentExportSelected,
     daCommentAuthor, daFillInitials, daFillText, daFillDate, daFillCheck, daFillCross,
     daFillDot, daFillLine, daFillLock, daFillPreferences, daFillMove, daPrintArea, daPreviousView,
-    daNextView, daEnhanceScan);
+    daNextView, daEnhanceScan, daScrollSpeed);
   TToolMode = (tmAll, tmRead, tmEdit, tmConvert, tmSign);
   TInspectorSection = (isPages, isBookmarks, isComments, isFields, isLayers, isAttachments);
 
@@ -98,7 +98,7 @@ type
     FToolList, FFields, FLayers, FAttachments, FRecentList: TListBox;
     FRecentFiles: TStringList;
     FPageBox, FZoomBox, FFind, FOutlineFind, FCommentFind: TEdit;
-    FFindTimer, FUpdateTimer, FAutoSave, FWatchTimer: TTimer;
+    FUpdateTimer, FAutoSave, FWatchTimer: TTimer;
     FFindWorker: TPdfFindWorker;
     FMatches: TTextMatches;
     FBookmarks: TBookmarks;
@@ -108,8 +108,9 @@ type
     FQuery, FClosed, FLastError, FStatusMessage: string;
     FStatusUntil: QWord;
     FFindAt, FSnapshotVersion, FPopupIndex: Integer;
+    FFindCachedPages: Integer;
     FFindInputAt, FFindStartedAt, FFindFirstAt: QWord;
-    FFindFollowing: Boolean;
+    FFindFollowing, FFindPending: Boolean;
     FInitialized, FChanging, FNeedsInspector, FDark, FOrganizing, FReading, FFull: Boolean;
     FToolsShown, FInspectorShown, FFindShown: Boolean;
     FNormalBounds: TRect;
@@ -186,7 +187,7 @@ type
     procedure RedactionAction(CommandAction: TDesktopAction);
     procedure FindChanged(Sender: TObject);
     procedure FindOption(Sender: TObject);
-    procedure FindTick(Sender: TObject);
+    procedure FindReady(var Message: TLMessage); message FindReadyMessage;
     procedure FindKey(Sender: TObject; var Key: Word; Shift: TShiftState);
     procedure StepMatch(Delta: Integer);
     procedure OutlineChanged(Sender: TObject);
@@ -255,10 +256,12 @@ type
     procedure ControlPointer(const Method: string; Params: TJSONObject);
     procedure ControlKey(Params: TJSONObject);
   protected
+    procedure CreateWnd; override;
     procedure KeyDown(var Key: Word; Shift: TShiftState); override;
   public
     constructor Create(TheOwner: TComponent); override;
     destructor Destroy; override;
+    procedure DestroyWnd; override;
     procedure Start(const Files: TStringArray; TwoPaged, LayoutGiven, DefaultGiven: Boolean;
       Layout, DefaultLayout: TViewLayout);
     procedure StartControl(Port: Word; const TokenFile: string);
@@ -307,7 +310,7 @@ const
     'Import comments…', 'Export comments…', 'Export selected comments…', 'Comment author…',
     'Place initials…', 'Type form text…', 'Place date', 'Place checkmark', 'Place cross', 'Place dot',
     'Place line', 'Lock Fill & Sign items', 'Fill & Sign settings…', 'Move or resize placed item…', 'Print selected area',
-    'Previous view', 'Next view', 'Enhance scanned file…');
+    'Previous view', 'Next view', 'Enhance scanned file…', 'Scroll speed…');
 
   HomeTools: array[0..18] of TDesktopAction = (
     daExportText, daTypedSignature, daEditContent, daNew, daCombine, daOrganize,
@@ -370,9 +373,17 @@ const
     'comment.lock', 'comment.history', 'comment.import', 'comment.export', 'comment.export-selected',
     'comment.author', 'sign.fill.initials', 'sign.fill.text', 'sign.fill.date', 'sign.fill.check',
     'sign.fill.cross', 'sign.fill.dot', 'sign.fill.line', 'sign.fill.lock', 'sign.fill.preferences', 'sign.fill.move',
-    'doc.print-area', 'view.previous_view', 'view.next_view', 'ocr.enhance');
+    'doc.print-area', 'view.previous_view', 'view.next_view', 'ocr.enhance', 'view.scroll_speed');
   LayoutNames: array[TViewLayout] of string = ('continuous', 'single', 'two-up', 'two-up-continuous',
     'two-up-cover', 'two-up-continuous-cover');
+  ScrollSpeedNames: array[TScrollSpeed] of string = ('Slow', 'Normal', 'Fast');
+
+function ParseScrollSpeed(const Value: string): TScrollSpeed;
+begin
+  for Result := Low(TScrollSpeed) to High(TScrollSpeed) do
+    if SameText(Value, ScrollSpeedNames[Result]) then Exit;
+  raise EPdf.Create('Choose Slow, Normal, or Fast');
+end;
 
 function ParseLayout(const Value: string): TViewLayout;
 begin
@@ -489,7 +500,6 @@ destructor TMainWindow.Destroy;
 var
   I: Integer;
 begin
-  if FFindTimer <> nil then FFindTimer.Enabled := False;
   if FAutoSave <> nil then FAutoSave.Enabled := False;
   if FWatchTimer <> nil then FWatchTimer.Enabled := False;
   if FUpdateTimer <> nil then FUpdateTimer.Enabled := False;
@@ -511,6 +521,18 @@ begin
   FCommands.Free;
   FWorkspace.Free;
   inherited Destroy;
+end;
+
+procedure TMainWindow.CreateWnd;
+begin
+  inherited CreateWnd;
+  if FFindWorker <> nil then FFindWorker.NotifyWindow(Handle);
+end;
+
+procedure TMainWindow.DestroyWnd;
+begin
+  if FFindWorker <> nil then FFindWorker.NotifyWindow(0);
+  inherited DestroyWnd;
 end;
 
 procedure TMainWindow.BuildActions;
@@ -571,7 +593,8 @@ begin
     daEditContent, daChooseArtwork, daAddText, daEditText, daAddImage, daAddLink, daDecorate]);
   Put('&View', [daContinuous, daSingle, daTwoUp, daTwoUpContinuous, daTwoUpCover, daTwoUpContinuousCover,
     daFitPage, daFitWidth, daFitHeight, daZoomIn, daZoomOut,
-    daViewRotate, daPrevious, daNext, daPreviousView, daNextView, daRead, daAccessibleText, daFull, daDark, daTools, daInspector]);
+    daViewRotate, daPrevious, daNext, daPreviousView, daNextView, daRead, daAccessibleText, daFull, daDark,
+    daScrollSpeed, daTools, daInspector]);
   Put('&Pages', [daOrganize, daRotatePages, daDeletePages, daMoveEarlier, daMoveLater,
     daDuplicatePages, daReversePages, daReplacePages, daInsertBlank, daInsertPdf,
     daCombine, daExtract, daSplit, daPageLabel, daCrop,
@@ -956,6 +979,8 @@ begin
     ActionButton(FOrganizerBar, daSplit, 57, 'Split');
 
     FViewer := TPageView.Create(Self);
+    FViewer.ScrollSpeed := TScrollSpeed(EnsureRange(FSettings.Data.Get('scroll_speed', Ord(ssNormal)),
+      Ord(Low(TScrollSpeed)), Ord(High(TScrollSpeed))));
     FViewer.Parent := FReader;
     FViewer.Align := alClient;
     FViewer.Font.Assign(Font);
@@ -1048,10 +1073,6 @@ begin
     FRecentList.OnKeyDown := @PageKey;
     FRecentEmpty := AddLabel(Self, FRecentPanel, 'No recent files', 0, 64);
 
-    FFindTimer := TTimer.Create(Self);
-    FFindTimer.Enabled := False;
-    FFindTimer.Interval := 15;
-    FFindTimer.OnTimer := @FindTick;
     FUpdateTimer := TTimer.Create(Self);
     FUpdateTimer.Interval := 90;
     FUpdateTimer.OnTimer := @DelayInspector;
@@ -1612,6 +1633,7 @@ end;
 procedure TMainWindow.HideFind(Sender: TObject);
 begin
   FFindShown := False;
+  FindChanged(Self);
   ChangeVisibility;
   if FViewer.CanFocus then FViewer.SetFocus;
 end;
@@ -1868,7 +1890,7 @@ begin
   S := ActiveSession;
   case CommandAction of
     daOpen, daNew, daPalette, daTools, daInspector, daRead, daFull, daDark, daCombine,
-    daOcrFolder, daFromText, daFromImage, daFromClipboard, daFillPreferences, daQuit:
+    daOcrFolder, daFromText, daFromImage, daFromClipboard, daFillPreferences, daScrollSpeed, daQuit:
       Exit(True);
     daReopen: Exit(FClosed <> '');
     daCloseAll: Exit(FWorkspace.Count > 0);
@@ -2432,10 +2454,11 @@ var
   Request: TFindRequest;
   Session: TPdfSession;
 begin
-  FFindInputAt := GetTickCount64;
+  FFindInputAt := MonotonicMicroseconds;
   FFindStartedAt := 0;
   FFindFirstAt := 0;
-  FFindTimer.Enabled := False;
+  FFindCachedPages := 0;
+  FFindPending := False;
   FQuery := Trim(FFind.Text);
   FMatches := nil;
   FViewer.MatchOverlay(FMatches, -1);
@@ -2445,11 +2468,17 @@ begin
   Session := ActiveSession;
   if (FQuery = '') or not FFindShown or (Session = nil) then
   begin
-    if FFindWorker <> nil then FFindWorker.Cancel;
+    if FFindWorker <> nil then
+      if Session <> nil then FFindWorker.Cancel(Session.Doc.Bytes)
+      else FFindWorker.Cancel;
     Exit;
   end;
   FFindCount.Caption := 'Searching…';
-  if FFindWorker = nil then FFindWorker := TPdfFindWorker.Create;
+  if FFindWorker = nil then
+  begin
+    FFindWorker := TPdfFindWorker.Create;
+    FFindWorker.NotifyWindow(Handle);
+  end;
   Request := Default(TFindRequest);
   Request.Bytes := Session.Doc.Bytes;
   Request.Password := Session.Doc.Password;
@@ -2457,8 +2486,8 @@ begin
   Request.FromPage := Max(1, FViewer.Page);
   Request.MatchCase := FFindCaseButton.Selected;
   Request.WholeWords := FFindWordButton.Selected;
+  FFindPending := True;
   FFindWorker.Submit(Request);
-  FFindTimer.Enabled := True;
 end;
 
 procedure TMainWindow.FindOption(Sender: TObject);
@@ -2471,16 +2500,18 @@ begin
   if FFind.CanFocus then FFind.SetFocus;
 end;
 
-procedure TMainWindow.FindTick(Sender: TObject);
+procedure TMainWindow.FindReady(var Message: TLMessage);
 var
   Progress: TFindUpdate;
   Match: TTextMatch;
   I, At: Integer;
 begin
+  Message.Result := 0;
   if (FFindWorker = nil) or not FFindWorker.Take(Progress) then Exit;
   FFindStartedAt := Progress.StartedAt;
   FFindFirstAt := Progress.FirstMatchAt;
-  FFindTimer.Enabled := not Progress.Complete;
+  FFindCachedPages := Progress.CachedPages;
+  FFindPending := not Progress.Complete;
   if Progress.Error <> '' then FLastError := Progress.Error;
   for Match in Progress.Matches do
   begin
@@ -2508,7 +2539,7 @@ begin
   if FFindAt >= 0 then FFindCount.Caption := Format('%d of %d', [FFindAt + 1, Length(FMatches)])
   else if Progress.Complete then FFindCount.Caption := 'No matches'
   else FFindCount.Caption := '';
-  if FFindTimer.Enabled then FFindCount.Caption := FFindCount.Caption + UTF8String('  ·  Searching…')
+  if FFindPending then FFindCount.Caption := FFindCount.Caption + UTF8String('  ·  Searching…')
   else if Length(FMatches) >= FindResultLimit then
     FFindCount.Caption := FFindCount.Caption + UTF8String('  ·  Result limit');
   if Progress.Unreadable <> 0 then FFindCount.Caption := FFindCount.Caption +
@@ -3636,6 +3667,10 @@ begin
     daNew: Apply('doc_create');
     daSave: SaveView(FView, False);
     daSaveAs: SaveView(FView, True);
+    daScrollSpeed:
+      if ChooseValue(Self, 'Scroll speed', 'Mouse wheel and arrow keys', ScrollSpeedNames[FViewer.ScrollSpeed],
+        TStringArray.Create(ScrollSpeedNames[ssSlow], ScrollSpeedNames[ssNormal], ScrollSpeedNames[ssFast]),
+        False, Mode) then FViewer.ScrollSpeed := ParseScrollSpeed(Mode);
     daClose: CloseView(FViews.IndexOf(FView));
     daCloseAll: CloseAllViews;
     daRenameTab: RenameView(FView);
@@ -3991,6 +4026,7 @@ begin
   FSettings.Data.Integers['inspector_width'] := FInspector.Width;
   FSettings.Data.Booleans['dark'] := FDark;
   FSettings.Data.Integers['layout'] := Ord(FDefaultLayout);
+  FSettings.Data.Integers['scroll_speed'] := Ord(FViewer.ScrollSpeed);
   Recent := TJSONArray.Create;
   for Path in FRecentFiles do Recent.Add(Path);
   FSettings.Data.Arrays['recent'] := Recent;
@@ -4150,11 +4186,13 @@ var
   Viewport: TRect;
   Origin: TPoint;
   S: TPdfSession;
+  SaveTiming: TSaveTiming;
+  Scroll: TScrollStatistics;
 
-  function FindElapsed(Timestamp: QWord): Int64;
+  function FindElapsed(Timestamp: QWord): Double;
   begin
     if (FFindInputAt = 0) or (Timestamp < FFindInputAt) then Exit(-1);
-    Result := Timestamp - FFindInputAt;
+    Result := (Timestamp - FFindInputAt) / 1000.0;
   end;
 
 begin
@@ -4180,9 +4218,21 @@ begin
     ActiveInfo.Add('thumbnail_zoom', FThumbs.ThumbnailZoom);
     ActiveInfo.Add('highlight_fields', FViewer.HighlightFields);
     ActiveInfo.Add('render_quality', FViewer.PageRenderQuality);
+    Scroll := FViewer.ScrollStatistics;
+    ActiveInfo.Add('scroll', TJSONObject.Create(['x', FViewer.OffsetX, 'y', FViewer.OffsetY,
+      'frames', Scroll.Frames, 'inputs', Scroll.Inputs, 'delta_x', Scroll.DeltaX, 'delta_y', Scroll.DeltaY,
+      'interruptions', Scroll.Interruptions, 'resizes', Scroll.Resizes,
+      'last_frame_ms', Scroll.LastFrameMs, 'max_frame_ms', Scroll.MaxFrameMs]));
+    SaveTiming := S.SaveTiming;
+    if SaveTiming.TotalMs > 0 then
+      ActiveInfo.Add('save_timing', TJSONObject.Create(['prepare_ms', SaveTiming.PrepareMs,
+        'precheck_ms', SaveTiming.VerifyMs, 'conflict_check_ms', SaveTiming.ConflictCheckMs,
+        'temporary_file_ms', SaveTiming.TemporaryFileMs, 'validation_ms', SaveTiming.ValidationMs,
+        'total_ms', SaveTiming.TotalMs]));
     if FFindShown and (FQuery <> '') then
       ActiveInfo.Add('find', TJSONObject.Create(['matches', Length(FMatches),
-        'complete', not FFindTimer.Enabled, 'start_ms', FindElapsed(FFindStartedAt),
+        'complete', not FFindPending, 'start_ms', FindElapsed(FFindStartedAt),
+        'cached_pages', FFindCachedPages,
         'first_match_ms', FindElapsed(FFindFirstAt),
         'highlight_painted_ms', FindElapsed(FViewer.FirstMatchPaintAt)]));
     Viewport := FViewer.ViewportPageBounds;
@@ -4208,6 +4258,7 @@ begin
   Result.Add('read_mode', FReading);
   Result.Add('organize', FOrganizing);
   Result.Add('theme', IfThen(FDark, 'dark', 'light'));
+  Result.Add('scroll_speed', LowerCase(ScrollSpeedNames[FViewer.ScrollSpeed]));
   Result.Add('notice', FStatus.Caption);
   Result.Add('error', FLastError);
   Result.Add('modal', (ControlForm <> Self) or not IsWindowEnabled(Handle));
@@ -4796,6 +4847,7 @@ begin
           FViewer.Layout := NewLayout;
         end;
       'default-layout': FDefaultLayout := ParseLayout(Value);
+      'scroll_speed', 'scroll-speed': FViewer.ScrollSpeed := ParseScrollSpeed(Value);
       'page':
         begin
           if ActiveSession = nil then raise EPdf.Create('No document is open');

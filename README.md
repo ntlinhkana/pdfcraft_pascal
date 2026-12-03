@@ -18,15 +18,19 @@ Extract the portable archive into a writable folder and start `pdfcraft-pas.exe`
 
 Open the desktop command palette with `Ctrl+K`. Use `F4` for the Tools panel, `Shift+F4` for the Inspector and `Ctrl+G` for the next search match.
 
+Use **View → Scroll speed** to choose Slow, Normal, or Fast for the mouse wheel and arrow keys. Wheel animation follows the Windows animation setting and the display refresh rate.
+
 Save validates the temporary PDF in a separate process with the MuPDF bridge before replacing the destination. A validation failure keeps the pending edits in the editor.
 
 Open **Combine files** from Home or the command palette. Browse for files from one or more folders or paste a file path. Use **Move earlier** and **Move later** to set their order. **Combine** opens the result in a new tab, where **Save** gives it a filename.
 
-Open **Compare files** with a PDF active and choose a second PDF. Select a changed page pair to see both versions and the changed regions. **Report** shows the text and visual results for each page pair.
+Open **Compare files** with a PDF active and choose a second PDF. **Visual** compares corresponding pages. **Text** lists inserted, removed, and replaced words across page boundaries. Select a result to see its position in both versions. **Report** shows the comparison results.
 
 Use **Scan & OCR → Enhance scanned file** to reduce shadows or speckles in full-page scans without clearing their searchable text, links, or comments. Choose the pages and apply the cleanup. Undo restores the source scans.
 
 **Recognize text** supports Arabic, Chinese (Simplified), English, French, German, Hebrew, Japanese, vertical Japanese, Spanish and Vietnamese. Hold Ctrl when choosing languages for a multilingual scan. In automation, pass a language such as `eng+vie` to `ocr_recognize`.
+
+**Cancel** in OCR Verify discards pending recognition and corrections. In folder OCR, **Cancel** finishes the current file and keeps completed outputs. Choose an output folder separate from the input folder.
 
 Choose **Editable text PDF** in OCR to save verified words as editable page text in a separate PDF. This mode currently supports Windows-1252 characters. Use **Searchable PDF** for other scripts and to retain the original page appearance. **Dictionary** in OCR Verify saves accepted words for the selected language and skips them when navigating uncertain words. In automation, pass `output: "editable"` with `out` pointing to a new PDF, or pass `verify_only: true` with a `dictionary` array to see which words need review.
 
@@ -42,7 +46,7 @@ The **Fields** panel opens properties for the selected field. On PDFs with XFA, 
 
 **Edit a PDF → Edit text and images** selects artwork on the page. Drag it or a corner, or press `Shift+F10` for transforms, reversible cropping, export and other actions. **Choose artwork** reaches the same menu from the keyboard. **Document properties → Initial View** controls how the saved PDF opens.
 
-**Export a PDF** writes editable DOCX text, HTML with inline images, Markdown, RTF, or a PowerPoint presentation with one page image per slide. **Redact a PDF** marks rectangles or text matches and exports a fresh image-only PDF with the marked pixels covered. The image-only output loses text selection, links, form interaction and attachments.
+**Export a PDF** writes editable DOCX text, HTML with inline images, Markdown, RTF, or a PowerPoint presentation with one page image per slide. **Redact a PDF** marks rectangles or text matches. **Export redacted copy → Preserve unmarked text** removes marked content from a new file and retains text outside those areas. Choose **Image-only copy** when the source uses shared or partly covered graphics that cannot be removed without changing surrounding content. Image-only copies contain page pixels.
 
 ## Automation
 

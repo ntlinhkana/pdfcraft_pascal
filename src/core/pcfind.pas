@@ -4,10 +4,11 @@ unit pcfind;
 
 interface
 
-uses Classes, SysUtils, Windows, pcbase, pcdocument;
+uses Classes, SysUtils, Windows, pcbase, pcdocument, pcmptext;
 
 const
   FindResultLimit = 3000;
+  FindReadyMessage = WM_USER + $19B;
 
 type
   TFindRequest = record
@@ -22,6 +23,7 @@ type
     Unreadable: Integer;
     Error: string;
     StartedAt, FirstMatchAt: QWord;
+    CachedPages: Integer;
     Complete: Boolean;
   end;
 
@@ -33,8 +35,14 @@ type
     FRequest: TFindRequest;
     FUpdate: TFindUpdate;
     FHasUpdate: Boolean;
+    FNotifyWindow: HWND;
     FOpened: TPdfDocument;
+    FCache: array of TPdfSearchPage;
+    FCacheBytes: SizeUInt;
+    FCachedPages: Integer;
+    FCacheCase: Boolean;
     function IsCurrent(Serial: QWord): Boolean;
+    procedure ClearCache;
     procedure Publish(Serial: QWord; var Update: TFindUpdate);
     procedure Find(const Request: TFindRequest; Serial: QWord);
   protected
@@ -43,11 +51,15 @@ type
     constructor Create;
     destructor Destroy; override;
     procedure Submit(const Request: TFindRequest);
-    procedure Cancel;
+    procedure Cancel(const Retain: TBytes = nil);
+    procedure NotifyWindow(Window: HWND);
     function Take(out Update: TFindUpdate): Boolean;
   end;
 
 implementation
+
+const
+  SearchCacheLimit = 64 * 1024 * 1024;
 
 constructor TPdfFindWorker.Create;
 begin
@@ -85,9 +97,24 @@ begin
   SetEvent(FWake);
 end;
 
-procedure TPdfFindWorker.Cancel;
+procedure TPdfFindWorker.Cancel(const Retain: TBytes);
+var
+  Keep: TFindRequest;
 begin
-  Submit(Default(TFindRequest));
+  Keep := Default(TFindRequest);
+  Keep.Bytes := Retain;
+  Submit(Keep);
+end;
+
+procedure TPdfFindWorker.NotifyWindow(Window: HWND);
+begin
+  EnterCriticalSection(FLock);
+  try
+    FNotifyWindow := Window;
+    if (Window <> 0) and FHasUpdate then PostMessage(Window, FindReadyMessage, 0, 0);
+  finally
+    LeaveCriticalSection(FLock);
+  end;
 end;
 
 function TPdfFindWorker.Take(out Update: TFindUpdate): Boolean;
@@ -113,6 +140,16 @@ begin
   end;
 end;
 
+procedure TPdfFindWorker.ClearCache;
+var
+  Page: TPdfSearchPage;
+begin
+  for Page in FCache do Page.Free;
+  FCache := nil;
+  FCacheBytes := 0;
+  FCachedPages := 0;
+end;
+
 procedure TPdfFindWorker.Publish(Serial: QWord; var Update: TFindUpdate);
 var
   I, N: Integer;
@@ -127,7 +164,9 @@ begin
     FUpdate.Error := Update.Error;
     FUpdate.StartedAt := Update.StartedAt;
     FUpdate.FirstMatchAt := Update.FirstMatchAt;
+    FUpdate.CachedPages := Update.CachedPages;
     FUpdate.Complete := Update.Complete;
+    if not FHasUpdate and (FNotifyWindow <> 0) then PostMessage(FNotifyWindow, FindReadyMessage, 0, 0);
     FHasUpdate := True;
   finally
     LeaveCriticalSection(FLock);
@@ -140,28 +179,61 @@ var
   Update: TFindUpdate;
   Hits: TTextMatches;
   Doc: TPdfDocument;
+  IndexedPage: TPdfSearchPage;
+  Needle: TPCMSearchIndex;
+  OwnedPage: Boolean;
+  Memory: SizeUInt;
   PageIndex, I, N, Total, Offset: Integer;
   LastPublish: QWord;
 begin
   Update := Default(TFindUpdate);
-  Update.StartedAt := GetTickCount64;
+  Update.StartedAt := MonotonicMicroseconds;
   LastPublish := Update.StartedAt;
   Total := 0;
   try
+    if (Length(Request.Query) > 4096) or (Pos(#0, Request.Query) <> 0) then
+      raise EPdf.Create('Invalid text search query');
     if (FOpened = nil) or (Pointer(FOpened.Bytes) <> Pointer(Request.Bytes)) or
       (FOpened.Password <> Request.Password) then
     begin
+      ClearCache;
       FreeAndNil(FOpened);
       FOpened := TPdfDocument.Create(Request.Bytes, Request.Password);
     end;
+    if FCacheCase <> Request.MatchCase then
+    begin
+      ClearCache;
+      FCacheCase := Request.MatchCase;
+    end;
     Doc := FOpened;
+    Doc.Require(pcCopy);
+    SetLength(FCache, Doc.PageCount);
+    Needle := PCMIndexQuery(Request.Query, Request.MatchCase);
     for Offset := 0 to Doc.PageCount - 1 do
     begin
       if not IsCurrent(Serial) then Exit;
       PageIndex := (Request.FromPage - 1 + Offset) mod Doc.PageCount + 1;
       try
-        Hits := Doc.SearchPage(PageIndex, Request.Query, FindResultLimit - Total,
-          Request.MatchCase, Request.WholeWords);
+        IndexedPage := FCache[PageIndex - 1];
+        OwnedPage := IndexedPage = nil;
+        if OwnedPage then
+        begin
+          IndexedPage := Doc.IndexSearchPage(PageIndex, Request.MatchCase);
+          Memory := IndexedPage.MemoryBytes;
+          if Memory <= SearchCacheLimit - FCacheBytes then
+          begin
+            FCache[PageIndex - 1] := IndexedPage;
+            Inc(FCacheBytes, Memory);
+            Inc(FCachedPages);
+            OwnedPage := False;
+          end;
+        end;
+        try
+          Hits := IndexedPage.Search(Needle, FindResultLimit - Total, Request.WholeWords);
+        finally
+          if OwnedPage then IndexedPage.Free;
+        end;
+        Update.CachedPages := FCachedPages;
         if Length(Hits) > 0 then
         begin
           N := Length(Update.Matches);
@@ -170,7 +242,7 @@ begin
           Inc(Total, Length(Hits));
           if Update.FirstMatchAt = 0 then
           begin
-            Update.FirstMatchAt := GetTickCount64;
+            Update.FirstMatchAt := MonotonicMicroseconds;
             Publish(Serial, Update);
             LastPublish := Update.FirstMatchAt;
           end;
@@ -183,10 +255,10 @@ begin
           Update.Error := E.Message;
         end;
       end;
-      if (Length(Update.Matches) > 0) and (GetTickCount64 - LastPublish >= 30) then
+      if (Length(Update.Matches) > 0) and (MonotonicMicroseconds - LastPublish >= 30000) then
       begin
         Publish(Serial, Update);
-        LastPublish := GetTickCount64;
+        LastPublish := MonotonicMicroseconds;
       end;
     end;
   except
@@ -218,10 +290,16 @@ begin
       finally
         LeaveCriticalSection(FLock);
       end;
-      if Request.Query <> '' then Find(Request, Serial) else FreeAndNil(FOpened);
+      if Request.Query <> '' then Find(Request, Serial)
+      else if (FOpened <> nil) and (Pointer(FOpened.Bytes) <> Pointer(Request.Bytes)) then
+      begin
+        ClearCache;
+        FreeAndNil(FOpened);
+      end;
       Request := Default(TFindRequest);
     end;
   finally
+    ClearCache;
     FreeAndNil(FOpened);
   end;
 end;

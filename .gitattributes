@@ -1,3 +1,2 @@
 deps/** -text
 src/native/patches/*.patch text eol=lf whitespace=-blank-at-eol
-src/native/patches/*.patch text eol=lf

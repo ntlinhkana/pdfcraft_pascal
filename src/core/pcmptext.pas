@@ -11,6 +11,15 @@ type
     Start, Count: Integer;
   end;
   TPCMTextRanges = array of TPCMTextRange;
+  TPCMCharArray = array of TPCMChar;
+  TPCMCodepoints = array of LongWord;
+  TPCMSearchIndex = record
+    Values: TPCMCodepoints;
+    Owners: TIntArray;
+    Boundaries: array of Boolean;
+    Used: Integer;
+    WordBreak: Boolean;
+  end;
 
 function PCMRect(const Source: TPCMRect): TPdfRect;
 function PCMReadText(Chars: PPCMChar; Start, Count: Integer): string;
@@ -19,20 +28,14 @@ function PCMTextRects(Chars: PPCMChar; Start, Count: Integer): TPdfRects;
 function PCMTextPosition(Chars: PPCMChar; Count: Integer; X, Y, Tolerance: Double): Integer;
 function PCMSearchText(Chars: PPCMChar; Count: Integer; const Query: string;
   Limit: Integer; CaseSensitive, WholeWord: Boolean): TPCMTextRanges;
+function PCMIndexText(Chars: PPCMChar; Count: Integer; CaseSensitive: Boolean): TPCMSearchIndex;
+function PCMSearchIndexed(const Page, Needle: TPCMSearchIndex; Limit: Integer;
+  WholeWord: Boolean): TPCMTextRanges;
+function PCMIndexQuery(const Query: string; CaseSensitive: Boolean): TPCMSearchIndex;
 
 implementation
 
 uses Math, SysUtils, Character, UnicodeData, pcgeometry;
-
-type
-  TCodepoints = array of LongWord;
-  TSearchChars = record
-    Values: TCodepoints;
-    Owners: TIntArray;
-    Boundaries: array of Boolean;
-    Used: Integer;
-    WordBreak: Boolean;
-  end;
 
 function PCMRect(const Source: TPCMRect): TPdfRect;
 begin
@@ -198,7 +201,7 @@ begin
   end;
 end;
 
-procedure AppendSearchChar(var Text: TSearchChars; Code: LongWord; Owner: Integer;
+procedure AppendSearchChar(var Text: TPCMSearchIndex; Code: LongWord; Owner: Integer;
   CaseSensitive: Boolean);
 var
   NewSize: Integer;
@@ -244,13 +247,13 @@ begin
   Add(Code);
 end;
 
-procedure QueryChars(const Query: string; CaseSensitive: Boolean; out Needle: TSearchChars);
+function PCMIndexQuery(const Query: string; CaseSensitive: Boolean): TPCMSearchIndex;
 var
   Wide: UnicodeString;
   I: Integer;
   Code: LongWord;
 begin
-  Needle := Default(TSearchChars);
+  Result := Default(TPCMSearchIndex);
   Wide := UTF8Decode(Query);
   I := 1;
   while I <= Length(Wide) do
@@ -262,16 +265,27 @@ begin
       Code := ((Code - $D800) shl 10) + (Ord(Wide[I + 1]) - $DC00) + $10000;
       Inc(I);
     end;
-    AppendSearchChar(Needle, Code, 0, CaseSensitive);
+    AppendSearchChar(Result, Code, 0, CaseSensitive);
     Inc(I);
   end;
-  if (Needle.Used > 0) and (Needle.Values[Needle.Used - 1] = 32) then Dec(Needle.Used);
+  if (Result.Used > 0) and (Result.Values[Result.Used - 1] = 32) then Dec(Result.Used);
 end;
 
-function PCMSearchText(Chars: PPCMChar; Count: Integer; const Query: string;
-  Limit: Integer; CaseSensitive, WholeWord: Boolean): TPCMTextRanges;
+function PCMIndexText(Chars: PPCMChar; Count: Integer; CaseSensitive: Boolean): TPCMSearchIndex;
 var
-  Page, Needle: TSearchChars;
+  I: Integer;
+begin
+  Result := Default(TPCMSearchIndex);
+  SetLength(Result.Values, Count);
+  SetLength(Result.Owners, Count);
+  SetLength(Result.Boundaries, Count);
+  for I := 0 to Count - 1 do
+    AppendSearchChar(Result, Chars[I].Codepoint, I, CaseSensitive);
+end;
+
+function PCMSearchIndexed(const Page, Needle: TPCMSearchIndex; Limit: Integer;
+  WholeWord: Boolean): TPCMTextRanges;
+var
   Prefix: TIntArray;
   I, N, Matched, Start: Integer;
   Whole: Boolean;
@@ -282,8 +296,7 @@ var
   end;
 begin
   Result := nil;
-  QueryChars(Query, CaseSensitive, Needle);
-  if (Needle.Used = 0) or (Count = 0) then Exit;
+  if (Needle.Used = 0) or (Page.Used = 0) or (Limit <= 0) then Exit;
   SetLength(Prefix, Needle.Used);
   Matched := 0;
   for I := 1 to Needle.Used - 1 do
@@ -291,12 +304,6 @@ begin
     Advance(Needle.Values[I]);
     Prefix[I] := Matched;
   end;
-  Page := Default(TSearchChars);
-  SetLength(Page.Values, Count);
-  SetLength(Page.Owners, Count);
-  SetLength(Page.Boundaries, Count);
-  for I := 0 to Count - 1 do
-    AppendSearchChar(Page, Chars[I].Codepoint, I, CaseSensitive);
   Matched := 0;
   N := 0;
   for I := 0 to Page.Used - 1 do
@@ -320,6 +327,13 @@ begin
     Matched := 0;
   end;
   SetLength(Result, N);
+end;
+
+function PCMSearchText(Chars: PPCMChar; Count: Integer; const Query: string;
+  Limit: Integer; CaseSensitive, WholeWord: Boolean): TPCMTextRanges;
+begin
+  Result := PCMSearchIndexed(PCMIndexText(Chars, Count, CaseSensitive),
+    PCMIndexQuery(Query, CaseSensitive), Limit, WholeWord);
 end;
 
 end.

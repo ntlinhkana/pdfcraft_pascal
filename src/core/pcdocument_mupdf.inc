@@ -217,6 +217,53 @@ begin
   end;
 end;
 
+function TPdfSearchPage.Search(const Needle: TPCMSearchIndex; Limit: Integer; WholeWord: Boolean): TTextMatches;
+var
+  Hits: TPCMTextRanges;
+  I: Integer;
+begin
+  Result := nil;
+  Hits := PCMSearchIndexed(FIndex, Needle, Limit, WholeWord);
+  SetLength(Result, Length(Hits));
+  for I := 0 to High(Hits) do
+  begin
+    Result[I].Page := FPage;
+    Result[I].Start := Hits[I].Start;
+    Result[I].Count := Hits[I].Count;
+    Result[I].Rects := PCMTextRects(PPCMChar(Pointer(FChars)), Hits[I].Start, Hits[I].Count);
+  end;
+end;
+
+function TPdfSearchPage.MemoryBytes: SizeUInt;
+begin
+  Result := SizeUInt(Length(FChars)) * SizeOf(TPCMChar) +
+    SizeUInt(Length(FIndex.Values)) * (SizeOf(LongWord) + SizeOf(Integer) + SizeOf(Boolean));
+end;
+
+function TPdfDocument.IndexSearchPage(Index: Integer; CaseSensitive: Boolean): TPdfSearchPage;
+var
+  Chars: PPCMChar;
+  Count: Integer;
+begin
+  Require(pcCopy);
+  Result := TPdfSearchPage.Create;
+  try
+    EnterCriticalSection(FMuLock);
+    try
+      Chars := MuText(Index, Count);
+      Result.FPage := Index;
+      SetLength(Result.FChars, Count);
+      if Count > 0 then Move(Chars^, Result.FChars[0], Count * SizeOf(TPCMChar));
+    finally
+      LeaveCriticalSection(FMuLock);
+    end;
+    Result.FIndex := PCMIndexText(PPCMChar(Pointer(Result.FChars)), Count, CaseSensitive);
+  except
+    Result.Free;
+    raise;
+  end;
+end;
+
 function TPdfDocument.StyledText(Index: Integer): TStyledTextRuns;
 var
   Chars: PPCMChar;

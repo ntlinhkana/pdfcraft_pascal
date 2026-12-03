@@ -2,11 +2,11 @@
 
 PdfCraft-Pas uses the PdfCraft repository's MIT or Apache-2.0 terms. `scripts/make_resources.ps1` draws the application icon for the Windows resources. The icon is original to this port.
 
-The build uses files from these unmodified, pinned runtime packages. `scripts/fetch_dlls.ps1` records the source URL and SHA-256 for each archive, model and separately downloaded notice.
+The build uses files from these pinned runtime packages. The fetch and build scripts verify the source archives and record their hashes.
 
 | Component | Version and source | Licence |
 | --- | --- | --- |
-| MuPDF | Artifex Software MuPDF 1.28.7, built from the verified [Windows-compatible source archive](https://mupdf.com/downloads/archive/mupdf-1.28.7-source.tar.gz) by `scripts/build_mupdf.ps1`. The script builds the project-owned `pdfcraft_mupdf.dll` from `src/native/` and installs MuPDF's third-party and font notices. | AGPL-3.0-or-later for MuPDF. See `licenses/mupdf/` in the portable build. |
+| MuPDF | Artifex Software MuPDF 1.28.7, built from the verified [source archive](https://mupdf.com/downloads/archive/mupdf-1.28.7-source.tar.gz). `scripts/build_mupdf.ps1` applies `src/native/patches/jbig2-intermediate-regions.patch`, links it into `pdfcraft_mupdf.dll`, and packages the patch with MuPDF's third-party and font notices. | AGPL-3.0-or-later for MuPDF. See `licenses/mupdf/` in the portable build. |
 | CPython and Pillow | [CPython 3.13.17](https://www.python.org/downloads/release/python-31317/) and [Pillow 13.0.0](https://pypi.org/project/pillow/13.0.0/), pinned and bundled offline by `scripts/fetch_scan_worker.ps1`. The scan cleanup worker is original to this port. | PSF and MIT-CMU with embedded Python and Pillow licence notices. |
 | PDFium | `deps/pdfium/` retains the previous Chromium 8193 Windows x64 [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium%2F8193) dependency for legacy comparison. | MIT for the package, BSD-3-Clause for PDFium, and third-party notices under `deps/pdfium/licenses/` |
 | qpdf | `deps/qpdf/qpdf-12.4.2-msvc64/bin/` retains qpdf 12.4.2 MSVC x64 as an independent QA verifier from [qpdf releases](https://github.com/qpdf/qpdf/releases/tag/v12.4.2). | Apache-2.0, with the upstream notice under `deps/notices/` |
