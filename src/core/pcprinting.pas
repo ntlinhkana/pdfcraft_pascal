@@ -45,20 +45,14 @@ procedure PrintDocument(Doc: TPdfDocument; const Title, PrinterName: string;
   const Config: TPrintConfig);
 procedure PrintToDevice(Doc: TPdfDocument; const Title: string; DC: HDC;
   const Config: TPrintConfig);
-function PickPrintDevice(Owner: HWND; Pages: Integer; out Device: HDC;
-  out FromPage, ToPage, Copies: Integer; out Collate: Boolean): Boolean;
+function PickPrintDevice(Owner: HWND; out Device: HDC; out Copies: Integer; out Collate: Boolean): Boolean;
 
 implementation
 
-uses Classes, Types, Math, StrUtils, pcgeometry, pcqpdf, pcqpdfapi, pccontent, pcpages, pcpdfsyntax, pcsession;
+uses Classes, Types, Math, StrUtils, WinSpool, pcgeometry, pcqpdf, pcqpdfapi, pccontent, pcpages, pcpdfsyntax, pcsession;
 
 const
-  PageRangeFlag = $00000002;
-  PrintCollateFlag = $00000010;
-  DisableSelectionFlag = $00000004;
-  ReturnDeviceFlag = $00000100;
   NoPrintToFileFlag = $00080000;
-  HidePrintToFileFlag = $00100000;
   DisableCurrentPageFlag = $00800000;
   PrintTile = 900;
 
@@ -85,6 +79,11 @@ function DialogError: DWORD; stdcall; external 'comdlg32.dll' name 'CommDlgExten
 function StartPrint(DC: HDC; const Job: TPrintStart): LongInt; stdcall; external 'gdi32.dll' name 'StartDocW';
 function DefaultPrinter(Name: PWideChar; var Size: DWORD): LongBool; stdcall;
   external 'winspool.drv' name 'GetDefaultPrinterW';
+
+procedure NoAvailablePrinter;
+begin
+  raise EPdf.Create('Windows has no available printer. Choose Save as PDF to create a print-ready file.');
+end;
 
 function DefaultPrint(const Pages: TIntArray): TPrintConfig;
 begin
@@ -483,13 +482,30 @@ begin
   Result := HasArea(Box);
 end;
 
+function UprightAppearance(const Placement: TPdfAffine; const Rect: TPdfRect; Turns: Integer): TPdfAffine;
+var
+  X, Y: Double;
+  Rotation: TPdfAffine;
+begin
+  // ISO 32000-1 12.5.3 anchors NoRotate at the annotation's upper left.
+  X := Rect.Left;
+  Y := Rect.Top;
+  case Turns of
+    1: Rotation := Affine(0, 1, -1, 0, X + Y, Y - X);
+    2: Rotation := Affine(-1, 0, 0, -1, 2 * X, 2 * Y);
+    3: Rotation := Affine(0, -1, 1, 0, X - Y, Y + X);
+    else Exit(Placement);
+  end;
+  Result := Compose(Rotation, Placement);
+end;
+
 function PrintedForm(Doc: TPdfDocument; Source, Target: TQPdf; Page: Integer; Marks: Boolean): TQObj;
 var
   PageRef, ObjectRef, Dict, Resource, XObjects, PropertyList, Layer, Group, Annotations, Annot, Normal, M: TQObj;
   Box, Rect, Extent: TPdfRect;
   Transform: TPdfAffine;
   ProgramText, LabelText, LayerName: RawByteString;
-  I, Count, Flags: Integer;
+  I, Count, Flags, Turns: Integer;
   SX, SY: Double;
 begin
   PageRef := Source.Page(Page);
@@ -502,6 +518,8 @@ begin
   Resource := CopyDictionary(Target, Resource);
   if Marks then
   begin
+    Turns := Source.IntegerValue(Source.InheritedKey(PageRef, '/Rotate')) mod 360;
+    Turns := (((Turns + 360) mod 360 + 45) div 90) mod 4;
     XObjects := CopyDictionary(Target, Target.Key(Resource, '/XObject'));
     PropertyList := CopyDictionary(Target, Target.Key(Resource, '/Properties'));
     Annotations := Source.Key(PageRef, '/Annots');
@@ -534,6 +552,9 @@ begin
       SX := (Rect.Right - Rect.Left) / (Extent.Right - Extent.Left);
       SY := (Rect.Top - Rect.Bottom) / (Extent.Top - Extent.Bottom);
       Transform := Affine(SX, 0, 0, SY, Rect.Left - SX * Extent.Left, Rect.Bottom - SY * Extent.Bottom);
+      // Text annotations have implicit NoRotate even when the flag is clear.
+      if (Flags and 16 <> 0) or (Source.NameValue(Source.Key(Annot, '/Subtype')) = '/Text') then
+        Transform := UprightAppearance(Transform, Rect, Turns);
       LabelText := '/PCprintAnnot' + IntToStr(I);
       while Target.Has(XObjects, LabelText) do LabelText := LabelText + 'a';
       Target.Put(XObjects, LabelText, Target.Foreign(Source, Normal));
@@ -783,21 +804,30 @@ begin
   end;
 end;
 
-function PickPrintDevice(Owner: HWND; Pages: Integer; out Device: HDC;
-  out FromPage, ToPage, Copies: Integer; out Collate: Boolean): Boolean;
+function PickPrintDevice(Owner: HWND; out Device: HDC; out Copies: Integer; out Collate: Boolean): Boolean;
 var
   State: TPrintDialogData;
-  Code: DWORD;
+  Code, Required, Returned: DWORD;
 begin
+  // Level 4 checks locally known queues without contacting network printers.
+  Required := 0;
+  Returned := 0;
+  if EnumPrintersW(PRINTER_ENUM_LOCAL or PRINTER_ENUM_CONNECTIONS, nil, 4, nil, 0, @Required, @Returned) then
+  begin
+    if Returned = 0 then NoAvailablePrinter;
+  end
+  else if GetLastError = RPC_S_SERVER_UNAVAILABLE then NoAvailablePrinter;
+
   State := Default(TPrintDialogData);
   State.Size := SizeOf(State);
   State.Owner := Owner;
-  State.Flags := ReturnDeviceFlag or DisableSelectionFlag or DisableCurrentPageFlag or
-    NoPrintToFileFlag or HidePrintToFileFlag;
+  // The app's layout owns the source range, including imposition.
+  State.Flags := PD_RETURNDC or PD_NOSELECTION or PD_NOPAGENUMS or DisableCurrentPageFlag or
+    NoPrintToFileFlag or PD_HIDEPRINTTOFILE;
   State.MinPage := 1;
-  State.MaxPage := Min(High(Word), Pages);
+  State.MaxPage := 1;
   State.FromPage := 1;
-  State.ToPage := State.MaxPage;
+  State.ToPage := 1;
   State.Copies := 1;
   Device := 0;
   try
@@ -805,19 +835,17 @@ begin
     if not Result then
     begin
       Code := DialogError();
-      if Code <> 0 then raise EPdf.CreateFmt('Windows print setup failed (%x)', [Code]);
+      case Code of
+        0: ;
+        PDERR_NODEVICES, PDERR_NODEFAULTPRN, PDERR_PRINTERNOTFOUND: NoAvailablePrinter;
+        else raise EPdf.CreateFmt('Windows could not open print setup (%x)', [Code]);
+      end;
       Exit;
     end;
+    if State.Device = 0 then raise EPdf.Create('Windows did not return a printer device');
     Device := State.Device;
-    FromPage := 1;
-    ToPage := Pages;
-    if (State.Flags and PageRangeFlag) <> 0 then
-    begin
-      FromPage := State.FromPage;
-      ToPage := State.ToPage;
-    end;
     Copies := Max(1, State.Copies);
-    Collate := (State.Flags and PrintCollateFlag) <> 0;
+    Collate := (State.Flags and PD_COLLATE) <> 0;
   finally
     if State.DeviceMode <> 0 then GlobalFree(State.DeviceMode);
     if State.DeviceNames <> 0 then GlobalFree(State.DeviceNames);

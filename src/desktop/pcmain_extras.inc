@@ -887,7 +887,7 @@ var
   Config: TPrintConfig;
   Destination: TPrintDestination;
   Device, PrintDevice: HDC;
-  First, Last, Copies: Integer;
+  Copies: Integer;
   Collate, AsImage: Boolean;
   Path, Paper, Orientation: string;
   Params: TJSONObject;
@@ -922,9 +922,8 @@ begin
     Exit;
   end;
   Device := 0;
-  if not PickPrintDevice(Handle, S.Doc.PageCount, Device, First, Last, Copies, Collate) then Exit;
+  if not PickPrintDevice(Handle, Device, Copies, Collate) then Exit;
   try
-    if not Config.HasArea and ((First > 1) or (Last < S.Doc.PageCount)) then Config.Pages := SlicePages(First, Last);
     if Copies > 1 then
     begin
       Config.Copies := Copies;
