@@ -2,6 +2,7 @@
 #include <mupdf/fitz.h>
 #include <mupdf/pdf.h>
 #include <windows.h>
+#include <process.h>
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
@@ -12,6 +13,7 @@
 #define PCMO_CONTENT_LIMIT ((size_t)64 * 1024 * 1024)
 #define PCMO_OBJECT_LIMIT 4000000u
 #define PCMO_VALIDATE_BYTES ((size_t)2 * 1024 * 1024 * 1024)
+#define PCMO_PARALLEL_MIN_BYTES ((size_t)32 * 1024 * 1024)
 #define PCMO_TRAILER_REF UINT32_MAX
 
 typedef struct pcmo_import_map {
@@ -24,6 +26,8 @@ typedef struct pcmo_import_map {
 struct pcmo_doc {
     fz_context *ctx;
     pdf_document *pdf;
+    const void *source_bytes;
+    size_t source_length;
     LONG64 id;
     pdf_obj **objects;
     uint32_t used, capacity;
@@ -91,6 +95,8 @@ int PCM_CALL pcmo_open(const void *bytes, size_t length, const char *password,
         return report(error, PCM_ERROR, "Could not initialize MuPDF");
     }
     doc->ctx = ctx;
+    doc->source_bytes = bytes;
+    doc->source_length = length;
     doc->id = InterlockedIncrement64(&next_document);
     fz_set_warning_callback(ctx, capture_warning, doc);
     fz_set_error_callback(ctx, ignore_error, NULL);
@@ -392,17 +398,149 @@ static void insert_page(pcmo_doc *doc, pcmo_doc *source, pdf_obj *object, int in
         fz_rethrow(ctx);
 }
 
-static void drain_stream(fz_context *ctx, fz_stream *stream, size_t *total, size_t limit)
+enum { VALIDATION_WORKERS = 4, VALIDATION_RANGE = 16 };
+
+typedef struct pcmo_stream_checks {
+    volatile LONG cursor;
+    volatile LONG stopped;
+    volatile LONG64 bytes;
+    int objects;
+} pcmo_stream_checks;
+
+typedef struct pcmo_stream_worker {
+    pcmo_stream_checks *checks;
+    const void *bytes;
+    size_t length;
+    pcm_error error;
+} pcmo_stream_worker;
+
+static int finished_checking(pcmo_stream_checks *checks)
+{
+    return InterlockedCompareExchange(&checks->stopped, 0, 0) != 0;
+}
+
+static void drain_stream(fz_context *ctx, fz_stream *stream, pcmo_stream_checks *checks)
 {
     unsigned char block[16384];
     size_t n;
-    while ((n = fz_read(ctx, stream, block, sizeof(block))) != 0) {
-        if (n > limit - *total)
+    while (!finished_checking(checks) && (n = fz_read(ctx, stream, block, sizeof(block))) != 0) {
+        if (InterlockedAdd64(&checks->bytes, (LONG64)n) > (LONG64)PCMO_VALIDATE_BYTES)
             fz_throw(ctx, FZ_ERROR_LIMIT, "Decoded PDF streams exceed the validation limit");
-        *total += n;
     }
     if (stream->error)
         fz_throw(ctx, FZ_ERROR_FORMAT, "A PDF stream could not be decoded");
+}
+
+static void check_stream_ranges(pcmo_doc *doc, pcmo_stream_checks *checks, pcm_error *error)
+{
+    fz_context *ctx = doc->ctx;
+    fz_stream *input = NULL;
+    fz_var(input);
+    fz_try(ctx) {
+        if (pdf_xref_len(ctx, doc->pdf) != checks->objects)
+            fz_throw(ctx, FZ_ERROR_FORMAT, "PDF readback found different object counts");
+        while (!finished_checking(checks)) {
+            LONG first = InterlockedExchangeAdd(&checks->cursor, VALIDATION_RANGE);
+            if (first >= checks->objects)
+                break;
+            for (int i = first; i < checks->objects && i - first < VALIDATION_RANGE; ++i) {
+                if (finished_checking(checks))
+                    break;
+                if (!pdf_obj_num_is_stream(ctx, doc->pdf, i))
+                    continue;
+                input = pdf_open_stream_number(ctx, doc->pdf, i);
+                drain_stream(ctx, input, checks);
+                fz_drop_stream(ctx, input);
+                input = NULL;
+            }
+        }
+        fz_flush_warnings(ctx);
+        if (doc->warnings)
+            fz_throw(ctx, FZ_ERROR_FORMAT, "%s", doc->last_warning);
+    }
+    fz_always(ctx)
+        fz_drop_stream(ctx, input);
+    fz_catch(ctx) {
+        report(error, PCM_ERROR, fz_caught_message(ctx));
+        InterlockedExchange(&checks->stopped, 1);
+    }
+}
+
+static unsigned __stdcall run_stream_worker(void *argument)
+{
+    pcmo_stream_worker *worker = argument;
+    pcmo_doc *doc = NULL;
+    if (pcmo_open(worker->bytes, worker->length, NULL, &doc, &worker->error) == PCM_OK) {
+        check_stream_ranges(doc, worker->checks, &worker->error);
+        pcmo_close(doc);
+    } else {
+        InterlockedExchange(&worker->checks->stopped, 1);
+    }
+    return 0;
+}
+
+static int use_stream_workers(pcmo_doc *doc, int len)
+{
+    fz_context *ctx = doc->ctx;
+    if (doc->source_length < PCMO_PARALLEL_MIN_BYTES || doc->pdf->crypt ||
+        pdf_has_unsaved_changes(ctx, doc->pdf) || len < VALIDATION_RANGE * VALIDATION_WORKERS)
+        return 0;
+
+    /* Keep memory-intensive and parametrized filters on the serial path. */
+    for (int i = 1; i < len; ++i) {
+        if (!pdf_obj_num_is_stream(ctx, doc->pdf, i))
+            continue;
+        pdf_obj *stream = pdf_cache_object(ctx, doc->pdf, i)->obj;
+        pdf_obj *filter = pdf_dict_geta(ctx, stream, PDF_NAME(Filter), PDF_NAME(F));
+        if (pdf_dict_geta(ctx, stream, PDF_NAME(DecodeParms), PDF_NAME(DP)))
+            return 0;
+        if (!filter || pdf_name_eq(ctx, filter, PDF_NAME(FlateDecode)) ||
+            pdf_name_eq(ctx, filter, PDF_NAME(Fl)))
+            continue;
+        if (!pdf_name_eq(ctx, filter, PDF_NAME(DCTDecode)) && !pdf_name_eq(ctx, filter, PDF_NAME(DCT)))
+            return 0;
+        int w = pdf_dict_get_int(ctx, stream, PDF_NAME(Width));
+        int h = pdf_dict_get_int(ctx, stream, PDF_NAME(Height));
+        if (w < 1 || h < 1 || (int64_t)w * h > 16000000)
+            return 0;
+    }
+    return 1;
+}
+
+static void validate_streams(pcmo_doc *doc)
+{
+    fz_context *ctx = doc->ctx;
+    pcmo_stream_checks checks = { .cursor = 1, .objects = pdf_xref_len(ctx, doc->pdf) };
+    pcmo_stream_worker workers[VALIDATION_WORKERS - 1] = {0};
+    HANDLE threads[VALIDATION_WORKERS - 1];
+    pcm_error primary_error = {0};
+    int children = 0;
+
+    /* Each worker owns a context and reads the same immutable source bytes. */
+    if (use_stream_workers(doc, checks.objects)) {
+        SYSTEM_INFO system;
+        GetSystemInfo(&system);
+        for (unsigned i = 1; i < VALIDATION_WORKERS && i < system.dwNumberOfProcessors; ++i) {
+            pcmo_stream_worker *worker = &workers[children];
+            worker->bytes = doc->source_bytes;
+            worker->length = doc->source_length;
+            worker->checks = &checks;
+            uintptr_t handle = _beginthreadex(NULL, 0, run_stream_worker, worker, 0, NULL);
+            if (!handle)
+                break;
+            threads[children++] = (HANDLE)handle;
+        }
+    }
+    check_stream_ranges(doc, &checks, &primary_error);
+    for (int i = 0; i < children; ++i) {
+        WaitForSingleObject(threads[i], INFINITE);
+        CloseHandle(threads[i]);
+    }
+    if (primary_error.message[0])
+        fz_throw(ctx, FZ_ERROR_FORMAT, "%s", primary_error.message);
+    for (int i = 0; i < children; ++i)
+        if (workers[i].error.message[0])
+            fz_throw(ctx, FZ_ERROR_FORMAT, "%s", workers[i].error.message);
 }
 
 static int64_t count_page_leaves(fz_context *ctx, pdf_obj *node, pdf_mark_bits *seen,
@@ -452,24 +590,7 @@ static void validate_document(pcmo_doc *doc, int strict, pcmo_args *args)
         fz_throw(ctx, FZ_ERROR_FORMAT, "The PDF required structural repair during validation");
     if (strict >= 2) {
         validate_page_tree(ctx, doc->pdf);
-        size_t total = 0;
-        fz_stream *input = NULL;
-        fz_var(input);
-        fz_try(ctx) {
-            int len = pdf_xref_len(ctx, doc->pdf);
-            for (int i = 1; i < len; ++i) {
-                if (!pdf_obj_num_is_stream(ctx, doc->pdf, i))
-                    continue;
-                input = pdf_open_stream_number(ctx, doc->pdf, i);
-                drain_stream(ctx, input, &total, PCMO_VALIDATE_BYTES);
-                fz_drop_stream(ctx, input);
-                input = NULL;
-            }
-        }
-        fz_always(ctx)
-            fz_drop_stream(ctx, input);
-        fz_catch(ctx)
-            fz_rethrow(ctx);
+        validate_streams(doc);
     }
     fz_flush_warnings(ctx);
     args->out_integer = doc->warnings;
