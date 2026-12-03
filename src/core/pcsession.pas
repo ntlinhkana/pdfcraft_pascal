@@ -111,6 +111,7 @@ type
     FJob: TProcess;
     FOriginal: THandle;
     FDeadline: QWord;
+    FDiagnostic: RawByteString;
     procedure ReleaseOriginal;
     function Poll: Boolean;
   public
@@ -182,16 +183,25 @@ begin
 end;
 
 function TPdfOutputCheck.Poll: Boolean;
+const
+  DiagnosticLimit = 512;
 var
   PipeData: array[0..4095] of Byte;
-  Count: Integer;
+  Count, Saved: Integer;
 begin
   Result := not FJob.Running;
-  if Result then Exit;
-  if GetTickCount64 >= FDeadline then
+  if not Result and (GetTickCount64 >= FDeadline) then
     raise EPdf.Create('Checking the PDF before saving took too long. Try again.');
   Count := Min(SizeOf(PipeData), FJob.Output.NumBytesAvailable);
-  if Count > 0 then FJob.Output.Read(PipeData[0], Count);
+  if Count <= 0 then Exit;
+  Count := FJob.Output.Read(PipeData[0], Count);
+  Saved := Length(FDiagnostic);
+  Count := Min(Count, DiagnosticLimit - Saved);
+  if Count > 0 then
+  begin
+    SetLength(FDiagnostic, Saved + Count);
+    Move(PipeData[0], FDiagnostic[Saved + 1], Count);
+  end;
 end;
 
 procedure TPdfOutputCheck.Check(const Path: string);
@@ -200,12 +210,13 @@ const
   CheckTimeout = 30000;
   ShowProgressAfter = 125;
 var
-  Secret: RawByteString;
+  Secret, Detail: RawByteString;
   I: Integer;
   ShowAfter: QWord;
   Started: Int64;
 begin
   Started := SaveCounter;
+  FDiagnostic := '';
   FJob := TProcess.Create(nil);
   try
     FJob.CurrentDirectory := AppFolder;
@@ -251,9 +262,20 @@ begin
     case FJob.ExitStatus of
       0: HasWarnings := False;
       3: HasWarnings := True;
-
-      else raise EPdf.Create('MuPDF could not validate the PDF content. The file was not saved.');
-
+      else
+      begin
+        Detail := '';
+        if Copy(FDiagnostic, 1, 7) = 'MuPDF: ' then
+        begin
+          I := Pos(#10, FDiagnostic);
+          if I = 0 then I := Length(FDiagnostic) + 1;
+          Detail := Trim(Copy(FDiagnostic, 8, I - 8));
+          for I := 1 to Length(Detail) do
+            if Detail[I] < #32 then Detail[I] := ' ';
+          if Detail <> '' then Detail := ' ' + Detail;
+        end;
+        raise EPdf.Create('MuPDF could not validate the PDF content. The file was not saved.' + string(Detail));
+      end;
     end;
   finally
     if FJob.Running then
@@ -288,7 +310,11 @@ begin
     end;
     PDF := TQPdf.Create(ReadBytes(Path), Password);
     try
-      PDF.VerifyContent;
+      if PDF.VerifyContent then
+      begin
+        WriteStderr('MuPDF accepted the complete JBIG2 image with a standalone file header.' + LineEnding);
+        ExitCode := 3;
+      end;
     finally
       PDF.Free;
     end;

@@ -34,6 +34,7 @@ struct pcmo_doc {
     pcmo_import_map *imports;
     pdf_write_options write;
     int warnings;
+    int allow_jbig2_file_header, saw_jbig2_file_header;
     char last_warning[512];
 };
 
@@ -49,6 +50,18 @@ static int report(pcm_error *error, int code, const char *message)
 static void capture_warning(void *user, const char *message)
 {
     pcmo_doc *doc = user;
+    static const char repeated[] = "... repeated ";
+    if (strncmp(message, repeated, sizeof(repeated) - 1) == 0) {
+        const char *count = message + sizeof(repeated) - 1;
+        size_t digits = strspn(count, "0123456789");
+        if (digits && strcmp(count + digits, " times...") == 0)
+            return;
+    }
+    if (doc->allow_jbig2_file_header && strcmp(message,
+        "jbig2dec warning: JBIG2 file header ignored in supposedly embedded stream (segment 4294967295)") == 0) {
+        doc->saw_jbig2_file_header = 1;
+        return;
+    }
     if (doc->warnings < INT_MAX)
         ++doc->warnings;
     snprintf(doc->last_warning, sizeof(doc->last_warning), "%s", message);
@@ -403,6 +416,7 @@ enum { VALIDATION_WORKERS = 8, VALIDATION_RANGE = 16 };
 typedef struct pcmo_stream_checks {
     volatile LONG cursor;
     volatile LONG stopped;
+    volatile LONG jbig2_file_header;
     volatile LONG64 bytes;
     int objects;
 } pcmo_stream_checks;
@@ -419,16 +433,35 @@ static int finished_checking(pcmo_stream_checks *checks)
     return InterlockedCompareExchange(&checks->stopped, 0, 0) != 0;
 }
 
-static void drain_stream(fz_context *ctx, fz_stream *stream, pcmo_stream_checks *checks)
+static size_t drain_stream(fz_context *ctx, fz_stream *stream, pcmo_stream_checks *checks)
 {
     unsigned char block[16384];
-    size_t n;
+    size_t n, total = 0;
     while (!finished_checking(checks) && (n = fz_read(ctx, stream, block, sizeof(block))) != 0) {
         if (InterlockedAdd64(&checks->bytes, (LONG64)n) > (LONG64)PCMO_VALIDATE_BYTES)
             fz_throw(ctx, FZ_ERROR_LIMIT, "Decoded PDF streams exceed the validation limit");
+        total += n;
     }
     if (stream->error)
         fz_throw(ctx, FZ_ERROR_FORMAT, "A PDF stream could not be decoded");
+    return total;
+}
+
+static size_t jbig2_image_size(pcmo_doc *doc, int number)
+{
+    fz_context *ctx = doc->ctx;
+    pdf_obj *stream = pdf_cache_object(ctx, doc->pdf, number)->obj;
+    if (!pdf_name_eq(ctx, pdf_dict_geta(ctx, stream, PDF_NAME(Filter), PDF_NAME(F)), PDF_NAME(JBIG2Decode)) ||
+        !pdf_name_eq(ctx, pdf_dict_get(ctx, stream, PDF_NAME(Subtype)), PDF_NAME(Image)) ||
+        !pdf_is_null(ctx, pdf_dict_geta(ctx, stream, PDF_NAME(DecodeParms), PDF_NAME(DP))) ||
+        pdf_dict_get_int(ctx, stream, PDF_NAME(BitsPerComponent)) != 1)
+        return 0;
+
+    int width = pdf_dict_get_int(ctx, stream, PDF_NAME(Width));
+    int height = pdf_dict_get_int(ctx, stream, PDF_NAME(Height));
+    if (width < 1 || height < 1)
+        return 0;
+    return (((size_t)width + 7) / 8) * height;
 }
 
 static void check_stream_ranges(pcmo_doc *doc, pcmo_stream_checks *checks, pcm_error *error)
@@ -448,20 +481,32 @@ static void check_stream_ranges(pcmo_doc *doc, pcmo_stream_checks *checks, pcm_e
                     break;
                 if (!pdf_obj_num_is_stream(ctx, doc->pdf, i))
                     continue;
+                size_t jbig2_size = jbig2_image_size(doc, i);
+                doc->allow_jbig2_file_header = jbig2_size != 0;
+                doc->saw_jbig2_file_header = 0;
                 input = pdf_open_stream_number(ctx, doc->pdf, i);
-                drain_stream(ctx, input, checks);
+                size_t length = drain_stream(ctx, input, checks);
                 fz_drop_stream(ctx, input);
                 input = NULL;
+                doc->allow_jbig2_file_header = 0;
+                if (doc->saw_jbig2_file_header && !finished_checking(checks)) {
+                    if (length != jbig2_size)
+                        fz_throw(ctx, FZ_ERROR_FORMAT, "A JBIG2 image does not match its declared size");
+                    InterlockedExchange(&checks->jbig2_file_header, 1);
+                }
             }
         }
         fz_flush_warnings(ctx);
         if (doc->warnings)
             fz_throw(ctx, FZ_ERROR_FORMAT, "%s", doc->last_warning);
     }
-    fz_always(ctx)
+    fz_always(ctx) {
+        doc->allow_jbig2_file_header = 0;
         fz_drop_stream(ctx, input);
+    }
     fz_catch(ctx) {
         report(error, PCM_ERROR, fz_caught_message(ctx));
+        fz_ignore_error(ctx);
         InterlockedExchange(&checks->stopped, 1);
     }
 }
@@ -507,7 +552,7 @@ static int use_stream_workers(pcmo_doc *doc, int len)
     return 1;
 }
 
-static void validate_streams(pcmo_doc *doc)
+static int validate_streams(pcmo_doc *doc)
 {
     fz_context *ctx = doc->ctx;
     pcmo_stream_checks checks = { .cursor = 1, .objects = pdf_xref_len(ctx, doc->pdf) };
@@ -543,6 +588,7 @@ static void validate_streams(pcmo_doc *doc)
     for (int i = 0; i < children; ++i)
         if (workers[i].error.message[0])
             fz_throw(ctx, FZ_ERROR_FORMAT, "%s", workers[i].error.message);
+    return checks.jbig2_file_header != 0;
 }
 
 static int64_t count_page_leaves(fz_context *ctx, pdf_obj *node, pdf_mark_bits *seen,
@@ -592,7 +638,8 @@ static void validate_document(pcmo_doc *doc, int strict, pcmo_args *args)
         fz_throw(ctx, FZ_ERROR_FORMAT, "The PDF required structural repair during validation");
     if (strict >= 2) {
         validate_page_tree(ctx, doc->pdf);
-        validate_streams(doc);
+        if (validate_streams(doc))
+            args->flags = PCMO_VALIDATED_JBIG2_FILE_HEADER;
     }
     fz_flush_warnings(ctx);
     args->out_integer = doc->warnings;

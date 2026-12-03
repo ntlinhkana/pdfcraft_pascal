@@ -98,7 +98,7 @@ type
 
 function PdfXrefLength(Data: Pointer): LongInt;
 procedure WriteIncrementalObjects(Data: Pointer);
-procedure ValidatePdfContent(Data: Pointer);
+function ValidatePdfContent(Data: Pointer): Boolean;
 function ConvertPdfFontText(Data: Pointer; Font: TQObj; const Input: RawByteString;
   Encode: Boolean; out Metrics: TPdfTextMetrics): RawByteString;
 function PdfInlineImageSpan(Data: Pointer; Page: TQObj; Input: Pointer; Count: SizeUInt): SizeInt;

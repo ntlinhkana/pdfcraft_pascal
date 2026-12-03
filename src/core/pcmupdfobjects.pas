@@ -71,6 +71,7 @@ const
   PdfEncryptionRC4_128 = 3;
   PdfEncryptionAES128 = 4;
   PdfEncryptionAES256 = 5;
+  PdfValidatedJbig2FileHeader = 1;
 
 procedure LoadPdfObjectStore;
 procedure FreePdfObjectBuffer(Buffer: Pointer);

@@ -573,13 +573,14 @@ begin
   WriteObjects(Data, True);
 end;
 
-procedure ValidatePdfContent(Data: Pointer);
+function ValidatePdfContent(Data: Pointer): Boolean;
 var
   Command: TPdfObjectCommand;
 begin
   Command := Default(TPdfObjectCommand);
   Command.Option := 2;
   Native(Data).Execute(moValidate, Command);
+  Result := (Command.Flags and PdfValidatedJbig2FileHeader) <> 0;
 end;
 
 function ConvertPdfFontText(Data: Pointer; Font: TQObj; const Input: RawByteString;

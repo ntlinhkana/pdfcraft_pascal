@@ -35,6 +35,7 @@ enum pcmo_kind {
 };
 
 enum pcmo_encryption { PCMO_KEEP, PCMO_REMOVE, PCMO_RC4_40, PCMO_RC4_128, PCMO_AES_128, PCMO_AES_256 };
+enum pcmo_validation_notice { PCMO_VALIDATED_JBIG2_FILE_HEADER = 1u };
 
 /* Initialize this record to zero before every call. The operation selects input
    fields and fills the result fields. Page, array, and dictionary indexes are

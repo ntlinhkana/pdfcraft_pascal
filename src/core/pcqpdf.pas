@@ -21,7 +21,7 @@ type
     destructor Destroy; override;
     procedure Check(const Operation: string; Status: Integer = 0; Strict: Boolean = False);
     procedure Verify(Strict: Boolean = True);
-    procedure VerifyContent;
+    function VerifyContent: Boolean;
     function ReadWarnings: TStringArray;
     procedure BeginWrite;
     function EndWrite: TBytes;
@@ -130,11 +130,9 @@ begin
   Check('PDF validation', qpdf_check_pdf(FHandle), Strict);
 end;
 
-procedure TQPdf.VerifyContent;
+function TQPdf.VerifyContent: Boolean;
 begin
-
-  ValidatePdfContent(FHandle);
-
+  Result := ValidatePdfContent(FHandle);
 end;
 
 function TQPdf.ReadWarnings: TStringArray;
