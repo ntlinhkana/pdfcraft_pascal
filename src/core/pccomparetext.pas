@@ -7,7 +7,8 @@ interface
 uses SysUtils, fpjson, pcdocument;
 
 procedure CompareDocumentWords(OldDoc, NewDoc: TPdfDocument; MaxPages: Integer; SameBytes: Boolean;
-  CancelEvent: THandle; Report: TJSONObject; out ChangedPages: TBytes);
+  CancelEvent: THandle; Report: TJSONObject; out ChangedPages: TBytes;
+  const SelectedNewPages: TBytes = nil);
 
 implementation
 
@@ -173,34 +174,37 @@ begin
   end;
 end;
 
+procedure WordPages(const Words: TWords; First, Limit: Integer; out FirstPage, LastPage: Integer);
+begin
+  FirstPage := 1;
+  if Length(Words) > 0 then FirstPage := Words[Min(First, High(Words))].Page;
+  LastPage := FirstPage;
+  if First < Limit then LastPage := Words[Limit - 1].Page;
+end;
+
 function DescribeWords(Doc: TPdfDocument; const Words: TWords; First, Limit: Integer;
   CancelEvent: THandle): TJSONObject;
 var
   Text: TStringBuilder;
   Locations, Rects: TJSONArray;
-  I, Last, NearIndex, Page: Integer;
+  I, Last, NearIndex, Page, LastPage: Integer;
 begin
   Locations := TJSONArray.Create;
   Result := TJSONObject.Create(['locations', Locations]);
   try
+    WordPages(Words, First, Limit, Page, LastPage);
+    Result.Add('page', Page);
+    Result.Add('last_page', LastPage);
     if First = Limit then
     begin
       NearIndex := Min(First, High(Words));
-      Page := 1;
       if NearIndex >= 0 then
-      begin
-        Page := Words[NearIndex].Page;
         Result.Add('near', TextRectangles(Doc, Words[NearIndex], Words[NearIndex]));
-      end;
-      Result.Add('page', Page);
-      Result.Add('last_page', Page);
       Result.Add('text', '');
       Result.Add('rects', TJSONArray.Create);
       Exit;
     end;
 
-    Result.Add('page', Words[First].Page);
-    Result.Add('last_page', Words[Limit - 1].Page);
     Text := TStringBuilder.Create;
     try
       for I := First to Limit - 1 do
@@ -237,7 +241,8 @@ begin
 end;
 
 procedure CompareDocumentWords(OldDoc, NewDoc: TPdfDocument; MaxPages: Integer; SameBytes: Boolean;
-  CancelEvent: THandle; Report: TJSONObject; out ChangedPages: TBytes);
+  CancelEvent: THandle; Report: TJSONObject; out ChangedPages: TBytes;
+  const SelectedNewPages: TBytes);
 const
   ChangeNames: array[TChangeKind] of string = ('inserted', 'deleted', 'replaced');
 var
@@ -248,20 +253,38 @@ var
   NextOld, NextNew: Integer;
   Kind: TChangeKind;
 
+  function MarkSelectedPages(First, Limit: Integer): Boolean;
+  var
+    Page, FirstPage, LastPage: Integer;
+  begin
+    if Length(SelectedNewPages) = 0 then Exit(True);
+    WordPages(NewWords, First, Limit, FirstPage, LastPage);
+    Result := False;
+    for Page := FirstPage to Min(LastPage, Min(Length(Changed), Length(SelectedNewPages))) do
+      if SelectedNewPages[Page - 1] <> 0 then
+      begin
+        Changed[Page - 1] := 1;
+        Result := True;
+      end;
+  end;
+
   procedure Matching(OldIndex, NewIndex: Integer);
   var
     Hunk: TJSONObject;
     Change: TChangeKind;
     I: Integer;
   begin
-    if (OldIndex > NextOld) or (NewIndex > NextNew) then
+    if ((OldIndex > NextOld) or (NewIndex > NextNew)) and MarkSelectedPages(NextNew, NewIndex) then
     begin
       if OldIndex = NextOld then Change := ckInserted
       else if NewIndex = NextNew then Change := ckDeleted
       else Change := ckReplaced;
       Inc(Counts[Change]);
-      for I := NextOld to OldIndex - 1 do Changed[OldWords[I].Page - 1] := 1;
-      for I := NextNew to NewIndex - 1 do Changed[NewWords[I].Page - 1] := 1;
+      if Length(SelectedNewPages) = 0 then
+      begin
+        for I := NextOld to OldIndex - 1 do Changed[OldWords[I].Page - 1] := 1;
+        for I := NextNew to NewIndex - 1 do Changed[NewWords[I].Page - 1] := 1;
+      end;
       if Changes.Count < ChangeLimit then
       begin
         Hunk := TJSONObject.Create(['kind', ChangeNames[Change]]);

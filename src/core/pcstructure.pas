@@ -19,7 +19,7 @@ function AccessibilityFigures(Doc: TPdfDocument): TJSONObject;
 function SetFigureAltText(Doc: TPdfDocument; Number: Integer; const Text: string): TBytes;
 function SanitizePdf(Doc: TPdfDocument; Metadata, Attachments, Actions: Boolean): TBytes;
 function ComparePdf(Left, Right: TPdfDocument; Raster, Text: Boolean; MaxPagePairs: Integer;
-  CancelEvent: THandle = 0): TJSONObject;
+  CancelEvent: THandle = 0; const SelectedPages: TIntArray = nil): TJSONObject;
 
 implementation
 
@@ -776,29 +776,62 @@ begin
 end;
 
 function ComparePdf(Left, Right: TPdfDocument; Raster, Text: Boolean; MaxPagePairs: Integer;
-  CancelEvent: THandle): TJSONObject;
+  CancelEvent: THandle; const SelectedPages: TIntArray): TJSONObject;
 var
   Pages, Regions: TJSONArray;
   Item: TJSONObject;
-  P, N, Changed, Pairs: Integer;
+  P, N, Changed, WordPages, Requested, Compared: Integer;
   LS, RS: TPageSize;
   A, B: TPixels;
-  TextChanges: TBytes;
-  SameDimensions, Identical, Same, TextSame, VisualSame: Boolean;
+  TextChanges, Scope: TBytes;
+  PairPages: TIntArray;
+  SameDimensions, Identical, Same, TextSame, VisualSame, Complete: Boolean;
 begin
   if not (Raster or Text) then raise EPdf.Create('Choose text comparison, visual comparison, or both');
   Left.Require(pcCopy);
   Right.Require(pcCopy);
   N := Max(Left.PageCount, Right.PageCount);
   if (MaxPagePairs < 1) or (MaxPagePairs > 5000) then raise EPdf.Create('Invalid page comparison limit');
-  Pairs := Min(N, MaxPagePairs);
+  WordPages := Min(N, MaxPagePairs);
+  if Length(SelectedPages) = 0 then
+  begin
+    PairPages := AllPages(WordPages);
+    Complete := WordPages = N;
+  end
+  else
+  begin
+    WordPages := N;
+    SetLength(Scope, Right.PageCount);
+    for P in SelectedPages do
+    begin
+      if (P < 1) or (P > Right.PageCount) then
+        raise EPdf.CreateFmt('Page %d is outside the newer PDF', [P]);
+      Scope[P - 1] := 1;
+    end;
+    SetLength(PairPages, Min(Length(SelectedPages), MaxPagePairs));
+    Requested := 0;
+    Compared := 0;
+    for P := 1 to Right.PageCount do
+      if Scope[P - 1] <> 0 then
+      begin
+        Inc(Requested);
+        if Compared = Length(PairPages) then Scope[P - 1] := 0
+        else
+        begin
+          PairPages[Compared] := P;
+          Inc(Compared);
+        end;
+      end;
+    SetLength(PairPages, Compared);
+    Complete := Compared = Requested;
+  end;
   Identical := BytesEqual(Left.Bytes, Right.Bytes);
   Pages := TJSONArray.Create;
   Result := TJSONObject.Create(['left_pages', Left.PageCount, 'right_pages', Right.PageCount,
-    'complete', Pairs = N, 'visual_compared', Raster, 'pages', Pages]);
+    'complete', Complete, 'visual_compared', Raster, 'pages', Pages]);
   try
-    if Text then CompareDocumentWords(Left, Right, Pairs, Identical, CancelEvent, Result, TextChanges);
-    for P := 1 to Pairs do
+    if Text then CompareDocumentWords(Left, Right, WordPages, Identical, CancelEvent, Result, TextChanges, Scope);
+    for P in PairPages do
     begin
       CheckComparison(CancelEvent);
       Item := TJSONObject.Create(['page', P]);

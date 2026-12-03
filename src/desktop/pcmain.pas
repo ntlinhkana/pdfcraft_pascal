@@ -83,7 +83,7 @@ type
     FHighlightButton, FSelectButton, FHandButton, FToolsBack: TChromeButton;
     FFindCaseButton, FFindWordButton: TChromeButton;
     FHomeCards: array[0..5] of TChromeButton;
-    FStartButtons: array[0..2] of TChromeButton;
+    FStartButtons: array[0..3] of TChromeButton;
     FModeButtons: array[TToolMode] of TChromeButton;
     FInspectorButtons: array[TInspectorSection] of TChromeButton;
     FToolMode: TToolMode;
@@ -200,6 +200,7 @@ type
     procedure SmallerThumbnails(Sender: TObject);
     procedure LargerThumbnails(Sender: TObject);
     function PickFile(Multi: Boolean; out Files: TStringArray): Boolean;
+    function PickSourceFiles(Multi: Boolean; out Files: TStringArray; const Prompt, Filter: string): Boolean;
     function PickSave(const SuggestedName, Filter, Extension: string; out Target: string): Boolean;
     function WaitForSaveValidation(Poll: TValidationPoll): Boolean;
     procedure OpenPath(const Path: string; Layout: TViewLayout; AskPassword: Boolean = True;
@@ -219,6 +220,7 @@ type
     procedure RotateSelection(Degrees: Integer);
     procedure MutatePages(CommandAction: TDesktopAction);
     procedure Combine;
+    procedure CompareFiles;
     procedure Extract;
     procedure Split;
     procedure EditField(Page: Integer; const FieldInfo: TFormField);
@@ -1047,6 +1049,11 @@ begin
     Button.Height := 32;
     Button.Style := cbPill;
     FStartButtons[2] := Button;
+    Button := ActionButton(FStartCard, daCompare, 148, 'Compare files', IconCompare);
+    Button.Top := 76;
+    Button.Height := 32;
+    Button.Style := cbPill;
+    FStartButtons[3] := Button;
     FStartCard.OnResize := @ResizeHomeStart;
     FHomeCard := AddPanel(Self, FHome, alTop, 326, True);
     FHomeCard.Top := 237;
@@ -1926,7 +1933,7 @@ begin
     daReopen: Exit(FClosed <> '');
     daCloseAll: Exit(FWorkspace.Count > 0);
   end;
-  if S = nil then Exit(False);
+  if S = nil then Exit(CommandAction = daCompare);
   case CommandAction of
     daPreviousView: Result := (FView <> nil) and (Length(FView.BackViews) > 0);
     daNextView: Result := (FView <> nil) and (Length(FView.ForwardViews) > 0);
@@ -2677,6 +2684,12 @@ begin
 end;
 
 function TMainWindow.PickFile(Multi: Boolean; out Files: TStringArray): Boolean;
+begin
+  Result := PickSourceFiles(Multi, Files, '', SourceFileFilter);
+end;
+
+function TMainWindow.PickSourceFiles(Multi: Boolean; out Files: TStringArray;
+  const Prompt, Filter: string): Boolean;
 var
   Dialog: TOpenDialog;
   I: Integer;
@@ -2684,7 +2697,8 @@ begin
   Files := nil;
   Dialog := TOpenDialog.Create(Self);
   try
-    Dialog.Filter := SourceFileFilter;
+    Dialog.Filter := Filter;
+    if Prompt <> '' then Dialog.Title := Prompt;
     Dialog.Options := [ofFileMustExist, ofPathMustExist, ofEnableSizing, ofNoChangeDir];
     if Multi then Dialog.Options := Dialog.Options + [ofAllowMultiSelect];
     Result := Dialog.Execute;
@@ -3820,6 +3834,7 @@ begin
     daReversePages, daDuplicatePages, daReplacePages:
       MutatePages(CommandAction);
     daCombine: Combine;
+    daCompare: CompareFiles;
     daExtract: Extract;
     daSplit: Split;
     daProperties:
@@ -3942,7 +3957,7 @@ begin
     daTypedSignature, daFillInitials, daFillText, daFillDate, daFillCheck, daFillCross,
     daFillDot, daFillLine, daFillLock, daFillPreferences, daFillMove: BeginFillAction(CommandAction);
     daAddBookmark, daEditBookmark, daDeleteBookmark, daAddAttachment, daDeleteAttachment,
-    daLanguage, daA11y, daA11yAlt, daSanitize, daCompare: EditStructure(CommandAction);
+    daLanguage, daA11y, daA11yAlt, daSanitize: EditStructure(CommandAction);
     daPrint: PrintActive(0, Default(TPdfRect));
     daPrintArea:
       begin

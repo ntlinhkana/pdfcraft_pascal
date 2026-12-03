@@ -294,8 +294,8 @@ const
     (Name:'doc_sanitize'; Title:'Remove metadata and actions';
       Description:'Remove selected metadata, embedded files, and JavaScript or launch actions in a full rewrite.';
       Arguments:'doc:i metadata:b attachments:b actions:b'; ReadOnly:False; Compact:False),
-    (Name:'doc_compare'; Title:'Compare PDFs'; Description:'Compare words across the documents or compare rendered pixels on corresponding pages.';
-      Arguments:'doc:i path:s! password:s text:b visual:b limit:i out:s'; ReadOnly:True; Compact:False),
+    (Name:'doc_compare'; Title:'Compare PDFs'; Description:'Compare words or appearance, optionally reporting only selected pages of the newer PDF.';
+      Arguments:'doc:i path:s! password:s text:b visual:b pages:p limit:i out:s'; ReadOnly:True; Compact:False),
     (Name:'doc_print'; Title:'Print document'; Description:'Send pages to a Windows printer or save the imposed sheets as a PDF with out.';
       Arguments:'doc:i pages:p printer:s copies:i collate:b scaling:s scale:n mode:s grayscale:b marks:b reverse:b odd:b even:b ' +
         'cols:i rows:i booklet_side:s binding:s border:b paper:s orientation:s margin:n area:a dpi:i out:s as_image:b';
@@ -1789,8 +1789,10 @@ begin
         begin
           Other := OpenDetached(Args.Strings['path'], Args.Get('password', ''));
           try
+            Pages := nil;
+            if Args.Find('pages') <> nil then Pages := JobPages(Args.Find('pages'), Other.PageCount);
             Info := ComparePdf(Doc, Other, Args.Get('visual', True), Args.Get('text', True),
-              IntArg(Args, 'limit', 500, 1, 5000));
+              IntArg(Args, 'limit', 500, 1, 5000), 0, Pages);
           finally
             Other.Free;
           end;

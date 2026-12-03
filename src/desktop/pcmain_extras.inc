@@ -662,16 +662,15 @@ end;
 
 procedure TMainWindow.EditStructure(CommandAction: TDesktopAction);
 var
-  S, Other, Target: TPdfSession;
+  S: TPdfSession;
   Inputs: TDialogFields;
   Info: TJSONData;
-  Paths, Choices: TStringArray;
+  Choices: TStringArray;
   Figures: TJSONArray;
   Figure: TJSONObject;
-  OutputPdf: TBytes;
-  I, P, CommentCount, FirstMarkedPage: Integer;
-  Detached, Decorative: Boolean;
-  Path, Password, BookmarkTitle, Options, Choice, Alt, Rule, Value: string;
+  I, P: Integer;
+  Decorative: Boolean;
+  Path, BookmarkTitle, Options, Choice, Alt, Rule, Value: string;
 begin
   S := ActiveSession;
   P := FViewer.Page;
@@ -796,55 +795,88 @@ begin
         Apply('doc_sanitize', TJSONObject.Create(['metadata', Pos(',metadata,', Options) > 0,
           'attachments', Pos(',attachments,', Options) > 0, 'actions', Pos(',actions,', Options) > 0]));
       end;
-    daCompare:
-      if PickFile(False, Paths) then
-      begin
-        Path := Paths[0];
-        Password := '';
-        Other := FWorkspace.FindPath(AbsolutePath(Path));
-        Detached := Other = nil;
-        while Other = nil do
-          try
-            Other := TPdfSession.Create(ReadBytes(Path), Password, Path);
-          except
-            on E: EPdfPassword do
-              if not PasswordDialog(Self, 'Unlock comparison PDF', Password) then Exit;
-          end;
+  end;
+end;
+
+procedure TMainWindow.CompareFiles;
+var
+  PriorSession, Older, Newer, Target: TPdfSession;
+  OlderDetached, NewerDetached: Boolean;
+  OutputPdf: TBytes;
+  CommentCount, FirstMarkedPage: Integer;
+
+  function ChoosePdf(const Prompt: string; out Session: TPdfSession; out Detached: Boolean): Boolean;
+  var
+    Paths: TStringArray;
+    Path, Password: string;
+    Data: TBytes;
+  begin
+    Result := False;
+    Session := nil;
+    Detached := False;
+    if not PickSourceFiles(False, Paths, Prompt, 'PDF files|*.pdf') then Exit;
+    Path := AbsolutePath(Paths[0]);
+    Session := FWorkspace.FindPath(Path);
+    Detached := Session = nil;
+    if Detached then
+    begin
+      Data := ReadBytes(Path);
+      Password := '';
+      repeat
         try
-          Other.Doc.Require(pcCopy);
-          case CompareDocuments(Self, S, Other, OutputPdf, CommentCount, FirstMarkedPage) of
-            coClosed: Exit;
-            coPdfReport:
-              begin
-                Target := FWorkspace.Add(OutputPdf, '', '', 'Compare Report.pdf');
-                AddView(Target, FDefaultLayout);
-                SyncView;
-                Exit;
-              end;
-          end;
-          Target := Other;
-          if Detached then Target := FWorkspace.Add(Other.SavedBytes, Other.Doc.Password, Other.Path);
-          try
-            Target.Change('Mark differences', OutputPdf);
-          except
-            if Detached then
-            begin
-              FWorkspace.Close(Target, True);
-              FWorkspace.Active := S;
-            end;
-            raise;
-          end;
-          AddView(Target, FDefaultLayout).Page := FirstMarkedPage;
-          FWorkspace.Active := Target;
-          RecordRecent(Target.Path);
-          SyncView;
-          FViewer.Page := FirstMarkedPage;
-          ShowInspector(isComments);
-          UpdateStatus(Format('Marked %d differences', [CommentCount]));
-        finally
-          if Detached then Other.Free;
+          Session := TPdfSession.Create(Data, Password, Path);
+        except
+          on E: EPdfPassword do
+            if not PasswordDialog(Self, 'Unlock comparison PDF', Password) then Exit;
         end;
+      until Session <> nil;
+    end;
+    Result := True;
+  end;
+
+begin
+  PriorSession := ActiveSession;
+  Older := PriorSession;
+  Newer := nil;
+  OlderDetached := False;
+  NewerDetached := False;
+  try
+    if (Older = nil) and not ChoosePdf('Choose the older PDF', Older, OlderDetached) then Exit;
+    Older.Doc.Require(pcCopy);
+    if not ChoosePdf('Choose the newer PDF', Newer, NewerDetached) then Exit;
+    Newer.Doc.Require(pcCopy);
+    case CompareDocuments(Self, Older, Newer, OutputPdf, CommentCount, FirstMarkedPage) of
+      coClosed: Exit;
+      coPdfReport:
+        begin
+          Target := FWorkspace.Add(OutputPdf, '', '', 'Compare Report.pdf');
+          AddView(Target, FDefaultLayout);
+          SyncView;
+          Exit;
+        end;
+    end;
+    Target := Newer;
+    if NewerDetached then Target := FWorkspace.Add(Newer.SavedBytes, Newer.Doc.Password, Newer.Path);
+    try
+      Target.Change('Mark differences', OutputPdf);
+    except
+      if NewerDetached then
+      begin
+        FWorkspace.Close(Target, True);
+        FWorkspace.Active := PriorSession;
       end;
+      raise;
+    end;
+    AddView(Target, FDefaultLayout).Page := FirstMarkedPage;
+    FWorkspace.Active := Target;
+    RecordRecent(Target.Path);
+    SyncView;
+    FViewer.Page := FirstMarkedPage;
+    ShowInspector(isComments);
+    UpdateStatus(Format('Marked %d differences', [CommentCount]));
+  finally
+    if NewerDetached then Newer.Free;
+    if OlderDetached then Older.Free;
   end;
 end;
 

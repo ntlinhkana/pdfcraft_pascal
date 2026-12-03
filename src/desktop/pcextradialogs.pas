@@ -32,6 +32,7 @@ type
     FOldTitle, FNewTitle: string;
     FKind: TCompareTaskKind;
     FText, FRaster: Boolean;
+    FSelectedPages: TIntArray;
     FCancel: THandle;
     FSourceReport: TJSONObject;
   protected
@@ -43,7 +44,7 @@ type
     Problem: string;
     Cancelled: Boolean;
     constructor Create(First, Second: TPdfSession; Text, Raster: Boolean; Comparison: TJSONObject = nil;
-      Kind: TCompareTaskKind = ctCompare);
+      Kind: TCompareTaskKind = ctCompare; const SelectedPages: TIntArray = nil);
     destructor Destroy; override;
     procedure Cancel;
   end;
@@ -90,12 +91,14 @@ type
     FRows: TListBox;
     FDetails: TMemo;
     FRaster, FText: TCheckBox;
+    FPages: TEdit;
     FReport, FCompare, FCancelCompare, FMark, FPdfReport: TButton;
     FTask: TCompareTask;
     FOutput: TJSONObject;
     FTimer: TTimer;
     FOutputPdf: TBytes;
     FCommentCount, FFirstMarkedPage: Integer;
+    FClosing: Boolean;
     procedure BeginCompare(Sender: TObject);
     procedure MarkDifferences(Sender: TObject);
     procedure CreatePdfReport(Sender: TObject);
@@ -138,7 +141,7 @@ begin
 end;
 
 constructor TCompareTask.Create(First, Second: TPdfSession; Text, Raster: Boolean; Comparison: TJSONObject;
-  Kind: TCompareTaskKind);
+  Kind: TCompareTaskKind; const SelectedPages: TIntArray);
 begin
   inherited Create(True);
   FKind := Kind;
@@ -154,6 +157,7 @@ begin
   FRightPass := Second.Doc.Password;
   FText := Text;
   FRaster := Raster;
+  FSelectedPages := SelectedPages;
   FCancel := CreateEventW(nil, True, False, nil);
   if FCancel = 0 then RaiseLastOSError;
   Start;
@@ -196,7 +200,7 @@ begin
       if FSourceReport = nil then
       begin
         Left := TPdfDocument.Create(FLeft, FLeftPass);
-        Output := ComparePdf(Left, Right, FRaster, FText, 500, FCancel);
+        Output := ComparePdf(Left, Right, FRaster, FText, 500, FCancel, FSelectedPages);
       end
       else OutputPdf := MarkComparisonDifferences(Right, FSourceReport, CommentCount, FirstMarkedPage, FCancel);
     except
@@ -376,11 +380,11 @@ begin
       'long_document_outline': CheckName := 'Bookmarks in long documents';
       'window_title': CheckName := 'Title bar';
       'tab_order': CheckName := 'Tab order';
+      'form_tags': CheckName := 'Form field tags';
       'reading_order': CheckName := 'Reading order';
     end;
     Status := Check.Strings['status'];
     case Status of
-      'form_tags': CheckName := 'Form field tags';
       'pass': Status := 'Passed';
       'fail': Status := 'Failed';
       'manual': Status := 'Manual review';
@@ -409,11 +413,11 @@ begin
     'document_title', 'window_title': Result := 'title';
     'document_language': Result := 'primary-language';
     'tab_order': Result := 'tab-order';
+    'form_tags': Result := 'form-tags';
   end;
 end;
 
 procedure TAccessibilityReportForm.SelectionChanged(Sender: TObject; Item: TListItem; Selected: Boolean);
-    'form_tags': Result := 'form-tags';
 begin
   FFix.Enabled := SelectedRule <> '';
 end;
@@ -489,7 +493,7 @@ begin
   Header := TPanel.Create(Self);
   Header.Parent := Self;
   Header.Align := alTop;
-  Header.Height := 46;
+  Header.Height := 80;
   Header.BevelOuter := bvNone;
   FText := TCheckBox.Create(Self);
   FText.Parent := Header;
@@ -503,6 +507,17 @@ begin
   FRaster.Caption := 'Visual';
   FRaster.AccessibleName := FRaster.Caption;
   FRaster.Checked := True;
+  FPages := TEdit.Create(Self);
+  FPages.Parent := Header;
+  FPages.SetBounds(65, 44, 192, 26);
+  FPages.AccessibleName := 'Pages to compare';
+  FPages.TextHint := 'All pages';
+  LabelText := TLabel.Create(Self);
+  LabelText.Parent := Header;
+  LabelText.Left := 12;
+  LabelText.Top := 48;
+  LabelText.Caption := '&Pages';
+  LabelText.FocusControl := FPages;
   FCompare := Button(Self, Header, 'Compare', 166, 7, 91, @BeginCompare);
   FReport := Button(Self, Header, 'Report…', 266, 7, 93, @ShowExport);
   FReport.Enabled := False;
@@ -606,7 +621,11 @@ end;
 procedure TCompareForm.CanFinish(Sender: TObject; var CanClose: Boolean);
 begin
   CanClose := FTask = nil;
-  if not CanClose then CancelCompare(Sender);
+  if not CanClose then
+  begin
+    FClosing := True;
+    CancelCompare(Sender);
+  end;
 end;
 
 procedure TCompareForm.CancelCompare(Sender: TObject);
@@ -651,6 +670,8 @@ begin
 end;
 
 procedure TCompareForm.BeginCompare(Sender: TObject);
+var
+  Selected: TIntArray;
 begin
   OnShow := nil;
   if FTask <> nil then Exit;
@@ -659,7 +680,18 @@ begin
     FStatus.Caption := 'Select text or visual comparison';
     Exit;
   end;
-  FTask := TCompareTask.Create(FLeft, FRight, FText.Checked, FRaster.Checked);
+  Selected := nil;
+  try
+    if Trim(FPages.Text) <> '' then Selected := ParsePages(Trim(FPages.Text), FRight.Doc.PageCount);
+  except
+    on E: EPdf do
+    begin
+      FStatus.Caption := E.Message;
+      FPages.SetFocus;
+      Exit;
+    end;
+  end;
+  FTask := TCompareTask.Create(FLeft, FRight, FText.Checked, FRaster.Checked, nil, ctCompare, Selected);
   SetBusy('Comparing…');
 end;
 
@@ -674,6 +706,11 @@ begin
   FTask.WaitFor;
   FTimer.Enabled := False;
   try
+    if FClosing then
+    begin
+      ModalResult := mrCancel;
+      Exit;
+    end;
     if FTask.Problem <> '' then
     begin
       FStatus.Caption := FTask.Problem;
