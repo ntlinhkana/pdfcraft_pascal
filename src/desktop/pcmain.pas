@@ -4065,6 +4065,7 @@ var
   Temp, Source, Destination, OutputMode: string;
   PageNumber, I, Skipped: Integer;
   Session: TPdfSession;
+  SkipTextFiles: PBoolean;
   Editable: Boolean;
 begin
   Options := DefaultOcrOptions;
@@ -4080,13 +4081,16 @@ begin
   PageNumber := FViewer.Page;
   Specifications := TDialogFields.Create(Field('DPI', IntToStr(Options.DPI)),
     Field('Cleanup options', 'auto-rotate, deskew, denoise, binarize'));
+  SkipTextFiles := nil;
+  if Folder then SkipTextFiles := @Options.SkipTextFiles;
   if not Folder then
   begin
     SetLength(Specifications, 3);
     Specifications[2] := Field('Pages', IntToStr(PageNumber));
   end;
   if not EditFields(Self, 'Recognize text', Specifications, 'Recognize',
-    'Also recognize pages that already have text', @Options.AllowExistingText) then Exit;
+    'Also recognize pages that already have text', @Options.AllowExistingText,
+    'Skip files that already contain text', SkipTextFiles) then Exit;
   Options.DPI := RequireInt(Specifications[0].Value, 'DPI', 72, 600);
   Temp := ',' + StringReplace(LowerCase(Specifications[1].Value), ' ', '', [rfReplaceAll]) + ',';
   Options.AutoRotate := Pos(',auto-rotate,', Temp) > 0;

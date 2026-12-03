@@ -188,8 +188,8 @@ const
       Arguments:'doc:i pages:p language:s dpi:i auto_rotate:b deskew:b denoise:b binarize:b allow_existing_text:b skip_text_pages:b force_ocr:b verify_only:b output:s out:s dictionary:a';
       ReadOnly:False; Compact:False),
     (Name:'ocr_recognize_files'; Title:'Recognize a folder of PDFs';
-      Description:'Write searchable copies of PDFs in a selected folder and report the result for each file.';
-      Arguments:'folder:s! out_dir:s! language:s dpi:i auto_rotate:b deskew:b denoise:b binarize:b allow_existing_text:b skip_text_pages:b force_ocr:b';
+      Description:'Write searchable copies of PDFs in a selected folder, optionally skipping whole files that contain text.';
+      Arguments:'folder:s! out_dir:s! language:s dpi:i auto_rotate:b deskew:b denoise:b binarize:b allow_existing_text:b skip_text_pages:b skip_text_files:b force_ocr:b';
       ReadOnly:False; Compact:False),
     (Name:'ocr_words'; Title:'Review recognized words';
       Description:'Return words, confidence, and boxes in display points. retain_review keeps the words and document revision for ocr_review_apply.';
@@ -2825,6 +2825,7 @@ begin
   Result.Binarize := Args.Get('binarize', False);
   Result.AllowExistingText := Args.Get('allow_existing_text', False) or
     Args.Get('force_ocr', False) or not Args.Get('skip_text_pages', True);
+  Result.SkipTextFiles := Args.Get('skip_text_files', False) and not Args.Get('force_ocr', False);
 end;
 
 function TPdfCommands.OcrWords(Args: TJSONObject): TJSONData;
@@ -3073,12 +3074,13 @@ begin
   else if Target <> '' then raise EPdf.Create('Use doc_save after applying searchable OCR');
   Options := ReadOcrOptions(Args);
   Options.DPI := IntArg(Args, 'dpi', Options.DPI, 72, 600);
-  Engine := TOcrEngine.Create(Options);
+  Engine := nil;
   try
     if Tool = 'ocr_recognize' then
     begin
       Session := Document(Args);
       Indices := JobPages(Args.Find('pages'), Session.Doc.PageCount);
+      Engine := TOcrEngine.Create(Options);
       Pages := Recognize(Session.Doc, Indices);
       if Mode = 'editable' then
       begin
@@ -3154,6 +3156,14 @@ begin
         FindClose(Search);
       end;
       if Paths.Count = 0 then raise EPdf.Create('The input folder contains no PDF files');
+      for Name in Paths do
+      begin
+        Target := IncludeTrailingPathDelimiter(OutDir) + ChangeFileExt(Name, '-searchable.pdf');
+        if FileExists(Target) or DirectoryExists(Target) then
+          raise EPdf.Create('The OCR output already exists: ' + ExtractFileName(Target) +
+            '. Choose a different output folder.');
+      end;
+      Engine := TOcrEngine.Create(Options);
       Results := TJSONArray.Create;
       for FileIndex := 0 to Paths.Count - 1 do
       begin
@@ -3165,8 +3175,17 @@ begin
         try
           try
             Target := IncludeTrailingPathDelimiter(OutDir) + ChangeFileExt(Name, '-searchable.pdf');
-            if FileExists(Target) then raise EPdf.Create('The OCR output already exists');
             Doc := OpenDetached(IncludeTrailingPathDelimiter(Folder) + Name, '');
+            if Options.SkipTextFiles then
+            begin
+              Doc.Require(pcModify);
+              if Doc.PageCount > 1000 then raise EPdf.Create('An OCR job is limited to 1000 pages');
+              if OcrDocumentHasText(Doc) then
+              begin
+                Row.Add('skipped', 'the file already contains text');
+                Continue;
+              end;
+            end;
             Pages := Recognize(Doc, AllPages(Doc.PageCount));
             Row.Add('ocr_skipped', SkippedPages(Pages));
             I := 0;

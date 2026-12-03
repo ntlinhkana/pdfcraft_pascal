@@ -10,7 +10,7 @@ type
   TOcrOptions = record
     Language: string;
     DPI: Integer;
-    AutoRotate, Deskew, Denoise, Binarize, AllowExistingText: Boolean;
+    AutoRotate, Deskew, Denoise, Binarize, AllowExistingText, SkipTextFiles: Boolean;
   end;
 
   TOcrWord = record
@@ -50,13 +50,14 @@ type
 
 function DefaultOcrOptions: TOcrOptions;
 function AvailableOcrLanguages: TStringArray;
+function OcrDocumentHasText(Doc: TPdfDocument): Boolean;
 function OcrDictionaryKey(const WordText: string): string;
 function OcrPdf(Doc: TPdfDocument; const Pages: TOcrPages): TBytes;
 function EditableOcrPdf(Doc: TPdfDocument; const Pages: TOcrPages): TBytes;
 
 implementation
 
-uses Classes, Math, FGL, pcqpdf, pcqpdfapi, pcpages, pcgeometry, pcoutlinefonts;
+uses Classes, Math, Character, FGL, pcqpdf, pcqpdfapi, pcpages, pcgeometry, pcoutlinefonts;
 
 type
   TGrayImage = record
@@ -82,6 +83,36 @@ begin
   Result := Default(TOcrOptions);
   Result.Language := 'eng';
   Result.DPI := 240;
+end;
+
+function OcrPageHasText(Doc: TPdfDocument; Page: Integer): Boolean;
+var
+  PageText: UnicodeString;
+  Ch: UnicodeChar;
+begin
+  PageText := UTF8Decode(Doc.Text(Page));
+  for Ch in PageText do
+    if not TCharacter.IsWhiteSpace(Ch) then Exit(True);
+  Result := False;
+end;
+
+function OcrDocumentHasText(Doc: TPdfDocument): Boolean;
+var
+  Page: Integer;
+begin
+  Doc.Require(pcCopy);
+  for Page := 1 to Doc.PageCount do
+  begin
+    try
+      if OcrPageHasText(Doc, Page) then Exit(True);
+    except
+      on E: EPdfPermission do raise;
+      on E: EPdfRenderCancelled do raise;
+      // A failed text probe must leave the page eligible for recognition.
+      on E: EPdf do Continue;
+    end;
+  end;
+  Result := False;
 end;
 
 function OcrDictionaryKey(const WordText: string): string;
@@ -442,7 +473,7 @@ begin
   Result.Page := Page;
   CheckCancelled;
   Doc.Require(pcCopy);
-  if not FOptions.AllowExistingText and (Trim(Doc.Text(Page)) <> '') then
+  if not FOptions.AllowExistingText and OcrPageHasText(Doc, Page) then
   begin
     Result.SkipReason := 'Page already contains text';
     Exit;

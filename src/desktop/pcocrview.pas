@@ -27,7 +27,7 @@ type
     procedure Execute; override;
   public
     ResultText, Problem: string;
-    NotRun: Integer;
+    NotRun, SkippedFiles: Integer;
     constructor Create(const Source, Destination: string; const Options: TOcrOptions);
     procedure Progress(out Current, Total: Integer);
   end;
@@ -189,14 +189,19 @@ begin
       Args := TJSONObject.Create(['folder', FSource, 'out_dir', FDestination,
         'language', FOptions.Language, 'dpi', FOptions.DPI, 'auto_rotate', FOptions.AutoRotate,
         'deskew', FOptions.Deskew, 'denoise', FOptions.Denoise, 'binarize', FOptions.Binarize,
-        'allow_existing_text', FOptions.AllowExistingText]);
+        'allow_existing_text', FOptions.AllowExistingText, 'skip_text_files', FOptions.SkipTextFiles]);
       Value := Commands.Execute('ocr_recognize_files', Args);
       Results := TJSONArray(Value);
       for I := 0 to Results.Count - 1 do
       begin
         Row := Results.Objects[I];
         ResultText := ResultText + Row.Get('file', '') + '  ';
-        if Row.Get('ok', False) then ResultText := ResultText + Row.Get('out', '')
+        if Row.Find('skipped') <> nil then
+        begin
+          Inc(SkippedFiles);
+          ResultText := ResultText + 'Skipped: ' + Row.Strings['skipped'];
+        end
+        else if Row.Get('ok', False) then ResultText := ResultText + Row.Get('out', '')
         else ResultText := ResultText + Row.Get('error', 'OCR failed');
         if Row.Find('ocr_skipped') <> nil then
         begin
@@ -1090,6 +1095,9 @@ begin
     if FTask.NotRun = 1 then FStatus.Caption := 'Batch canceled. 1 file was not run.'
     else if FTask.NotRun > 1 then
       FStatus.Caption := Format('Batch canceled. %d files were not run.', [FTask.NotRun])
+    else if FTask.SkippedFiles = 1 then FStatus.Caption := 'Batch finished. 1 file already had text.'
+    else if FTask.SkippedFiles > 1 then
+      FStatus.Caption := Format('Batch finished. %d files already had text.', [FTask.SkippedFiles])
     else FStatus.Caption := 'Batch finished. Review the result for each file.';
     FText.Text := FTask.ResultText;
   end;

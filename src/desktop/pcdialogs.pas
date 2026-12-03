@@ -31,7 +31,8 @@ type
 function Field(const LabelText, Value: string; Secret: Boolean = False;
   Locked: Boolean = False): TDialogField;
 function EditFields(Owner: TForm; const Title: string; var Fields: TDialogFields;
-  const Confirm: string = 'OK'; const CheckLabel: string = ''; Checked: PBoolean = nil): Boolean;
+  const Confirm: string = 'OK'; const CheckLabel: string = ''; Checked: PBoolean = nil;
+  const CheckLabel2: string = ''; Checked2: PBoolean = nil): Boolean;
 function ChooseValue(Owner: TForm; const Title, LabelText, Current: string;
   const Options: TStringArray; AllowText: Boolean; out Value: string): Boolean;
 function ChooseValues(Owner: TForm; const Title, LabelText: string; const Options: TStringArray;
@@ -626,15 +627,31 @@ begin
 end;
 
 function EditFields(Owner: TForm; const Title: string; var Fields: TDialogFields;
-  const Confirm, CheckLabel: string; Checked: PBoolean): Boolean;
+  const Confirm, CheckLabel: string; Checked: PBoolean; const CheckLabel2: string;
+  Checked2: PBoolean): Boolean;
 var
   Form: TForm;
   I, Y, Height: Integer;
   Edits: array of TEdit;
-  Check: TCheckBox;
+  Check, Check2: TCheckBox;
+
+  function AddCheck(const Caption: string; State: PBoolean): TCheckBox;
+  begin
+    Result := nil;
+    if State = nil then Exit;
+    Result := TCheckBox.Create(Form);
+    Result.Parent := Form;
+    Result.SetBounds(16, Y, 448, 25);
+    Result.Caption := Caption;
+    Result.AccessibleName := Caption;
+    Result.Checked := State^;
+    Inc(Y, 28);
+  end;
+
 begin
   Height := 72 + 55 * Length(Fields);
   if Checked <> nil then Inc(Height, 28);
+  if Checked2 <> nil then Inc(Height, 28);
   Form := NewDialog(Owner, Title, 480, Height);
   try
     SetLength(Edits, Length(Fields));
@@ -649,16 +666,9 @@ begin
       if Fields[I].Secret then Edits[I].PasswordChar := '*';
       AddLabel(Form, Form, Fields[I].LabelText, 16, Y, Edits[I]);
     end;
-    Check := nil;
-    if Checked <> nil then
-    begin
-      Check := TCheckBox.Create(Form);
-      Check.Parent := Form;
-      Check.SetBounds(16, 10 + 55 * Length(Fields), 448, 25);
-      Check.Caption := CheckLabel;
-      Check.AccessibleName := CheckLabel;
-      Check.Checked := Checked^;
-    end;
+    Y := 10 + 55 * Length(Fields);
+    Check := AddCheck(CheckLabel, Checked);
+    Check2 := AddCheck(CheckLabel2, Checked2);
     AddButton(Form, 'Cancel', 16, mrCancel);
     AddButton(Form, Confirm, 126, mrOk);
     if Length(Edits) > 0 then Form.ActiveControl := Edits[0];
@@ -667,6 +677,7 @@ begin
     begin
       for I := 0 to High(Fields) do Fields[I].Value := Edits[I].Text;
       if Check <> nil then Checked^ := Check.Checked;
+      if Check2 <> nil then Checked2^ := Check2.Checked;
     end;
   finally
     Form.Free;
