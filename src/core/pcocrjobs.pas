@@ -159,6 +159,7 @@ function TOcrWorker.Recognize(const Request: TRequest): TOcrResult;
 var
   Doc: TPdfDocument;
   Engine: TOcrEngine;
+  Options: TOcrOptions;
   I, N: Integer;
 begin
   Result := Default(TOcrResult);
@@ -171,7 +172,9 @@ begin
       Doc.Require(pcCopy);
       Doc.Require(pcModify);
       if IsCanceled then Exit;
-      Engine := TOcrEngine.Create(Request.Options, @CancelRecognition, Self, FCancel);
+      Options := Request.Options;
+      if Request.HasRegion then Options.AllowExistingText := True;
+      Engine := TOcrEngine.Create(Options, @CancelRecognition, Self, FCancel);
       SetLength(Result.Pages, Length(Request.Pages));
       N := 0;
       for I := 0 to High(Request.Pages) do

@@ -25,7 +25,7 @@ type
 function Field(const LabelText, Value: string; Secret: Boolean = False;
   Locked: Boolean = False): TDialogField;
 function EditFields(Owner: TForm; const Title: string; var Fields: TDialogFields;
-  const Confirm: string = 'OK'): Boolean;
+  const Confirm: string = 'OK'; const CheckLabel: string = ''; Checked: PBoolean = nil): Boolean;
 function ChooseValue(Owner: TForm; const Title, LabelText, Current: string;
   const Options: TStringArray; AllowText: Boolean; out Value: string): Boolean;
 function ChooseValues(Owner: TForm; const Title, LabelText: string; const Options: TStringArray;
@@ -601,13 +601,16 @@ begin
 end;
 
 function EditFields(Owner: TForm; const Title: string; var Fields: TDialogFields;
-  const Confirm: string): Boolean;
+  const Confirm, CheckLabel: string; Checked: PBoolean): Boolean;
 var
   Form: TForm;
-  I, Y: Integer;
+  I, Y, Height: Integer;
   Edits: array of TEdit;
+  Check: TCheckBox;
 begin
-  Form := NewDialog(Owner, Title, 480, 72 + 55 * Length(Fields));
+  Height := 72 + 55 * Length(Fields);
+  if Checked <> nil then Inc(Height, 28);
+  Form := NewDialog(Owner, Title, 480, Height);
   try
     SetLength(Edits, Length(Fields));
     for I := 0 to High(Fields) do
@@ -621,11 +624,25 @@ begin
       if Fields[I].Secret then Edits[I].PasswordChar := '*';
       AddLabel(Form, Form, Fields[I].LabelText, 16, Y, Edits[I]);
     end;
+    Check := nil;
+    if Checked <> nil then
+    begin
+      Check := TCheckBox.Create(Form);
+      Check.Parent := Form;
+      Check.SetBounds(16, 10 + 55 * Length(Fields), 448, 25);
+      Check.Caption := CheckLabel;
+      Check.AccessibleName := CheckLabel;
+      Check.Checked := Checked^;
+    end;
     AddButton(Form, 'Cancel', 16, mrCancel);
     AddButton(Form, Confirm, 126, mrOk);
     if Length(Edits) > 0 then Form.ActiveControl := Edits[0];
     Result := Form.ShowModal = mrOk;
-    if Result then for I := 0 to High(Fields) do Fields[I].Value := Edits[I].Text;
+    if Result then
+    begin
+      for I := 0 to High(Fields) do Fields[I].Value := Edits[I].Text;
+      if Check <> nil then Checked^ := Check.Checked;
+    end;
   finally
     Form.Free;
   end;

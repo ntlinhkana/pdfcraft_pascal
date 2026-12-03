@@ -185,11 +185,11 @@ const
     (Name:'ocr_languages'; Title:'OCR languages'; Description:'List installed recognition language models.';
       Arguments:''; ReadOnly:True; Compact:False),
     (Name:'ocr_recognize'; Title:'Recognize text'; Description:'Recognize scans, add a searchable text layer, or write a separate editable PDF.';
-      Arguments:'doc:i pages:p language:s dpi:i auto_rotate:b deskew:b denoise:b binarize:b allow_existing_text:b verify_only:b output:s out:s dictionary:a';
+      Arguments:'doc:i pages:p language:s dpi:i auto_rotate:b deskew:b denoise:b binarize:b allow_existing_text:b skip_text_pages:b force_ocr:b verify_only:b output:s out:s dictionary:a';
       ReadOnly:False; Compact:False),
     (Name:'ocr_recognize_files'; Title:'Recognize a folder of PDFs';
       Description:'Write searchable copies of PDFs in a selected folder and report the result for each file.';
-      Arguments:'folder:s! out_dir:s! language:s dpi:i auto_rotate:b deskew:b denoise:b binarize:b';
+      Arguments:'folder:s! out_dir:s! language:s dpi:i auto_rotate:b deskew:b denoise:b binarize:b allow_existing_text:b skip_text_pages:b force_ocr:b';
       ReadOnly:False; Compact:False),
     (Name:'ocr_words'; Title:'Review recognized words';
       Description:'Return words, confidence, and boxes in display points. retain_review keeps the words and document revision for ocr_review_apply.';
@@ -2823,6 +2823,8 @@ begin
   Result.Deskew := Args.Get('deskew', False);
   Result.Denoise := Args.Get('denoise', False);
   Result.Binarize := Args.Get('binarize', False);
+  Result.AllowExistingText := Args.Get('allow_existing_text', False) or
+    Args.Get('force_ocr', False) or not Args.Get('skip_text_pages', True);
 end;
 
 function TPdfCommands.OcrWords(Args: TJSONObject): TJSONData;
@@ -2831,18 +2833,16 @@ var
   Doc: TPdfDocument;
   Options: TOcrOptions;
   Engine: TOcrEngine;
-  Indices, CharacterPositions: TIntArray;
+  Indices: TIntArray;
   Pages: TOcrPages;
   Word: TOcrWord;
-  ExistingText: UnicodeString;
-  Existing: TPdfRects;
-  Region, Bounds, Covered, TextBox: TPdfRect;
+  Region, Bounds: TPdfRect;
   Display: TPdfAffine;
   Rows, Words: TJSONArray;
   Reply, Row: TJSONObject;
   ChosenEngine, Strategy, Band: string;
-  I, J, Kept, Page, Revision, WordCount, Suspects, DuplicateCount: Integer;
-  Area, Overlap, Confidence, Sum: Double;
+  I, Page, Revision, WordCount, Suspects: Integer;
+  Confidence, Sum: Double;
   Retain, HasRegion, Suspect: Boolean;
 begin
   Session := Document(Args);
@@ -2879,7 +2879,6 @@ begin
     'vi': Options.Language := 'vie';
   end;
   Options.DPI := Round(EnsureRange(Args.Get('dpi', 300.0), 72.0, 600.0));
-  Options.AllowExistingText := Args.Get('force_ocr', False) or not Args.Get('skip_text_pages', True);
   Engine := TOcrEngine.Create(Options);
   Reply := nil;
   try
@@ -2892,42 +2891,20 @@ begin
     for I := 0 to High(Indices) do
     begin
       Page := Indices[I];
-      Pages[I].Page := Page;
-      ExistingText := Doc.PatternText(Page, CharacterPositions);
+      Pages[I] := Engine.Recognize(Doc, Page, Region, HasRegion);
       Words := TJSONArray.Create;
-      Row := TJSONObject.Create(['page', Page, 'words', Words, 'already_on_page', 0]);
+      Row := TJSONObject.Create(['page', Page, 'words', Words, 'already_on_page', Pages[I].ExistingWords]);
       Rows.Add(Row);
-      if (ExistingText <> '') and not Options.AllowExistingText then
+      if Pages[I].SkipReason <> '' then
       begin
-        Row.Add('skipped', 'Page already contains text');
+        Row.Add('skipped', Pages[I].SkipReason);
         Row.Add('mean_confidence', TJSONNull.Create);
         Continue;
       end;
-      Existing := nil;
-      if Length(CharacterPositions) > 0 then
-        Existing := Doc.TextRectangles(Page, 0, CharacterPositions[High(CharacterPositions)] + 1);
-      Pages[I] := Engine.Recognize(Doc, Page, Region, HasRegion);
       Display := Doc.DisplayMatrix(Page);
       Sum := 0;
-      Kept := 0;
-      DuplicateCount := 0;
-      for J := 0 to High(Pages[I].Words) do
+      for Word in Pages[I].Words do
       begin
-        Word := Pages[I].Words[J];
-        Area := (Word.Box.Right - Word.Box.Left) * (Word.Box.Top - Word.Box.Bottom);
-        if Area <= 0 then Continue;
-        Overlap := 0;
-        for TextBox in Existing do
-        begin
-          Covered := IntersectBox(Word.Box, TextBox);
-          if HasArea(Covered) then Overlap := Overlap + (Covered.Right - Covered.Left) * (Covered.Top - Covered.Bottom);
-          if Overlap >= Area / 2 then Break;
-        end;
-        if Overlap >= Area / 2 then
-        begin
-          Inc(DuplicateCount);
-          Continue;
-        end;
         if Length(Word.Value) > MaxOcrCorrectionWordBytes then raise EPdf.Create('An OCR word exceeds 4,096 UTF-8 bytes');
         Inc(WordCount);
         if WordCount > MaxOcrReviewWords then raise EPdf.Create('An OCR review is limited to 65,536 words');
@@ -2942,13 +2919,9 @@ begin
         Words.Add(TJSONObject.Create(['text', Word.Value,
           'box', TJSONArray.Create([Bounds.Left, Bounds.Bottom, Bounds.Right - Bounds.Left, Bounds.Top - Bounds.Bottom]),
           'confidence', Round(Confidence * 10) / 10, 'band', Band, 'suspect', Suspect, 'source', 'tesseract']));
-        Pages[I].Words[Kept] := Word;
-        Inc(Kept);
       end;
-      SetLength(Pages[I].Words, Kept);
-      Row.Integers['already_on_page'] := DuplicateCount;
-      if Kept = 0 then Row.Add('mean_confidence', TJSONNull.Create)
-      else Row.Add('mean_confidence', Round((Sum / Kept) * 10) / 10);
+      if Words.Count = 0 then Row.Add('mean_confidence', TJSONNull.Create)
+      else Row.Add('mean_confidence', Round((Sum / Words.Count) * 10) / 10);
     end;
     Reply.Add('words', WordCount);
     Reply.Add('suspects', Suspects);
@@ -3061,7 +3034,6 @@ var
     WordCount := 0;
     for I := 0 to High(Indices) do
     begin
-      if (Tool = 'ocr_recognize_files') and (Trim(Doc.Text(Indices[I])) <> '') then Continue;
       Result[I] := Engine.Recognize(Doc, Indices[I], Default(TPdfRect));
       Inc(WordCount, Length(Result[I].Words));
       if WordCount > 400000 then raise EPdf.Create('An OCR job exceeded its word limit');
@@ -3088,7 +3060,6 @@ begin
   else if Target <> '' then raise EPdf.Create('Use doc_save after applying searchable OCR');
   Options := ReadOcrOptions(Args);
   Options.DPI := IntArg(Args, 'dpi', Options.DPI, 72, 600);
-  Options.AllowExistingText := Args.Get('allow_existing_text', False);
   Engine := TOcrEngine.Create(Options);
   try
     if Tool = 'ocr_recognize' then
@@ -3128,7 +3099,7 @@ begin
         for PageEntry in Pages do
         begin
           Words := TJSONArray.Create;
-          Row := TJSONObject.Create(['page', PageEntry.Page, 'words', Words]);
+          Row := TJSONObject.Create(['page', PageEntry.Page, 'words', Words, 'already_on_page', PageEntry.ExistingWords]);
           Results.Add(Row);
           if PageEntry.SkipReason <> '' then Row.Add('skipped', PageEntry.SkipReason);
           for WordEntry in PageEntry.Words do Words.Add(TJSONObject.Create([

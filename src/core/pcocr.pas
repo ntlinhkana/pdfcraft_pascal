@@ -25,6 +25,7 @@ type
   TOcrPage = record
     Page: Integer;
     Words: TOcrWords;
+    ExistingWords: Integer;
     SkipReason: string;
   end;
   TOcrPages = array of TOcrPage;
@@ -61,12 +62,17 @@ type
     Samples: TBytes;
   end;
   TCodePointMap = specialize TFPGMap<Cardinal, Integer>;
+  TOcrTextCoverage = record
+    Glyphs, Boxes: TPdfRects;
+    LeafStart: Integer;
+  end;
 
 const
   RilTextLine = 2;
   RilWord = 3;
   MaxOcrWords = 100000;
   MaxScanPixels = 14500000;
+  GlyphsPerLeaf = 16;
 
 function DefaultOcrOptions: TOcrOptions;
 begin
@@ -328,6 +334,75 @@ begin
   end;
 end;
 
+procedure IncludeBox(var Bounds: TPdfRect; const Box: TPdfRect);
+begin
+  if not HasArea(Box) then Exit;
+  if not HasArea(Bounds) then
+  begin
+    Bounds := Box;
+    Exit;
+  end;
+  Bounds.Left := Min(Bounds.Left, Box.Left);
+  Bounds.Bottom := Min(Bounds.Bottom, Box.Bottom);
+  Bounds.Right := Max(Bounds.Right, Box.Right);
+  Bounds.Top := Max(Bounds.Top, Box.Top);
+end;
+
+function TextCoverage(const Glyphs: TPdfRects): TOcrTextCoverage;
+var
+  I: Integer;
+begin
+  Result := Default(TOcrTextCoverage);
+  if Length(Glyphs) = 0 then Exit;
+  Result.Glyphs := Glyphs;
+  Result.LeafStart := 1;
+  while Result.LeafStart * GlyphsPerLeaf < Length(Glyphs) do
+    Result.LeafStart := Result.LeafStart * 2;
+  // Adjacent glyphs normally share a text run. Enclosing groups lets queries
+  // skip distant runs while measuring only covered glyph areas within a word.
+  SetLength(Result.Boxes, Result.LeafStart * 2);
+  for I := 0 to High(Glyphs) do
+    IncludeBox(Result.Boxes[Result.LeafStart + I div GlyphsPerLeaf], Glyphs[I]);
+  for I := Result.LeafStart - 1 downto 1 do
+  begin
+    Result.Boxes[I] := Result.Boxes[2 * I];
+    IncludeBox(Result.Boxes[I], Result.Boxes[2 * I + 1]);
+  end;
+end;
+
+function CoversWord(const Text: TOcrTextCoverage; const WordBox: TPdfRect): Boolean;
+var
+  Needed: Double;
+
+  procedure Measure(Node: Integer);
+  var
+    Start, I: Integer;
+    Overlap: TPdfRect;
+  begin
+    if not HasArea(IntersectBox(Text.Boxes[Node], WordBox)) then Exit;
+    if Node < Text.LeafStart then
+    begin
+      Measure(2 * Node);
+      if Needed > 0 then Measure(2 * Node + 1);
+      Exit;
+    end;
+    Start := (Node - Text.LeafStart) * GlyphsPerLeaf;
+    for I := Start to Min(Start + GlyphsPerLeaf - 1, High(Text.Glyphs)) do
+    begin
+      Overlap := IntersectBox(Text.Glyphs[I], WordBox);
+      if not HasArea(Overlap) then Continue;
+      Needed := Needed - (Overlap.Right - Overlap.Left) * (Overlap.Top - Overlap.Bottom);
+      if Needed <= 0 then Exit;
+    end;
+  end;
+
+begin
+  if (Text.LeafStart = 0) or not HasArea(WordBox) then Exit(False);
+  Needed := (WordBox.Right - WordBox.Left) * (WordBox.Top - WordBox.Bottom) / 2;
+  Measure(1);
+  Result := Needed <= 0;
+end;
+
 function TOcrEngine.Recognize(Doc: TPdfDocument; Page: Integer; const Region: TPdfRect;
   HasRegion: Boolean): TOcrPage;
 var
@@ -344,6 +419,8 @@ var
   Value: PAnsiChar;
   WordEntry: TOcrWord;
   UpperRight: TPdfPoint;
+  Existing: TOcrTextCoverage;
+  FirstOnLine: Boolean;
 
   function PdfPoint(X, Y: Integer): TPdfPoint;
   var
@@ -362,11 +439,14 @@ begin
   Result.Page := Page;
   CheckCancelled;
   Doc.Require(pcCopy);
-  if not HasRegion and not FOptions.AllowExistingText and (Trim(Doc.Text(Page)) <> '') then
+  if not FOptions.AllowExistingText and (Trim(Doc.Text(Page)) <> '') then
   begin
     Result.SkipReason := 'Page already contains text';
     Exit;
   end;
+  if FOptions.AllowExistingText then Existing := TextCoverage(Doc.TextGlyphRectangles(Page))
+  else Existing := Default(TOcrTextCoverage);
+  CheckCancelled;
   Size := Doc.PageSize(Page);
   Scale := Min(FOptions.DPI / 72, Sqrt(MaxScanPixels / (Size.Width * Size.Height)));
   Width := Max(1, Round(Size.Width * Scale));
@@ -446,6 +526,7 @@ begin
   if Iterator = nil then Exit;
   try
     N := 0;
+    FirstOnLine := True;
     repeat
       if (N and 1023) = 0 then CheckCancelled;
       Value := TessResultIteratorGetUTF8Text(Iterator, RilWord);
@@ -453,11 +534,13 @@ begin
       try
         PageIter := TessResultIteratorGetPageIteratorConst(Iterator);
         if (PageIter = nil) or (TessPageIteratorBoundingBox(PageIter, RilWord, @L, @T, @R, @B) = 0) then Continue;
+        if (L >= R) or (T >= B) then Continue;
+        if TessPageIteratorIsAtBeginningOf(PageIter, RilTextLine) <> 0 then FirstOnLine := True;
         if N >= MaxOcrWords then raise EPdf.Create('OCR page exceeds the word limit');
         WordEntry.Value := Trim(UTF8String(Value));
         if WordEntry.Value = '' then Continue;
         WordEntry.Confidence := TessResultIteratorConfidence(Iterator, RilWord);
-        WordEntry.LineStart := TessPageIteratorIsAtBeginningOf(PageIter, RilTextLine) <> 0;
+        WordEntry.LineStart := FirstOnLine;
         WordEntry.UpperLeft := PdfPoint(L, T);
         WordEntry.LowerLeft := PdfPoint(L, B);
         WordEntry.LowerRight := PdfPoint(R, B);
@@ -469,9 +552,16 @@ begin
           Box.Bottom := Min(Min(UpperLeft.Y, LowerLeft.Y), Min(LowerRight.Y, UpperRight.Y));
           Box.Top := Max(Max(UpperLeft.Y, LowerLeft.Y), Max(LowerRight.Y, UpperRight.Y));
         end;
+        if not HasArea(WordEntry.Box) then Continue;
+        if CoversWord(Existing, WordEntry.Box) then
+        begin
+          Inc(Result.ExistingWords);
+          Continue;
+        end;
         if N = Length(Result.Words) then SetLength(Result.Words, Min(MaxOcrWords, Max(16, N * 2)));
         Result.Words[N] := WordEntry;
         Inc(N);
+        FirstOnLine := False;
       finally
         TessDeleteText(Value);
       end;

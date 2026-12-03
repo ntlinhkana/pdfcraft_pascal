@@ -154,6 +154,21 @@ begin
   end;
 end;
 
+function TPdfDocument.TextGlyphRectangles(Index: Integer): TPdfRects;
+var
+  Chars: PPCMChar;
+  Count: Integer;
+begin
+  Require(pcCopy);
+  EnterCriticalSection(FMuLock);
+  try
+    Chars := MuText(Index, Count);
+    Result := PCMGlyphRects(Chars, Count);
+  finally
+    LeaveCriticalSection(FMuLock);
+  end;
+end;
+
 function TPdfDocument.SelectText(Index, A, B: Integer; out Rects: TPdfRects): string;
 var
   Chars: PPCMChar;

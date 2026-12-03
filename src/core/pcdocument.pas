@@ -120,6 +120,7 @@ type
     function Text(Index: Integer; Start: Integer = 0; Count: Integer = -1): string;
     function PatternText(Index: Integer; out CharPositions: TIntArray): UnicodeString;
     function TextRectangles(Index, Start, Count: Integer): TPdfRects;
+    function TextGlyphRectangles(Index: Integer): TPdfRects;
     function SelectText(Index, A, B: Integer; out Rects: TPdfRects): string;
     function TextPosition(Index: Integer; X, Y, Tolerance: Double): Integer;
     function SearchPage(Index: Integer; const Value: string; Limit: Integer;

@@ -176,7 +176,8 @@ begin
       Commands.OcrBatchStopRequested := @StopBeforeFile;
       Args := TJSONObject.Create(['folder', FSource, 'out_dir', FDestination,
         'language', FOptions.Language, 'dpi', FOptions.DPI, 'auto_rotate', FOptions.AutoRotate,
-        'deskew', FOptions.Deskew, 'denoise', FOptions.Denoise, 'binarize', FOptions.Binarize]);
+        'deskew', FOptions.Deskew, 'denoise', FOptions.Denoise, 'binarize', FOptions.Binarize,
+        'allow_existing_text', FOptions.AllowExistingText]);
       Value := Commands.Execute('ocr_recognize_files', Args);
       Results := TJSONArray(Value);
       for I := 0 to Results.Count - 1 do
@@ -658,7 +659,11 @@ begin
   FPreview.SetPage(FSession.Doc, FPages[FPageIndex].Page, FPages[FPageIndex].Words);
   Count := Length(FPages[FPageIndex].Words);
   if FPages[FPageIndex].SkipReason <> '' then SetStatus(FPages[FPageIndex].SkipReason + '. OCR skipped it.')
-  else if Count = 0 then SetStatus('This page has no recognized words')
+  else if Count = 0 then
+  begin
+    if FPages[FPageIndex].ExistingWords > 0 then SetStatus('Only existing text was recognized on this page')
+    else SetStatus('This page has no recognized words');
+  end
   else SetStatus(Format('%d words  |  %.0f%% average  |  %d to review', [Count, Sum / Count, Suspects]));
 end;
 

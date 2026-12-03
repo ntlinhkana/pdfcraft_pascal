@@ -3737,7 +3737,8 @@ begin
     SetLength(Specifications, 3);
     Specifications[2] := Field('Pages', IntToStr(PageNumber));
   end;
-  if not EditFields(Self, 'Recognize text', Specifications, 'Recognize') then Exit;
+  if not EditFields(Self, 'Recognize text', Specifications, 'Recognize',
+    'Also recognize pages that already have text', @Options.AllowExistingText) then Exit;
   Options.DPI := RequireInt(Specifications[0].Value, 'DPI', 72, 600);
   Temp := ',' + StringReplace(LowerCase(Specifications[1].Value), ' ', '', [rfReplaceAll]) + ',';
   Options.AutoRotate := Pos(',auto-rotate,', Temp) > 0;
