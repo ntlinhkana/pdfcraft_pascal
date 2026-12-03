@@ -37,7 +37,9 @@ type
   TTextState = record
     Ctm: TPdfAffine;
     Font: TQObj;
+    FontName: RawByteString;
     Size, Scale, Leading, LetterSpace, WordSpace, Rise: Double;
+    FillGray, StrokeGray: Double;
     Mode: Integer;
     Clipped: Boolean;
   end;
@@ -48,9 +50,9 @@ type
     FontState: TTextState;
     Matrix, Line: TPdfAffine;
     First, After: SizeInt;
-    Advance, FromLine: Double;
+    Advance, PaintedAdvance, FromLine: Double;
     Prefix: RawByteString;
-    JoinsPrevious: Boolean;
+    JoinsPrevious, InterveningOps: Boolean;
   end;
   TTextShows = array of TTextShow;
 
@@ -63,6 +65,20 @@ end;
 function Translation(X, Y: Double): TPdfAffine; inline;
 begin
   Result := Affine(1, 0, 0, 1, X, Y);
+end;
+
+function SamePlacement(const A, B: TPdfAffine): Boolean;
+const
+  Epsilon = 0.0001;
+begin
+  Result := (Abs(A.A - B.A) < Epsilon) and (Abs(A.B - B.B) < Epsilon) and
+    (Abs(A.C - B.C) < Epsilon) and (Abs(A.D - B.D) < Epsilon) and
+    (Abs(A.E - B.E) < Epsilon) and (Abs(A.F - B.F) < Epsilon);
+end;
+
+function AdvanceOnly(Advance: Double; const Style: TTextState): RawByteString;
+begin
+  Result := '[' + PdfNumber(-Advance * 1000 / (Style.Size * Style.Scale)) + '] TJ';
 end;
 
 function TextBounds(const Font: TTextState; const Matrix: TPdfAffine; Advance: Double): TPdfRect;
@@ -83,13 +99,13 @@ var
   Op: TPdfOperation;
   State, Saved: TTextState;
   Stack: array of TTextState;
-  Matrix, Line: TPdfAffine;
+  Matrix, Line, PaintMatrix: TPdfAffine;
   Resources, Fonts, Graphics: TQObj;
-  Prefix: RawByteString;
-  At, Used, Capacity: Integer;
+  Prefix, Operand: RawByteString;
+  At, Used, Capacity, Serial, LastSerial: Integer;
   Metrics: TPdfTextMetrics;
   Content: UTF8String;
-  Horizon, Followed, Advance: Double;
+  Horizon, Followed, Advance, BeforeText, AfterText: Double;
   InText, PlainShow, PreviousPlain, ContinuesPlain: Boolean;
 
   procedure MoveLine(X, Y: Double);
@@ -112,6 +128,8 @@ begin
   Matrix := Line;
   Capacity := 0;
   Used := 0;
+  Serial := 0;
+  LastSerial := 0;
   Resources := Q.InheritedKey(Page, '/Resources');
   Fonts := Q.Key(Resources, '/Font');
   Graphics := Q.Key(Resources, '/ExtGState');
@@ -119,6 +137,7 @@ begin
   try
     while Reader.Next(Op) do
     begin
+      Inc(Serial);
       ContinuesPlain := PreviousPlain;
       PreviousPlain := False;
       case Op.Name of
@@ -150,20 +169,45 @@ begin
           end;
         'BT':
           begin
+            PreviousPlain := ContinuesPlain;
             InText := True;
             Line := Translation(0, 0);
             Matrix := Line;
             Followed := 0;
           end;
-        'ET': InText := False;
+        'ET':
+          begin
+            InText := False;
+            PreviousPlain := ContinuesPlain;
+          end;
+        'g', 'G':
+          if (Length(Op.Args) = 1) and (Op.Args[0].Kind = ptNumber) then
+          begin
+            if Op.Name = 'g' then
+            begin
+              PreviousPlain := ContinuesPlain and (State.FillGray = Op.Args[0].Number);
+              State.FillGray := Op.Args[0].Number;
+            end
+            else begin
+              PreviousPlain := ContinuesPlain and (State.StrokeGray = Op.Args[0].Number);
+              State.StrokeGray := Op.Args[0].Number;
+            end;
+          end;
+        'cs', 'sc', 'scn', 'rg', 'k': State.FillGray := -1;
+        'CS', 'SC', 'SCN', 'RG', 'K': State.StrokeGray := -1;
         'Tf':
           if (Length(Op.Args) = 2) and (Op.Args[0].Kind = ptName) and (Op.Args[1].Kind = ptNumber) then
           begin
+            PreviousPlain := ContinuesPlain and (Op.Args[0].Value = State.FontName) and
+              (Op.Args[1].Number = State.Size);
+            State.FontName := Op.Args[0].Value;
             State.Font := Q.Key(Fonts, Op.Args[0].Value);
             State.Size := Op.Args[1].Number;
           end;
         'Tc', 'Tw', 'Tz', 'TL', 'Ts', 'Tr':
           if (Length(Op.Args) = 1) and (Op.Args[0].Kind = ptNumber) then
+          begin
+            Saved := State;
             case Op.Name of
               'Tc': State.LetterSpace := Op.Args[0].Number;
               'Tw': State.WordSpace := Op.Args[0].Number;
@@ -172,9 +216,15 @@ begin
               'Ts': State.Rise := Op.Args[0].Number;
               'Tr': if Abs(Op.Args[0].Number) <= High(Integer) then State.Mode := Trunc(Op.Args[0].Number);
             end;
+            // Leading takes effect at the next line move, which is checked by position.
+            PreviousPlain := ContinuesPlain and (Saved.LetterSpace = State.LetterSpace) and
+              (Saved.WordSpace = State.WordSpace) and (Saved.Scale = State.Scale) and
+              (Saved.Rise = State.Rise) and (Saved.Mode = State.Mode);
+          end;
         'Tm':
           if InText and (Length(Op.Args) = 6) then
           begin
+            PreviousPlain := ContinuesPlain;
             Line := ReadMatrix(Op);
             Matrix := Line;
             Followed := 0;
@@ -183,10 +233,15 @@ begin
           if InText and (Length(Op.Args) = 2) and (Op.Args[0].Kind = ptNumber) and
             (Op.Args[1].Kind = ptNumber) then
           begin
+            PreviousPlain := ContinuesPlain;
             if Op.Name = 'TD' then State.Leading := -Op.Args[1].Number;
             MoveLine(Op.Args[0].Number, Op.Args[1].Number);
           end;
-        'T*': if InText then MoveLine(0, -State.Leading);
+        'T*': if InText then
+          begin
+            PreviousPlain := ContinuesPlain;
+            MoveLine(0, -State.Leading);
+          end;
         'Tj', 'TJ', '''', '"':
           begin
             if InText and (State.Mode in [4..7]) then State.Clipped := True;
@@ -213,8 +268,8 @@ begin
               Prefix := Prefix + 'T* ';
             end;
             try
-              Content := ConvertPdfFontText(Q.Handle, State.Font,
-                Copy(ProgramData, Op.Args[At].First, Op.Args[At].After - Op.Args[At].First), False, Metrics);
+              Operand := Reader.TextShowOperand(Op.Args[At], BeforeText, AfterText);
+              Content := ConvertPdfFontText(Q.Handle, State.Font, Operand, False, Metrics);
             except
               on E: EPdf do
               begin
@@ -224,10 +279,21 @@ begin
               end;
             end;
             Advance := MeasureAdvance(State, Metrics);
-            // An intervening operator may change style, placement or structure.
+            BeforeText := BeforeText * State.Size * State.Scale / 1000;
+            AfterText := AfterText * State.Size * State.Scale / 1000;
+            PaintMatrix := Compose(Matrix, Translation(BeforeText, 0));
+            if BeforeText <> 0 then Prefix := Prefix + AdvanceOnly(BeforeText, State) + ' ';
             PlainShow := (Op.Name = 'Tj') and (Length(Op.Args) = 1) and
               (ProgramData[Op.Args[0].First] in ['(', '<']) and (Advance > 0) and
               not State.Clipped and (State.Mode in [0..2]);
+            // A numeric-only TJ can print a word gap without a space glyph.
+            if IncludeHidden and (Op.Name = 'TJ') and (Content = '') and (Metrics.Glyphs = 0) and
+              (Advance >= State.Size * State.Scale * 0.25) and (Advance <= State.Size * State.Scale) and
+              not State.Clipped and (State.Mode in [0..2]) then
+            begin
+              PlainShow := True;
+              Content := ' ';
+            end;
             if (Content <> '') and ((Trim(Content) <> '') or (IncludeHidden and PlainShow)) and
               (IncludeHidden or (State.Mode in [0..2])) then
             begin
@@ -237,20 +303,24 @@ begin
                 SetLength(Result, Capacity);
               end;
               Result[Used].Content := Content;
-              Result[Used].Bounds := TextBounds(State, Matrix, Advance);
+              Result[Used].Bounds := TextBounds(State, PaintMatrix, Advance);
               Result[Used].FontState := State;
-              Result[Used].Matrix := Matrix;
+              Result[Used].Matrix := PaintMatrix;
               Result[Used].Line := Line;
               Result[Used].First := Op.First;
               Result[Used].After := Op.After;
-              Result[Used].Advance := Advance;
-              Result[Used].FromLine := Followed;
+              Result[Used].PaintedAdvance := Advance;
+              Result[Used].Advance := Advance + AfterText;
+              Result[Used].FromLine := Followed + BeforeText;
               Result[Used].Prefix := Prefix;
-              Result[Used].JoinsPrevious := ContinuesPlain and PlainShow;
+              Result[Used].JoinsPrevious := ContinuesPlain and PlainShow and (Used > 0) and
+                SamePlacement(Matrix, Compose(Result[Used - 1].Matrix, Translation(Result[Used - 1].Advance, 0)));
+              Result[Used].InterveningOps := Result[Used].JoinsPrevious and (Serial <> LastSerial + 1);
+              LastSerial := Serial;
               PreviousPlain := PlainShow;
               Inc(Used);
             end;
-            Horizon := Followed + Advance;
+            Horizon := Followed + BeforeText + Advance + AfterText;
             Matrix := Compose(Line, Translation(Horizon, 0));
             Followed := Horizon;
           end;
@@ -725,7 +795,7 @@ begin
     for J := 0 to High(Matches[I]) do
     begin
       if not HoldsPoint(Shows[Matches[I][J].LastShow], B) then Continue;
-      MapPoint(Matrix, Shows[I].Advance * (Matches[I][J].Glyph + 0.5) / Matches[I][J].GlyphCount,
+      MapPoint(Matrix, Shows[I].PaintedAdvance * (Matches[I][J].Glyph + 0.5) / Matches[I][J].GlyphCount,
         Shows[I].FontState.Rise + Shows[I].FontState.Size * 0.3, Estimate.X, Estimate.Y);
       Distance := Hypot(Estimate.X - A.X, Estimate.Y - A.Y);
       if Abs(Distance - Best) < 0.2 then Ambiguous := True;
@@ -788,6 +858,7 @@ var
     Data, Draft, Rewritten: RawByteString;
     Crop: TPdfRect;
     First, After, J, K, N, StartShow: Integer;
+    Replay: Boolean;
 
     procedure AssignHit(const Hit: TTextMatch);
     var
@@ -840,14 +911,20 @@ var
         Inc(Offset, Length(Shows[I].Content));
       end;
       Show := Shows[NextShow];
+      Replay := False;
       if LastShow > NextShow then
       begin
         // Rewrite the shows used by the assigned hits. Preserve the advance
         // to the first untouched show and keep its original content bytes.
         Show.Content := ShowText(Shows, NextShow, LastShow);
         Show.After := Shows[LastShow].After;
-        Show.Advance := Shows[LastShow].FromLine + Shows[LastShow].Advance - Show.FromLine;
+        for I := NextShow + 1 to LastShow do
+        begin
+          Show.Advance := Show.Advance + Shows[I].Advance;
+          Replay := Replay or Shows[I].InterveningOps;
+        end;
         Show.Bounds := TextBounds(Show.FontState, Show.Matrix, Show.Advance);
+        if Replay then Show.Advance := Shows[NextShow].Advance;
       end;
       NextShow := LastShow + 1;
     end;
@@ -930,6 +1007,16 @@ var
         if First = 0 then First := Show.First
         else if Show.First > After then Buffer.WriteBuffer(Data[After], Show.First - After);
         Buffer.WriteBuffer(Draft[1], Length(Draft));
+        // Retain the original line matrix, text settings and cursor at each
+        // repositioning operation. A later relative Td or T* depends on them.
+        if Replay then
+          for K := StartShow + 1 to J - 1 do
+          begin
+            After := Shows[K - 1].After;
+            if Shows[K].First > After then Buffer.WriteBuffer(Data[After], Shows[K].First - After);
+            Draft := ' ' + AdvanceOnly(Shows[K].Advance, Shows[K].FontState) + ' ';
+            Buffer.WriteBuffer(Draft[1], Length(Draft));
+          end;
         After := Show.After;
         K := Length(Rows[PageNumber]);
         SetLength(Rows[PageNumber], K + Length(Written));

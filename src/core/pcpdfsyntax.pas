@@ -37,6 +37,7 @@ type
   public
     constructor Create(const Data: RawByteString);
     function Next(out Op: TPdfOperation): Boolean;
+    function TextShowOperand(const Token: TPdfToken; out BeforeText, AfterText: Double): RawByteString;
     procedure SkipInlineImage(Q: TQPdf; Page: TQObj; var Op: TPdfOperation);
     procedure SkipObjectStream(const Op: TPdfOperation);
   end;
@@ -273,6 +274,48 @@ begin
   end;
   if Count <> 0 then raise EPdf.Create('Page content ends without an operator');
   Result := False;
+end;
+
+function TPdfProgramReader.TextShowOperand(const Token: TPdfToken; out BeforeText, AfterText: Double): RawByteString;
+var
+  SavedAt, First, After: SizeInt;
+  Item: TPdfToken;
+begin
+  BeforeText := 0;
+  AfterText := 0;
+  if FData[Token.First] = '[' then
+  begin
+    SavedAt := FAt;
+    FAt := Token.First + 1;
+    First := 0;
+    After := 0;
+    try
+      while FAt < Token.After do
+      begin
+        SkipSpace;
+        if (FAt >= Token.After - 1) or not ReadToken(Item, 1) then Break;
+        if Item.Kind = ptNumber then
+        begin
+          if First = 0 then BeforeText := BeforeText - Item.Number
+          else AfterText := AfterText - Item.Number;
+        end
+        else if FData[Item.First] in ['(', '<'] then
+        begin
+          if First = 0 then First := Item.First;
+          After := Item.After;
+          AfterText := 0;
+        end
+        else raise EPdf.Create('Unexpected item in a PDF text array');
+      end;
+      if (First <> 0) and ((BeforeText <> 0) or (AfterText <> 0)) then
+        Exit('[' + Copy(FData, First, After - First) + ']');
+      BeforeText := 0;
+      AfterText := 0;
+    finally
+      FAt := SavedAt;
+    end;
+  end;
+  Result := Copy(FData, Token.First, Token.After - Token.First);
 end;
 
 procedure TPdfProgramReader.SkipInlineImage(Q: TQPdf; Page: TQObj; var Op: TPdfOperation);
