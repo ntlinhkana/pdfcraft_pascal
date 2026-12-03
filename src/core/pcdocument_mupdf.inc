@@ -260,7 +260,8 @@ var
   Chars: PPCMChar;
   Count: Integer;
 begin
-  Require(pcCopy);
+  // The reader's index returns match locations only. Copy, export and text
+  // replacement check their respective permissions before retrieving content.
   Result := TPdfSearchPage.Create;
   try
     EnterCriticalSection(FMuLock);

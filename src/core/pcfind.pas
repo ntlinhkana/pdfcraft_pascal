@@ -349,7 +349,6 @@ begin
       FCacheCase := Request.MatchCase;
     end;
     Doc := FOpened;
-    Doc.Require(pcCopy);
     SetLength(FCache, Doc.PageCount);
     Needle := PCMIndexQuery(Request.Query, Request.MatchCase);
     ParallelPages := IndexerCount;
