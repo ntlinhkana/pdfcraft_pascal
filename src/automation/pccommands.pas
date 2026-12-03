@@ -74,7 +74,7 @@ implementation
 uses Math, Types, StrUtils, JSONParser, JSONScanner, Base64, pcpages, pcedits, pccontent, pcraster,
   pcstructure, pcprinting, pcsign, pcforms, pcrevisions, pcgeometry, pcartwork, pcformdata,
   pcredact, pcinitialview, pcoffice, pcfieldedit, pcqpdf, pcqpdfapi, pcannotdata, pcxfa, pcsource,
-  pcredactsearch, pcfillmarks, pcscanclean, pcdecorative;
+  pcredactsearch, pcfillmarks, pcscanclean, pcdecorative, pcformtags;
 
 const
   ToolSpecs: array[0..37] of TToolSpec = (
@@ -259,7 +259,7 @@ const
     (Name:'fill_sign_date_format'; Title:'Set Fill & Sign date format'; Description:'Read or set the date pattern and language for this automation session.';
       Arguments:'format:s language:s'; ReadOnly:False; Compact:False)
   );
-  StructureSpecs: array[0..26] of TToolSpec = (
+  StructureSpecs: array[0..27] of TToolSpec = (
     (Name:'bookmark_add'; Title:'Add bookmark'; Description:'Create a bookmark targeting a page, optionally under a parent.';
       Arguments:'doc:i page:i! title:s! parent:i'; ReadOnly:False; Compact:False),
     (Name:'bookmark_edit'; Title:'Edit bookmark'; Description:'Change the title or destination of a bookmark.';
@@ -282,6 +282,9 @@ const
     (Name:'accessibility_fix'; Title:'Fix an accessibility problem';
       Description:'Set the primary language, use the document title in the title bar, or set all pages to structure tab order. Undoable.';
       Arguments:'doc:i rule:s! value:s'; ReadOnly:False; Compact:False),
+    (Name:'accessibility_autotag_form_fields'; Title:'Tag form fields';
+      Description:'Add structure tags for untagged AcroForm widgets. Undoable.';
+      Arguments:'doc:i'; ReadOnly:False; Compact:False),
     (Name:'accessibility_figures'; Title:'List tagged figures';
       Description:'List reachable tagged figures in document order with object numbers, alternate text and page locations.';
       Arguments:'doc:i'; ReadOnly:True; Compact:False),
@@ -1756,6 +1759,14 @@ begin
         end;
       end;
     'accessibility_figures': Exit(AccessibilityFigures(Doc));
+    'accessibility_autotag_form_fields':
+      begin
+        Session.Change('Tag form fields', TagFormFields(Doc));
+        I := UntaggedFormWidgetCount(Session.Doc);
+        if I = 0 then Name := 'passed' else Name := 'failed';
+        Exit(TJSONObject.Create(['status', Name, 'remaining_findings', I,
+          'note', 'The new tags describe form widgets. Other content can be reviewed separately.']));
+      end;
     'accessibility_fix':
       begin
         Name := Args.Strings['rule'];
@@ -3288,7 +3299,7 @@ begin
     'doc_print', 'doc_print_preview': Exit(Printing(Tool, Args));
     'bookmark_add', 'bookmark_edit', 'bookmark_delete', 'attachment_add', 'attachment_delete',
     'doc_set_language', 'doc_initial_view', 'doc_sanitize', 'doc_compare', 'accessibility_check',
-    'accessibility_fix', 'accessibility_figures', 'accessibility_set_alt',
+    'accessibility_fix', 'accessibility_autotag_form_fields', 'accessibility_figures', 'accessibility_set_alt',
     'sign_validate', 'sign_document', 'form_create', 'form_properties', 'form_export_data', 'form_import_data',
     'form_set_props', 'form_delete_field', 'form_tab_order',
     'doc_export_data', 'doc_import_data':

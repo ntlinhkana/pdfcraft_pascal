@@ -753,7 +753,8 @@ begin
                 Value := Inputs[0].Value;
               end;
           end;
-          Apply('accessibility_fix', TJSONObject.Create(['doc', S.Number, 'rule', Rule, 'value', Value]));
+          if Rule = 'form-tags' then Apply('accessibility_autotag_form_fields', TJSONObject.Create(['doc', S.Number]))
+          else Apply('accessibility_fix', TJSONObject.Create(['doc', S.Number, 'rule', Rule, 'value', Value]));
         finally
           Info.Free;
         end;

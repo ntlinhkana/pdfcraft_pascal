@@ -48,7 +48,7 @@ The **Fields** panel opens properties for the selected field. On PDFs with XFA, 
 
 Use **Add alternate text** in the command palette to choose a tagged figure and edit its description. For decorative page artwork, choose **Mark as decorative** to keep it visible and remove it from the document’s tag tree. Save the PDF to keep the change. Automation exposes both options through `accessibility_figures` and `accessibility_set_alt`.
 
-Open **Accessibility properties** to review the document checks. Select a failed language, title, or tab order check and choose **Fix selected check**. Each fix can be undone before or after saving. Automation exposes the same fixes through `accessibility_fix`.
+Open **Accessibility properties** to review the document checks. Select a failed language, title, tab order, or form field tag check and choose **Fix selected check**. Each fix can be undone before or after saving. Automation exposes the same fixes through `accessibility_fix` and `accessibility_autotag_form_fields`.
 
 **Edit a PDF → Edit text and images** selects artwork on the page. Drag it or a corner, or press `Shift+F10` for transforms, reversible cropping, export and other actions. **Choose artwork** reaches the same menu from the keyboard. **Document properties → Initial View** controls how the saved PDF opens.
 

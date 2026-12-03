@@ -380,6 +380,7 @@ begin
     end;
     Status := Check.Strings['status'];
     case Status of
+      'form_tags': CheckName := 'Form field tags';
       'pass': Status := 'Passed';
       'fail': Status := 'Failed';
       'manual': Status := 'Manual review';
@@ -412,6 +413,7 @@ begin
 end;
 
 procedure TAccessibilityReportForm.SelectionChanged(Sender: TObject; Item: TListItem; Selected: Boolean);
+    'form_tags': Result := 'form-tags';
 begin
   FFix.Enabled := SelectedRule <> '';
 end;

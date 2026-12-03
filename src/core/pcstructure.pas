@@ -24,7 +24,7 @@ function ComparePdf(Left, Right: TPdfDocument; Raster, Text: Boolean; MaxPagePai
 implementation
 
 uses Classes, Types, Windows, Math, FGL, pcpages, pcedits, pcqpdf, pcqpdfapi, pccomparetext, pcgeometry,
-  pcfieldedit;
+  pcfieldedit, pcformtags;
 
 type
   TSeenObjects = specialize TFPGMap<Int64, Boolean>;
@@ -409,7 +409,7 @@ var
   Q: TQPdf;
   Root, Tree, RoleMap: TQObj;
   Checks: TJSONArray;
-  Budget, Figures, Missing, EmptyOutline, BadTabOrder, I: Integer;
+  Budget, Figures, Missing, EmptyOutline, BadTabOrder, UntaggedWidgets, I: Integer;
   Lang, TitleText: string;
   Bookmarks: TBookmarks;
 
@@ -473,6 +473,12 @@ begin
       CheckFlag('window_title', 'Use the document title in the title bar', DisplaysDocumentTitle(Q));
       CheckFlag('tab_order', IntToStr(BadTabOrder) + ' pages with annotations lack structure-order tabbing',
         BadTabOrder = 0);
+      if Doc.FormType = 0 then Entry('form_tags', 'not_applicable', 'No AcroForm fields')
+      else
+      begin
+        UntaggedWidgets := UntaggedFormWidgetCount(Doc);
+        CheckFlag('form_tags', IntToStr(UntaggedWidgets) + ' form widgets lack tags', UntaggedWidgets = 0);
+      end;
       Entry('reading_order', 'manual', 'Review page content and tags in reading order');
     except
       Result.Free;
