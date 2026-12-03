@@ -20,7 +20,7 @@ Open the desktop command palette with `Ctrl+K`. Use `F4` for the Tools panel, `S
 
 Save checks the candidate with the bundled qpdf before replacing the destination. A validation failure keeps the pending edits in the editor.
 
-Open **Combine files** from Home or the command palette. Add files from one or more folders, then use **Move earlier** and **Move later** to set their order. **Combine** opens the result in a new tab, where **Save** gives it a filename.
+Open **Combine files** from Home or the command palette. Browse for files from one or more folders or paste a file path. Use **Move earlier** and **Move later** to set their order. **Combine** opens the result in a new tab, where **Save** gives it a filename.
 
 Open **Compare files** with a PDF active and choose a second PDF. The dialog lists changed page pairs and shows both versions side by side. **Report** shows the text and visual comparison results for each page pair.
 
