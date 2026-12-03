@@ -649,6 +649,99 @@ static void read_stream(pcmo_doc *doc, pdf_obj *obj, int mode, pcmo_args *args)
         fz_rethrow(ctx);
 }
 
+static size_t inline_image_sample_bytes(fz_context *ctx, pdf_obj *dict, pdf_obj *resources)
+{
+    int width = pdf_to_int(ctx, pdf_dict_geta(ctx, dict, PDF_NAME(Width), PDF_NAME(W)));
+    int height = pdf_to_int(ctx, pdf_dict_geta(ctx, dict, PDF_NAME(Height), PDF_NAME(H)));
+    int depth = pdf_to_int(ctx, pdf_dict_geta(ctx, dict, PDF_NAME(BitsPerComponent), PDF_NAME(BPC)));
+    int components = 1;
+    if (pdf_to_bool(ctx, pdf_dict_geta(ctx, dict, PDF_NAME(ImageMask), PDF_NAME(IM)))) {
+        depth = 1;
+    } else {
+        pdf_obj *space = pdf_dict_geta(ctx, dict, PDF_NAME(ColorSpace), PDF_NAME(CS));
+        if (pdf_is_name(ctx, space)) {
+            pdf_resource_stack stack = { .resources = resources };
+            pdf_obj *named = pdf_lookup_resource(ctx, &stack, PDF_NAME(ColorSpace), pdf_to_name(ctx, space));
+            if (named)
+                space = named;
+        }
+        if (space) {
+            fz_colorspace *color = pdf_load_colorspace(ctx, space);
+            components = fz_colorspace_n(ctx, color);
+            fz_drop_colorspace(ctx, color);
+        }
+        if (depth == 0)
+            depth = 8;
+    }
+    if (width < 1 || height < 1 || depth < 1 || depth > 16 || components < 1 || components > FZ_MAX_COLORS)
+        fz_throw(ctx, FZ_ERROR_FORMAT, "Invalid inline image dimensions or color space");
+    size_t row_bytes = ((size_t)width * components * depth + 7) / 8;
+    if ((size_t)height > PCMO_CONTENT_LIMIT / row_bytes)
+        fz_throw(ctx, FZ_ERROR_LIMIT, "The inline image exceeds the page editing limit");
+    return row_bytes * height;
+}
+
+static int64_t inline_image_end(pcmo_doc *doc, pdf_obj *page, const unsigned char *data, size_t size)
+{
+    fz_context *ctx = doc->ctx;
+    fz_stream *content = NULL, *samples = NULL;
+    pdf_obj *dict = NULL;
+    int64_t end = 0;
+    pdf_lexbuf lex;
+    if (!data || size > PCMO_CONTENT_LIMIT)
+        fz_throw(ctx, FZ_ERROR_ARGUMENT, "Invalid inline image input");
+    pdf_lexbuf_init(ctx, &lex, PDF_LEXBUF_SMALL);
+    fz_var(lex);
+    fz_var(content);
+    fz_var(samples);
+    fz_var(dict);
+    fz_var(end);
+    fz_try(ctx) {
+        content = fz_open_memory(ctx, data, size);
+        dict = pdf_parse_dict(ctx, doc->pdf, content, &lex);
+        int64_t after_id = fz_tell(ctx, content);
+        unsigned char separator;
+        if (after_id < 2 || (uint64_t)after_id > size || memcmp(data + after_id - 2, "ID", 2) != 0 ||
+            !fz_read(ctx, content, &separator, 1) ||
+            (separator != 0 && separator != '\t' && separator != '\n' && separator != '\f' &&
+                separator != '\r' && separator != ' '))
+            fz_throw(ctx, FZ_ERROR_FORMAT, "The inline image is missing its data delimiter");
+        if (separator == '\r' && fz_read(ctx, content, &separator, 1) && separator != '\n')
+            fz_seek(ctx, content, -1, SEEK_CUR);
+        if (pdf_is_jpx_image(ctx, dict))
+            fz_throw(ctx, FZ_ERROR_UNSUPPORTED, "Inline JPEG 2000 is not supported");
+
+        pdf_obj *resources = pdf_dict_get_inheritable(ctx, page, PDF_NAME(Resources));
+        size_t remaining = inline_image_sample_bytes(ctx, dict, resources);
+        samples = pdf_open_inline_stream(ctx, doc->pdf, dict, remaining, content, NULL);
+        unsigned char buffer[16384];
+        while (remaining) {
+            size_t n = fz_read(ctx, samples, buffer, remaining < sizeof(buffer) ? remaining : sizeof(buffer));
+            if (n == 0)
+                fz_throw(ctx, FZ_ERROR_FORMAT, "The inline image sample data is truncated");
+            remaining -= n;
+        }
+        if (fz_read(ctx, samples, buffer, 1) || samples->error)
+            fz_throw(ctx, FZ_ERROR_FORMAT, "The inline image does not match its declared size");
+        fz_drop_stream(ctx, samples);
+        samples = NULL;
+        /* Read the next token only after the payload has been consumed. An EI
+           byte sequence inside a raw or compressed image is not a delimiter. */
+        if (pdf_lex(ctx, content, &lex) != PDF_TOK_KEYWORD || strcmp(lex.scratch, "EI") != 0)
+            fz_throw(ctx, FZ_ERROR_FORMAT, "The inline image does not end with EI");
+        end = fz_tell(ctx, content);
+    }
+    fz_always(ctx) {
+        fz_drop_stream(ctx, samples);
+        fz_drop_stream(ctx, content);
+        pdf_drop_obj(ctx, dict);
+        pdf_lexbuf_fin(ctx, &lex);
+    }
+    fz_catch(ctx)
+        fz_rethrow(ctx);
+    return end;
+}
+
 static void write_pdf(pcmo_doc *doc, pcmo_args *args)
 {
     fz_context *ctx = doc->ctx;
@@ -1023,6 +1116,7 @@ static void execute(pcmo_doc *doc, int32_t op, pcmo_args *a)
     case PCMO_CLEAR_OBJECTS: clear_objects(doc); break;
     case PCMO_TEXT_SHOW: font_text(doc, obj, a, 0); break;
     case PCMO_FONT_ENCODE: font_text(doc, obj, a, 1); break;
+    case PCMO_INLINE_IMAGE_END: a->out_integer = inline_image_end(doc, obj, a->data, a->size); break;
     default: fz_throw(ctx, FZ_ERROR_ARGUMENT, "Unknown PDF object operation");
     }
 }

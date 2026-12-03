@@ -18,7 +18,7 @@ type
     moIndirect, moNewStream, moStreamRead, moStreamReplace, moPageContent,
     moStreamDict, moSerializeObject, moResetWrite, moSetEncryption,
     moSetObjectStreams, moSetMinVersion, moWrite, moValidate, moWarning, moClearObjects,
-    moTextShow, moFontEncode);
+    moTextShow, moFontEncode, moInlineImageEnd);
 
   TPdfObjectCommand = record
     Obj, Value: TPdfObjectRef;
@@ -115,7 +115,7 @@ begin
       Bind(CloseDocument, 'pcmo_close');
       Bind(ExecuteCommand, 'pcmo_call');
       Bind(FreeBuffer, 'pcmo_free');
-      if AbiVersion() <> 1 then raise EPdf.Create('Unsupported MuPDF object API version');
+      if AbiVersion() <> 2 then raise EPdf.Create('Unsupported MuPDF object API version');
     except
       FreeLibrary(Pending);
       raise;

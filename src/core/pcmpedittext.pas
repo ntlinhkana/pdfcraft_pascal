@@ -108,7 +108,13 @@ begin
           end;
         'cm':
           if Length(Op.Args) = 6 then State.Ctm := Compose(State.Ctm, ReadMatrix(Op));
-        'BI': Break;
+        'BI':
+          try
+            Reader.SkipInlineImage(Q, Page, Op);
+          except
+            // Only the preceding text has reliable offsets if the image is malformed.
+            on E: EPdf do Break;
+          end;
         'BT':
           begin
             InText := True;

@@ -101,6 +101,7 @@ procedure WriteIncrementalObjects(Data: Pointer);
 procedure ValidatePdfContent(Data: Pointer);
 function ConvertPdfFontText(Data: Pointer; Font: TQObj; const Input: RawByteString;
   Encode: Boolean; out Metrics: TPdfTextMetrics): RawByteString;
+function PdfInlineImageSpan(Data: Pointer; Page: TQObj; Input: Pointer; Count: SizeUInt): SizeInt;
 
 implementation
 uses SysUtils, pcbase, pcmupdfobjects;

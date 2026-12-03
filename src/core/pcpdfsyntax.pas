@@ -37,6 +37,7 @@ type
   public
     constructor Create(const Data: RawByteString);
     function Next(out Op: TPdfOperation): Boolean;
+    procedure SkipInlineImage(Q: TQPdf; Page: TQObj; var Op: TPdfOperation);
     procedure SkipObjectStream(const Op: TPdfOperation);
   end;
 
@@ -272,6 +273,15 @@ begin
   end;
   if Count <> 0 then raise EPdf.Create('Page content ends without an operator');
   Result := False;
+end;
+
+procedure TPdfProgramReader.SkipInlineImage(Q: TQPdf; Page: TQObj; var Op: TPdfOperation);
+begin
+  if (Op.Name <> 'BI') or (Op.After <> FAt) then
+    raise EPdf.Create('The page content is not positioned at an inline image');
+  if FAt > FLength then raise EPdf.Create('The page ends inside an inline image');
+  Inc(FAt, PdfInlineImageSpan(Q.Handle, Page, @FData[FAt], FLength - FAt + 1));
+  Op.After := FAt;
 end;
 
 procedure TPdfProgramReader.SkipObjectStream(const Op: TPdfOperation);

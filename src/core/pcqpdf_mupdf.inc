@@ -603,6 +603,19 @@ begin
   end;
 end;
 
+function PdfInlineImageSpan(Data: Pointer; Page: TQObj; Input: Pointer; Count: SizeUInt): SizeInt;
+var
+  Command: TPdfObjectCommand;
+begin
+  Command := ObjectCommand(Page);
+  Command.Data := Input;
+  Command.Size := Count;
+  Native(Data).Execute(moInlineImageEnd, Command);
+  if (Command.OutInteger < 1) or (QWord(Command.OutInteger) > Count) then
+    raise EPdf.Create('The inline image boundary is outside the page content');
+  Result := Command.OutInteger;
+end;
+
 function CompatIsDictionary(Data: Pointer; Obj: TQObj): LongInt; cdecl;
 begin
   Result := CompatHasKind(Data, Obj, PdfObjectDictionary);
