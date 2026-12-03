@@ -4,7 +4,7 @@ unit pcedits;
 
 interface
 
-uses Classes, SysUtils, Types, fpjson, pcbase, pcdocument, pcqpdf, pcsession;
+uses Classes, SysUtils, Types, fpjson, pcbase, pcdocument, pcqpdf, pcqpdfapi, pcsession;
 
 type
   TPdfLayer = record
@@ -45,6 +45,9 @@ function SetLayerPdf(Doc: TPdfDocument; Index: Integer; Visible: Boolean): TByte
 function AddCommentPdf(Doc: TPdfDocument; Page: Integer; const Kind, Content, Author,
   ReplyTo: string; const Box: TPdfRect; const Quads: TPdfRects; const Ink: TPdfPoints;
   const Style: TCommentStyle): TBytes;
+procedure AppendComment(Q: TQPdf; Page: Integer; const Kind, Content, Author,
+  ReplyTo: string; const Box: TPdfRect; const Quads: TPdfRects; const Ink: TPdfPoints;
+  const Style: TCommentStyle; out Annotation, Container: TQObj);
 function RemoveCommentPdf(Doc: TPdfDocument; Page: Integer; const Id: string): TBytes;
 function EditCommentPdf(Doc: TPdfDocument; Page: Integer; const Id, Content: string): TBytes;
 function SetCommentReviewState(Doc: TPdfDocument; Page: Integer; const Id, Author, State: string;
@@ -61,7 +64,7 @@ function WinAnsiHex(const S: string): RawByteString;
 
 implementation
 
-uses Windows, Math, DateUtils, pcpages, pcqpdfapi, pcformappearance;
+uses Windows, Math, DateUtils, pcpages, pcformappearance;
 
 function SaveObjects(Doc: TPdfDocument; Q: TQPdf; const Changed: TQObjects): TBytes;
 begin
@@ -806,11 +809,10 @@ begin
   Q.Put(Annot, '/AP', Ap);
 end;
 
-function AddCommentPdf(Doc: TPdfDocument; Page: Integer; const Kind, Content, Author,
+procedure AppendComment(Q: TQPdf; Page: Integer; const Kind, Content, Author,
   ReplyTo: string; const Box: TPdfRect; const Quads: TPdfRects; const Ink: TPdfPoints;
-  const Style: TCommentStyle): TBytes;
+  const Style: TCommentStyle; out Annotation, Container: TQObj);
 var
-  Q: TQPdf;
   P, Arr, A, Parent, Points, Path: TQObj;
   Subtype, Date: string;
   Rect, Item: TPdfRect;
@@ -818,7 +820,6 @@ var
   Pt: TPdfPoint;
   I: Integer;
 begin
-  Doc.Require(pcComment);
   case LowerCase(Kind) of
     'note', 'text': Subtype := '/Text';
     'text box', 'freetext': Subtype := '/FreeText';
@@ -869,88 +870,98 @@ begin
     Rect.Bottom := Rect.Bottom - Style.Stroke;
     Rect.Top := Rect.Top + Style.Stroke;
   end;
+  P := Q.Page(Page);
+  Arr := Q.Key(P, '/Annots');
+  if not Q.IsArray(Arr) then
+  begin
+    Arr := Q.NewArray;
+    Q.Put(P, '/Annots', Arr);
+  end;
+  A := Q.Indirect(Q.NewDict);
+  if ReplyTo <> '' then
+  begin
+    Parent := FindComment(Q, Arr, ReplyTo);
+    Rect := GetBox(Q, Q.Key(Parent, '/Rect'));
+    Subtype := '/Text';
+    Q.Put(A, '/IRT', Parent);
+    Q.Put(A, '/RT', Q.NewName('/R'));
+  end;
+  for I := 0 to 3 do
+  begin
+    case I of
+      0: Item.Left := Rect.Left;
+      1: Item.Left := Rect.Right;
+      2: Item.Left := Rect.Bottom;
+      3: Item.Left := Rect.Top;
+    end;
+    if IsNan(Item.Left) or (Abs(Item.Left) > 1000000) then
+      raise EPdf.Create('Comment coordinates are out of range');
+  end;
+  if (Rect.Right <= Rect.Left) or (Rect.Top <= Rect.Bottom) then raise EPdf.Create('Comment bounds are empty');
+  Q.Put(A, '/Type', Q.NewName('/Annot'));
+  Q.Put(A, '/Subtype', Q.NewName(Subtype));
+  Q.Put(A, '/NM', Q.NewText(NewId));
+  Q.Put(A, '/Contents', Q.NewText(Content));
+  Q.Put(A, '/T', Q.NewText(Author));
+  Date := ReviewDate;
+  Q.Put(A, '/M', Q.NewText(Date));
+  Q.Put(A, '/CreationDate', Q.NewText(Date));
+  Q.Put(A, '/P', P);
+  Q.Put(A, '/F', Q.NewInt(4));
+  Q.Put(A, '/CA', Q.NewNumber(Style.Opacity));
+  Q.Put(A, '/Rect', NumericArray(Q, [Rect.Left, Rect.Bottom, Rect.Right, Rect.Top]));
+  Q.Put(A, '/C', NumericArray(Q, [((Style.Color shr 16) and 255) / 255,
+    ((Style.Color shr 8) and 255) / 255, (Style.Color and 255) / 255]));
+  if Subtype = '/Text' then Q.Put(A, '/Name', Q.NewName('/Comment'))
+  else
+  begin
+    if Length(Markup) > 0 then
+    begin
+      Points := Q.NewArray;
+      for Item in Markup do
+      begin
+        Q.Add(Points, Q.NewNumber(Item.Left)); Q.Add(Points, Q.NewNumber(Item.Top));
+        Q.Add(Points, Q.NewNumber(Item.Right)); Q.Add(Points, Q.NewNumber(Item.Top));
+        Q.Add(Points, Q.NewNumber(Item.Left)); Q.Add(Points, Q.NewNumber(Item.Bottom));
+        Q.Add(Points, Q.NewNumber(Item.Right)); Q.Add(Points, Q.NewNumber(Item.Bottom));
+      end;
+      Q.Put(A, '/QuadPoints', Points);
+    end;
+    if Subtype = '/Line' then
+      Q.Put(A, '/L', NumericArray(Q, [Rect.Left, Rect.Bottom, Rect.Right, Rect.Top]));
+    if Subtype = '/Ink' then
+    begin
+      Points := Q.NewArray;
+      Path := Q.NewArray;
+      for Pt in Ink do
+      begin
+        Q.Add(Path, Q.NewNumber(Pt.X));
+        Q.Add(Path, Q.NewNumber(Pt.Y));
+      end;
+      Q.Add(Points, Path);
+      Q.Put(A, '/InkList', Points);
+    end;
+    if Subtype = '/FreeText' then Q.Put(A, '/DA', Q.NewText('/Helv 11 Tf 0 g'));
+    SetAppearance(Q, A, Subtype, Content, Rect, Markup, Ink, Style);
+  end;
+  Q.Add(Arr, A);
+  Annotation := A;
+  if Q.ObjId(Arr) > 0 then Container := Arr else Container := P;
+end;
+
+function AddCommentPdf(Doc: TPdfDocument; Page: Integer; const Kind, Content, Author,
+  ReplyTo: string; const Box: TPdfRect; const Quads: TPdfRects; const Ink: TPdfPoints;
+  const Style: TCommentStyle): TBytes;
+var
+  Q: TQPdf;
+  Annotation, Container: TQObj;
+begin
+  Doc.Require(pcComment);
   Q := Doc.OpenObjects;
   try
-    P := Q.Page(Page);
-    Arr := Q.Key(P, '/Annots');
-    if not Q.IsArray(Arr) then
-    begin
-      Arr := Q.NewArray;
-      Q.Put(P, '/Annots', Arr);
-    end;
-    A := Q.Indirect(Q.NewDict);
-    if ReplyTo <> '' then
-    begin
-      Parent := FindComment(Q, Arr, ReplyTo);
-      Rect := GetBox(Q, Q.Key(Parent, '/Rect'));
-      Subtype := '/Text';
-      Q.Put(A, '/IRT', Parent);
-      Q.Put(A, '/RT', Q.NewName('/R'));
-    end;
-    for I := 0 to 3 do
-    begin
-      case I of
-        0: Item.Left := Rect.Left;
-        1: Item.Left := Rect.Right;
-        2: Item.Left := Rect.Bottom;
-        3: Item.Left := Rect.Top;
-      end;
-      if IsNan(Item.Left) or (Abs(Item.Left) > 1000000) then
-        raise EPdf.Create('Comment coordinates are out of range');
-    end;
-    if (Rect.Right <= Rect.Left) or (Rect.Top <= Rect.Bottom) then raise EPdf.Create('Comment bounds are empty');
-    Q.Put(A, '/Type', Q.NewName('/Annot'));
-    Q.Put(A, '/Subtype', Q.NewName(Subtype));
-    Q.Put(A, '/NM', Q.NewText(NewId));
-    Q.Put(A, '/Contents', Q.NewText(Content));
-    Q.Put(A, '/T', Q.NewText(Author));
-    Date := ReviewDate;
-    Q.Put(A, '/M', Q.NewText(Date));
-    Q.Put(A, '/CreationDate', Q.NewText(Date));
-    Q.Put(A, '/P', P);
-    Q.Put(A, '/F', Q.NewInt(4));
-    Q.Put(A, '/CA', Q.NewNumber(Style.Opacity));
-    Q.Put(A, '/Rect', NumericArray(Q, [Rect.Left, Rect.Bottom, Rect.Right, Rect.Top]));
-    Q.Put(A, '/C', NumericArray(Q, [((Style.Color shr 16) and 255) / 255,
-      ((Style.Color shr 8) and 255) / 255, (Style.Color and 255) / 255]));
-    if Subtype = '/Text' then Q.Put(A, '/Name', Q.NewName('/Comment'))
-    else
-    begin
-      if Length(Markup) > 0 then
-      begin
-        Points := Q.NewArray;
-        for Item in Markup do
-        begin
-          Q.Add(Points, Q.NewNumber(Item.Left)); Q.Add(Points, Q.NewNumber(Item.Top));
-          Q.Add(Points, Q.NewNumber(Item.Right)); Q.Add(Points, Q.NewNumber(Item.Top));
-          Q.Add(Points, Q.NewNumber(Item.Left)); Q.Add(Points, Q.NewNumber(Item.Bottom));
-          Q.Add(Points, Q.NewNumber(Item.Right)); Q.Add(Points, Q.NewNumber(Item.Bottom));
-        end;
-        Q.Put(A, '/QuadPoints', Points);
-      end;
-      if Subtype = '/Line' then
-        Q.Put(A, '/L', NumericArray(Q, [Rect.Left, Rect.Bottom, Rect.Right, Rect.Top]));
-      if Subtype = '/Ink' then
-      begin
-        Points := Q.NewArray;
-        Path := Q.NewArray;
-        for Pt in Ink do
-        begin
-          Q.Add(Path, Q.NewNumber(Pt.X));
-          Q.Add(Path, Q.NewNumber(Pt.Y));
-        end;
-        Q.Add(Points, Path);
-        Q.Put(A, '/InkList', Points);
-      end;
-      if Subtype = '/FreeText' then Q.Put(A, '/DA', Q.NewText('/Helv 11 Tf 0 g'));
-      SetAppearance(Q, A, Subtype, Content, Rect, Markup, Ink, Style);
-    end;
-    Q.Add(Arr, A);
-    if Subtype = '/Text' then
-    begin
-      if Q.ObjId(Arr) > 0 then Result := SaveObjects(Doc, Q, TQObjects.Create(Arr, A))
-      else Result := SaveObjects(Doc, Q, TQObjects.Create(P, A));
-    end
+    AppendComment(Q, Page, Kind, Content, Author, ReplyTo, Box, Quads, Ink, Style, Annotation, Container);
+    if Q.NameValue(Q.Key(Annotation, '/Subtype')) = '/Text' then
+      Result := SaveObjects(Doc, Q, TQObjects.Create(Container, Annotation))
     else Result := Q.Edited;
   finally
     Q.Free;

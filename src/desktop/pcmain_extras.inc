@@ -662,11 +662,13 @@ end;
 
 procedure TMainWindow.EditStructure(CommandAction: TDesktopAction);
 var
-  S, Other: TPdfSession;
+  S, Other, Target: TPdfSession;
   Inputs: TDialogFields;
   Info: TJSONData;
   Paths: TStringArray;
-  I, P: Integer;
+  MarkedPdf: TBytes;
+  I, P, CommentCount, FirstMarkedPage: Integer;
+  Detached: Boolean;
   Path, Password, BookmarkTitle, Options: string;
 begin
   S := ActiveSession;
@@ -749,20 +751,39 @@ begin
       begin
         Path := Paths[0];
         Password := '';
-        Other := nil;
-        repeat
+        Other := FWorkspace.FindPath(AbsolutePath(Path));
+        Detached := Other = nil;
+        while Other = nil do
           try
             Other := TPdfSession.Create(ReadBytes(Path), Password, Path);
           except
             on E: EPdfPassword do
               if not PasswordDialog(Self, 'Unlock comparison PDF', Password) then Exit;
           end;
-        until Other <> nil;
         try
           Other.Doc.Require(pcCopy);
-          CompareDocuments(Self, S, Other);
+          if not CompareDocuments(Self, S, Other, MarkedPdf, CommentCount, FirstMarkedPage) then Exit;
+          Target := Other;
+          if Detached then Target := FWorkspace.Add(Other.SavedBytes, Other.Doc.Password, Other.Path);
+          try
+            Target.Change('Mark differences', MarkedPdf);
+          except
+            if Detached then
+            begin
+              FWorkspace.Close(Target, True);
+              FWorkspace.Active := S;
+            end;
+            raise;
+          end;
+          AddView(Target, FDefaultLayout).Page := FirstMarkedPage;
+          FWorkspace.Active := Target;
+          RecordRecent(Target.Path);
+          SyncView;
+          FViewer.Page := FirstMarkedPage;
+          ShowInspector(isComments);
+          UpdateStatus(Format('Marked %d differences', [CommentCount]));
         finally
-          Other.Free;
+          if Detached then Other.Free;
         end;
       end;
   end;
