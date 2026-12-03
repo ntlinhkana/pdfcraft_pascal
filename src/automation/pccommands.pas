@@ -4,7 +4,7 @@ unit pccommands;
 
 interface
 
-uses Classes, SysUtils, fpjson, pcbase, pcdocument, pcsession, pcocr, pcrenderpipe;
+uses Classes, SysUtils, fpjson, pcbase, pcdocument, pcsession, pcocr, pcrenderpipe, pcocrreview;
 
 type
   TToolSpec = record
@@ -20,6 +20,7 @@ type
     FRenderer: TPdfRenderClient;
     FCancelled: TRenderCancelled;
     FOcrBatchStopRequested: TOcrBatchStopRequested;
+    FOcrReviews: TOcrReviewStore;
     FBaseRoot, FReadRoot, FWriteRoot: string;
     FFillDateFormat, FFillDateLanguage: string;
     function ResolvePath(const Path: string; Writing, Directory: Boolean;
@@ -38,6 +39,8 @@ type
     function Review(const Tool: string; Args: TJSONObject): TJSONData;
     function Redact(const Tool: string; Args: TJSONObject): TJSONData;
     function Ocr(const Tool: string; Args: TJSONObject): TJSONData;
+    function OcrWords(Args: TJSONObject): TJSONData;
+    function ApplyOcrReview(Args: TJSONObject): TJSONData;
     function EnhanceScan(Args: TJSONObject): TJSONData;
     function Content(const Tool: string; Args: TJSONObject): TJSONData;
     function Artwork(const Tool: string; Args: TJSONObject): TJSONData;
@@ -176,7 +179,7 @@ const
       Description:'Write a new redacted PDF. Set raster:false with a new path to remove marked PDF content and preserve unmarked text. Set raster:true to rebuild the PDF from covered page pixels.';
       Arguments:'doc:i path:s pages:p raster:b! dpi:i'; ReadOnly:False; Compact:False)
   );
-  OcrSpecs: array[0..3] of TToolSpec = (
+  OcrSpecs: array[0..5] of TToolSpec = (
     (Name:'ocr_languages'; Title:'OCR languages'; Description:'List installed recognition language models.';
       Arguments:''; ReadOnly:True; Compact:False),
     (Name:'ocr_recognize'; Title:'Recognize text'; Description:'Recognize scans, add a searchable text layer, or write a separate editable PDF.';
@@ -186,6 +189,13 @@ const
       Description:'Write searchable copies of PDFs in a selected folder and report the result for each file.';
       Arguments:'folder:s! out_dir:s! language:s dpi:i auto_rotate:b deskew:b denoise:b binarize:b';
       ReadOnly:False; Compact:False),
+    (Name:'ocr_words'; Title:'Review recognized words';
+      Description:'Return words, confidence, and boxes in display points. retain_review keeps the words and document revision for ocr_review_apply.';
+      Arguments:'doc:i! pages:p language:s dpi:n engine:s strategy:s region:a auto_rotate:b deskew:b denoise:b binarize:b retain_review:b skip_text_pages:b force_ocr:b';
+      ReadOnly:True; Compact:False),
+    (Name:'ocr_review_apply'; Title:'Accept or discard an OCR review';
+      Description:'Correct retained words by one-based page and word position. Apply searchable text, write a separate editable PDF, or discard the review.';
+      Arguments:'doc:i! review:i! corrections:a output_mode:s out:s discard:b'; ReadOnly:False; Compact:False),
     (Name:'page_enhance_scan'; Title:'Enhance scanned file';
       Description:'Clean the scanned images on selected pages in place while preserving recognized text, comments and links.';
       Arguments:'doc:i pages:p level:i edge_shadows:b despeckle:b'; ReadOnly:False; Compact:False)
@@ -270,7 +280,7 @@ const
     (Name:'doc_sanitize'; Title:'Remove metadata and actions';
       Description:'Remove selected metadata, embedded files, and JavaScript or launch actions in a full rewrite.';
       Arguments:'doc:i metadata:b attachments:b actions:b'; ReadOnly:False; Compact:False),
-    (Name:'doc_compare'; Title:'Compare PDFs'; Description:'Compare corresponding pages by extracted text and rendered pixels.';
+    (Name:'doc_compare'; Title:'Compare PDFs'; Description:'Compare words across the documents or compare rendered pixels on corresponding pages.';
       Arguments:'doc:i path:s! password:s text:b visual:b limit:i out:s'; ReadOnly:True; Compact:False),
     (Name:'doc_print'; Title:'Print document'; Description:'Send pages to a Windows printer or save the imposed sheets as a PDF with out.';
       Arguments:'doc:i pages:p printer:s copies:i collate:b scaling:s scale:n mode:s grayscale:b marks:b reverse:b odd:b even:b ' +
@@ -597,6 +607,24 @@ begin
       FieldType.Add('anyOf', Choices);
     end;
     if Field[Length(Field)] = '!' then Required.Add(Name);
+    if (Spec.Name = 'ocr_review_apply') and (Name = 'corrections') then
+    begin
+      FieldType.Add('maxItems', MaxOcrReviewWords);
+      FieldType.Add('items', TJSONObject.Create(['type', 'object', 'additionalProperties', False,
+        'required', TJSONArray.Create(['page', 'word', 'text']), 'properties', TJSONObject.Create([
+          'page', TJSONObject.Create(['type', 'integer', 'minimum', 1]),
+          'word', TJSONObject.Create(['type', 'integer', 'minimum', 1]),
+          'text', TJSONObject.Create(['type', 'string'])])]));
+    end
+    else if (Spec.Name = 'ocr_review_apply') and (Name = 'output_mode') then
+      FieldType.Add('enum', TJSONArray.Create(['searchable', 'editable']))
+    else if (Spec.Name = 'ocr_words') and (Name = 'region') then
+    begin
+      FieldType.Add('minItems', 4);
+      FieldType.Add('maxItems', 4);
+      FieldType.Add('items', TJSONObject.Create(['type', 'number']));
+      FieldType.Add('description', 'Display points [x0, y0, x1, y1] from the page top-left. Requires one page.');
+    end;
   end;
 end;
 
@@ -697,6 +725,7 @@ end;
 
 destructor TPdfCommands.Destroy;
 begin
+  FOcrReviews.Free;
   FRenderer.Free;
   inherited Destroy;
 end;
@@ -2706,6 +2735,220 @@ begin
   SaveData(Destination, Data, False);
 end;
 
+function ReadOcrOptions(Args: TJSONObject): TOcrOptions;
+begin
+  Result := DefaultOcrOptions;
+  Result.Language := Args.Get('language', Result.Language);
+  Result.AutoRotate := Args.Get('auto_rotate', False);
+  Result.Deskew := Args.Get('deskew', False);
+  Result.Denoise := Args.Get('denoise', False);
+  Result.Binarize := Args.Get('binarize', False);
+end;
+
+function TPdfCommands.OcrWords(Args: TJSONObject): TJSONData;
+var
+  Session: TPdfSession;
+  Doc: TPdfDocument;
+  Options: TOcrOptions;
+  Engine: TOcrEngine;
+  Indices, CharacterPositions: TIntArray;
+  Pages: TOcrPages;
+  Word: TOcrWord;
+  ExistingText: UnicodeString;
+  Existing: TPdfRects;
+  Region, Bounds, Covered, TextBox: TPdfRect;
+  Display: TPdfAffine;
+  Rows, Words: TJSONArray;
+  Reply, Row: TJSONObject;
+  ChosenEngine, Strategy, Band: string;
+  I, J, Kept, Page, Revision, WordCount, Suspects, DuplicateCount: Integer;
+  Area, Overlap, Confidence, Sum: Double;
+  Retain, HasRegion, Suspect: Boolean;
+begin
+  Session := Document(Args);
+  Doc := Session.Doc;
+  Doc.Require(pcCopy);
+  Revision := Session.Version;
+  Retain := Args.Get('retain_review', False);
+  if Retain then
+  begin
+    if FOcrReviews = nil then FOcrReviews := TOcrReviewStore.Create(FWorkspace);
+    FOcrReviews.CheckCapacity(Session);
+  end;
+  Indices := JobPages(Args.Find('pages'), Doc.PageCount);
+  if Length(Indices) > 1000 then raise EPdf.Create('An OCR job is limited to 1000 pages');
+  HasRegion := Args.Find('region') <> nil;
+  Region := Default(TPdfRect);
+  if HasRegion then
+  begin
+    if Length(Indices) <> 1 then raise EPdf.Create('Region reads one page. Specify that page in pages.');
+    Region := RectArg(Args, 'region');
+    if not HasArea(Region) then raise EPdf.Create('OCR region must have positive width and height');
+    Region := MapBox(Invert(Doc.DisplayMatrix(Indices[0])), Region);
+  end;
+  ChosenEngine := LowerCase(Trim(Args.Get('engine', 'tesseract')));
+  if (ChosenEngine <> 'tesseract') and (ChosenEngine <> 'auto') then
+    raise EPdf.Create('Choose tesseract or auto for OCR in this build');
+  Strategy := LowerCase(Trim(Args.Get('strategy', 'primary')));
+  if (Strategy <> 'primary') and (Strategy <> 'confidence') and (Strategy <> 'rover') then
+    raise EPdf.Create('Choose primary, confidence, or rover OCR strategy');
+  Options := ReadOcrOptions(Args);
+  case Options.Language of
+    'en': Options.Language := 'eng';
+    'ja': Options.Language := 'jpn';
+    'vi': Options.Language := 'vie';
+  end;
+  Options.DPI := Round(EnsureRange(Args.Get('dpi', 300.0), 72.0, 600.0));
+  Options.AllowExistingText := Args.Get('force_ocr', False) or not Args.Get('skip_text_pages', True);
+  Engine := TOcrEngine.Create(Options);
+  Reply := nil;
+  try
+    Reply := TJSONObject.Create;
+    Rows := TJSONArray.Create;
+    Reply.Add('pages', Rows);
+    WordCount := 0;
+    Suspects := 0;
+    SetLength(Pages, Length(Indices));
+    for I := 0 to High(Indices) do
+    begin
+      Page := Indices[I];
+      Pages[I].Page := Page;
+      ExistingText := Doc.PatternText(Page, CharacterPositions);
+      Words := TJSONArray.Create;
+      Row := TJSONObject.Create(['page', Page, 'words', Words, 'already_on_page', 0]);
+      Rows.Add(Row);
+      if (ExistingText <> '') and not Options.AllowExistingText then
+      begin
+        Row.Add('skipped', 'Page already contains text');
+        Row.Add('mean_confidence', TJSONNull.Create);
+        Continue;
+      end;
+      Existing := nil;
+      if Length(CharacterPositions) > 0 then
+        Existing := Doc.TextRectangles(Page, 0, CharacterPositions[High(CharacterPositions)] + 1);
+      Pages[I] := Engine.Recognize(Doc, Page, Region, HasRegion);
+      Display := Doc.DisplayMatrix(Page);
+      Sum := 0;
+      Kept := 0;
+      DuplicateCount := 0;
+      for J := 0 to High(Pages[I].Words) do
+      begin
+        Word := Pages[I].Words[J];
+        Area := (Word.Box.Right - Word.Box.Left) * (Word.Box.Top - Word.Box.Bottom);
+        if Area <= 0 then Continue;
+        Overlap := 0;
+        for TextBox in Existing do
+        begin
+          Covered := IntersectBox(Word.Box, TextBox);
+          if HasArea(Covered) then Overlap := Overlap + (Covered.Right - Covered.Left) * (Covered.Top - Covered.Bottom);
+          if Overlap >= Area / 2 then Break;
+        end;
+        if Overlap >= Area / 2 then
+        begin
+          Inc(DuplicateCount);
+          Continue;
+        end;
+        if Length(Word.Value) > MaxOcrCorrectionWordBytes then raise EPdf.Create('An OCR word exceeds 4,096 UTF-8 bytes');
+        Inc(WordCount);
+        if WordCount > MaxOcrReviewWords then raise EPdf.Create('An OCR review is limited to 65,536 words');
+        Confidence := EnsureRange(Word.Confidence, 0.0, 100.0);
+        Sum := Sum + Confidence;
+        Suspect := Confidence < 70;
+        if Confidence >= 90 then Band := 'high'
+        else if not Suspect then Band := 'medium'
+        else Band := 'low';
+        if Suspect then Inc(Suspects);
+        Bounds := MapBox(Display, Word.Box);
+        Words.Add(TJSONObject.Create(['text', Word.Value,
+          'box', TJSONArray.Create([Bounds.Left, Bounds.Bottom, Bounds.Right - Bounds.Left, Bounds.Top - Bounds.Bottom]),
+          'confidence', Round(Confidence * 10) / 10, 'band', Band, 'suspect', Suspect, 'source', 'tesseract']));
+        Pages[I].Words[Kept] := Word;
+        Inc(Kept);
+      end;
+      SetLength(Pages[I].Words, Kept);
+      Row.Integers['already_on_page'] := DuplicateCount;
+      if Kept = 0 then Row.Add('mean_confidence', TJSONNull.Create)
+      else Row.Add('mean_confidence', Round((Sum / Kept) * 10) / 10);
+    end;
+    Reply.Add('words', WordCount);
+    Reply.Add('suspects', Suspects);
+    if Retain then Reply.Add('review', FOcrReviews.Retain(Session, Revision, Pages));
+    Result := Reply;
+    Reply := nil;
+  finally
+    Reply.Free;
+    Engine.Free;
+  end;
+end;
+
+function TPdfCommands.ApplyOcrReview(Args: TJSONObject): TJSONData;
+var
+  Session: TPdfSession;
+  Handle: Int64;
+  Corrections: TOcrCorrections;
+  Entries: TJSONArray;
+  Entry: TJSONObject;
+  Page, Word, Value: TJSONData;
+  Pages: TOcrPages;
+  Mode, Destination: string;
+  WordCount, I: Integer;
+begin
+  Session := Document(Args);
+  Handle := Args.Int64s['review'];
+  if (FOcrReviews = nil) or (Handle <= 0) then
+    raise EPdf.Create('Unknown OCR review for this document. Call ocr_words with retain_review.');
+  if Args.Get('discard', False) then
+  begin
+    if Args.Find('corrections') <> nil then raise EPdf.Create('Discard cannot include OCR corrections');
+    FOcrReviews.Discard(Session, Handle);
+    Exit(TJSONObject.Create(['discarded', Handle]));
+  end;
+  Mode := Args.Get('output_mode', 'searchable');
+  Destination := Args.Get('out', '');
+  if Mode = 'editable' then
+  begin
+    if Destination = '' then raise EPdf.Create('Editable OCR requires an output file');
+  end
+  else if Mode = 'searchable' then
+  begin
+    if Args.Find('out') <> nil then raise EPdf.Create('Use doc_save after applying searchable OCR');
+  end
+  else raise EPdf.Create('Choose searchable or editable OCR output');
+  Corrections := nil;
+  if Args.Find('corrections') <> nil then
+  begin
+    Entries := Args.Arrays['corrections'];
+    if Entries.Count > MaxOcrReviewWords then raise EPdf.Create('At most 65,536 OCR corrections are allowed');
+    SetLength(Corrections, Entries.Count);
+    for I := 0 to Entries.Count - 1 do
+    begin
+      if Entries[I].JSONType <> jtObject then raise EPdf.Create('Each OCR correction requires page, word and text');
+      Entry := Entries.Objects[I];
+      Page := Entry.Find('page');
+      Word := Entry.Find('word');
+      Value := Entry.Find('text');
+      if (Entry.Count <> 3) or (Page = nil) or (Word = nil) or (Value = nil) or
+        (not IsInteger(Page)) or (not IsInteger(Word)) or (Value.JSONType <> jtString) then
+        raise EPdf.Create('Each OCR correction requires integer page and word positions and a text string');
+      Corrections[I].Page := RequireInt(Page.AsString, 'page', 1, Session.Doc.PageCount);
+      Corrections[I].WordIndex := RequireInt(Word.AsString, 'word', 1, MaxOcrReviewWords);
+      Corrections[I].Text := Value.AsString;
+    end;
+  end;
+  Pages := FOcrReviews.Correct(Session, Handle, Corrections, WordCount);
+  if Mode = 'editable' then
+  begin
+    ExportEditableOcr(Session, Pages, Destination);
+    Result := TJSONObject.Create(['out', Destination, 'words', WordCount, 'review', Handle]);
+  end
+  else
+  begin
+    CommitOcr(Session, Pages);
+    Result := TJSONObject.Create(['applied', WordCount, 'review', Handle]);
+  end;
+  FOcrReviews.Discard(Session, Handle);
+end;
+
 function TPdfCommands.Ocr(const Tool: string; Args: TJSONObject): TJSONData;
 var
   Options: TOcrOptions;
@@ -2763,13 +3006,8 @@ begin
     if not SameText(ExtractFileExt(Target), '.pdf') then raise EPdf.Create('Choose a PDF output file');
   end
   else if Target <> '' then raise EPdf.Create('Use doc_save after applying searchable OCR');
-  Options := DefaultOcrOptions;
-  Options.Language := Args.Get('language', Options.Language);
+  Options := ReadOcrOptions(Args);
   Options.DPI := IntArg(Args, 'dpi', Options.DPI, 72, 600);
-  Options.AutoRotate := Args.Get('auto_rotate', False);
-  Options.Deskew := Args.Get('deskew', False);
-  Options.Denoise := Args.Get('denoise', False);
-  Options.Binarize := Args.Get('binarize', False);
   Options.AllowExistingText := Args.Get('allow_existing_text', False);
   Engine := TOcrEngine.Create(Options);
   try
@@ -3015,6 +3253,8 @@ begin
       Exit(Review(Tool, Args));
     'ocr_languages', 'ocr_recognize', 'ocr_recognize_files':
       Exit(Ocr(Tool, Args));
+    'ocr_words': Exit(OcrWords(Args));
+    'ocr_review_apply': Exit(ApplyOcrReview(Args));
     'page_enhance_scan': Exit(EnhanceScan(Args));
     'doc_print', 'doc_print_preview': Exit(Printing(Tool, Args));
     'bookmark_add', 'bookmark_edit', 'bookmark_delete', 'attachment_add', 'attachment_delete',
