@@ -1,0 +1,974 @@
+function TMainWindow.PickAny(const Filter: string; out Target: string): Boolean;
+var
+  Dialog: TOpenDialog;
+begin
+  Target := '';
+  Dialog := TOpenDialog.Create(Self);
+  try
+    Dialog.Filter := Filter;
+    Dialog.Options := [ofFileMustExist, ofPathMustExist, ofEnableSizing];
+    Result := Dialog.Execute;
+    if Result then Target := Dialog.FileName;
+  finally
+    Dialog.Free;
+  end;
+end;
+
+function NumberField(const Value, LabelText: string): Double;
+begin
+  if not TryStrToFloat(Value, Result) or IsNan(Result) or IsInfinite(Result) then
+    raise EPdf.Create(LabelText + ' must be a finite number');
+end;
+
+procedure TMainWindow.RedactionAction(CommandAction: TDesktopAction);
+var
+  Session: TPdfSession;
+  Response: TJSONData;
+  Inputs: TDialogFields;
+  Path, Resolution, Suggestion: string;
+  Count: Integer;
+begin
+  Session := ActiveSession;
+  case CommandAction of
+    daRedactArea:
+      begin
+        FOrganizing := False;
+        ChangeVisibility;
+        FViewer.Mode := 'redact';
+        if FViewer.CanFocus then FViewer.SetFocus;
+        UpdateStatus('Drag a rectangle over the area to redact');
+      end;
+    daRedactSearch:
+      begin
+        Inputs := TDialogFields.Create(Field('Text to redact', ''), Field('Pages', 'all'));
+        if not EditFields(Self, 'Find text to redact', Inputs, 'Mark matches') then Exit;
+        Response := Command('redact_mark', TJSONObject.Create(['find', Inputs[0].Value,
+          'pages', Inputs[1].Value]));
+        try
+          Count := TJSONObject(Response).Integers['marked'];
+        finally
+          Response.Free;
+        end;
+        SyncView;
+        UpdateStatus(Format('Marked areas: %d', [Count]));
+      end;
+    daRedactClear: Apply('redact_clear');
+    daRedactExport:
+      begin
+        Response := Command('redact_list', nil);
+        try
+          Count := TJSONObject(Response).Integers['count'];
+        finally
+          Response.Free;
+        end;
+        if Count = 0 then raise EPdf.Create('Mark at least one area to redact first');
+        if MessageDlg('The exported copy turns every page into an image and permanently covers the marked areas. ' +
+          'The copy keeps the page appearance. Searchable text, links, interactive forms, and attachments are removed.' +
+          LineEnding + LineEnding + 'Export a copy?', mtConfirmation, [mbYes, mbNo], 0) <> mrYes then Exit;
+        if not ChooseValue(Self, 'Export redacted copy', 'Output resolution (DPI)', '150',
+          TStringArray.Create('96', '150', '200', '300'), False, Resolution) then Exit;
+        Suggestion := ChangeFileExt(Session.Title, '');
+        if not EndsText('_Redacted', Suggestion) then Suggestion := Suggestion + '_Redacted';
+        if not PickSave(Suggestion + '.pdf', 'PDF files|*.pdf', 'pdf', Path) then Exit;
+        if FWorkspace.FindPath(AbsolutePath(Path)) <> nil then
+          raise EPdf.Create('Choose a different name for the redacted copy');
+        if ExportRedactedCopy(Self, Session, Path, RequireInt(Resolution, 'Resolution', 72, 300), FTheme) then
+        begin
+          FViewer.Mode := 'select';
+          OpenPath(Path, FDefaultLayout, False);
+          UpdateStatus('Opened the redacted copy');
+        end;
+      end;
+  end;
+end;
+
+procedure TMainWindow.ChooseArtwork;
+var
+  Session: TPdfSession;
+  Art: TArtwork;
+  Items: TArtworkList;
+  Choices: TStringArray;
+  Choice: string;
+  Page, I, N: Integer;
+begin
+  Session := ActiveSession;
+  if Session = nil then Exit;
+  Page := FViewer.Page;
+  Items := Session.Doc.Artwork(Page);
+  if Length(Items) = 0 then raise EPdf.Create('This page has no images or grouped artwork');
+  N := Min(Length(Items), 10000);
+  SetLength(Choices, N);
+  for I := 0 to N - 1 do
+  begin
+    Art := Items[I];
+    if Art.IsForm then Choice := 'Grouped figure'
+    else Choice := Format('Image (%d × %d pixels)', [Art.PixelWidth, Art.PixelHeight]);
+    if not HasArea(Art.Visible) then Choice := Choice + ' (outside the visible area)';
+    Choices[I] := IntToStr(I + 1) + '  ' + Choice;
+  end;
+  if not ChooseValue(Self, 'Choose artwork', 'Artwork on this page', Choices[0], Choices, False, Choice) then Exit;
+  I := RequireInt(Copy(Choice, 1, Pos(' ', Choice) - 1), 'Artwork number', 1, N);
+  FOrganizing := False;
+  ChangeVisibility;
+  FViewer.Mode := 'edit content';
+  FViewer.SelectArtwork(Page, Items[I - 1]);
+  UpdateStatus(Format('Artwork %d selected. Shift+F10 opens the menu.', [I]));
+end;
+
+procedure TMainWindow.ViewerEditText(Sender: TObject; Page, Number: Integer);
+var
+  Item: TTextObject;
+  Inputs: TDialogFields;
+begin
+  for Item in ActiveSession.Doc.TextObjects(Page) do
+    if Item.Number = Number then
+    begin
+      Inputs := TDialogFields.Create(Field('Replacement text', Item.Content));
+      if EditFields(Self, 'Edit existing text', Inputs, 'Apply') then
+        Apply('text_edit', TJSONObject.Create(['page', Page, 'object', Number, 'text', Inputs[0].Value]));
+      Exit;
+    end;
+end;
+
+procedure TMainWindow.ViewerArtwork(Sender: TObject; const Operation: string; const Bounds: TPdfRect);
+var
+  Page: Integer;
+  Art, NewArt: TArtwork;
+  Params: TJSONObject;
+  Session: TPdfSession;
+  Id: string;
+  Mark: TPlacedFillMark;
+begin
+  Session := ActiveSession;
+  if Session = nil then Exit;
+  if (Operation = 'move fill mark') or (Operation = 'delete fill mark') then
+  begin
+    if not FViewer.SelectedFillMark(Page, Id) then Exit;
+    if Operation = 'delete fill mark' then
+    begin
+      Apply('comment_delete', TJSONObject.Create(['page', Page, 'id', Id]));
+      Exit;
+    end;
+    Apply('fill_sign_move', TJSONObject.Create(['page', Page, 'id', Id,
+      'rect', JsonRect(MapBox(Session.Doc.DisplayMatrix(Page), Bounds))]));
+    for Mark in FillMarksOnPage(Session.Doc, Page) do
+      if Mark.Id = Id then
+      begin
+        FViewer.SelectFillMark(Page, Id, Mark.Box);
+        Break;
+      end;
+    Exit;
+  end;
+  if not FViewer.SelectedArtwork(Page, Art) then Exit;
+  Params := TJSONObject.Create(['page', Page, 'image', Art.Number, 'action', Operation,
+    'generation', Session.Version]);
+  try
+    if Operation = 'move' then
+      Params.Add('rect', JsonRect(MapBox(Session.Doc.DisplayMatrix(Page), Bounds)));
+    FCommands.Execute('image_edit', Params).Free;
+  finally
+    Params.Free;
+  end;
+  SyncView;
+  if Operation = 'move' then
+    for NewArt in Session.Doc.Artwork(Page) do
+      if NewArt.Number = Art.Number then
+      begin
+        FViewer.SelectArtwork(Page, NewArt);
+        Break;
+      end;
+end;
+
+procedure TMainWindow.BeginFillAction(CommandAction: TDesktopAction);
+var
+  Draft: TJSONObject;
+  Kind, Slot, Value, Shape, ColorText, Pattern, Language, Choice: string;
+  Fields: TDialogFields;
+  Size, Border: Double;
+  Outcome, I, Index, RGB: Integer;
+  MarkItems: TPlacedFillMarks;
+  Box: TPdfRect;
+  Choices: TStringArray;
+begin
+  case CommandAction of
+    daFillLock:
+      begin
+        Apply('fill_sign_flatten');
+        FView.PendingFillLock := False;
+        Exit;
+      end;
+    daFillPreferences:
+      begin
+        Fields := TDialogFields.Create(
+          Field('Text size (points)', FloatToStr(FSettings.Data.Get('fill_text_size', 10.0))),
+          Field('Text colour (#RRGGBB)', FSettings.Data.Get('fill_text_color', '#000000')),
+          Field('Border width (points)', FloatToStr(FSettings.Data.Get('fill_border', 0.0))),
+          Field('Border shape (rectangle, oval, circle)', FSettings.Data.Get('fill_border_shape', 'rectangle')),
+          Field('Date pattern', FSettings.Data.Get('fill_date_format', 'm/d/yyyy')),
+          Field('Date language', FSettings.Data.Get('fill_date_language', 'auto')),
+          Field('Lock items on save (yes/no)', IfThen(FSettings.Data.Get('fill_lock_on_save', False), 'yes', 'no')));
+        if not EditFields(Self, 'Fill & Sign settings', Fields, 'Apply') then Exit;
+        Size := NumberField(Fields[0].Value, 'Text size');
+        Border := NumberField(Fields[2].Value, 'Border width');
+        ColorText := Trim(Fields[1].Value);
+        Shape := LowerCase(Trim(Fields[3].Value));
+        Pattern := Fields[4].Value;
+        Language := Trim(Fields[5].Value);
+        Choice := LowerCase(Trim(Fields[6].Value));
+        if (Size < 4) or (Size > 300) or (Border < 0) or (Border > 12) then
+          raise EPdf.Create('Text size must be 4–300 pt and a border must be 0–12 pt');
+        if (Length(ColorText) <> 7) or (ColorText[1] <> '#') or not TryStrToInt('$' + Copy(ColorText, 2, 6), RGB) then
+          raise EPdf.Create('Enter a colour as #RRGGBB');
+        if (Shape <> 'rectangle') and (Shape <> 'oval') and (Shape <> 'circle') then
+          raise EPdf.Create('Choose rectangle, oval, or circle');
+        if (Shape <> 'rectangle') and (Border = 0) then raise EPdf.Create('Choose a border width for an oval or circle');
+        if (Choice <> 'yes') and (Choice <> 'no') then raise EPdf.Create('Choose yes or no for locking on save');
+        Command('fill_sign_date_format', TJSONObject.Create(['format', Pattern, 'language', Language])).Free;
+        FSettings.Data.Floats['fill_text_size'] := Size;
+        FSettings.Data.Strings['fill_text_color'] := ColorText;
+        FSettings.Data.Floats['fill_border'] := Border;
+        FSettings.Data.Strings['fill_border_shape'] := Shape;
+        FSettings.Data.Strings['fill_date_format'] := Pattern;
+        FSettings.Data.Strings['fill_date_language'] := Language;
+        FSettings.Data.Booleans['fill_lock_on_save'] := Choice = 'yes';
+        FSettings.Save;
+        Exit;
+      end;
+    daFillMove:
+      begin
+        MarkItems := FillMarksOnPage(ActiveSession.Doc, FViewer.Page);
+        if Length(MarkItems) = 0 then raise EPdf.Create('This page has no placed Fill & Sign items');
+        SetLength(Choices, Length(MarkItems));
+        for I := 0 to High(MarkItems) do
+          Choices[I] := Format('%d  %s at %.1f, %.1f', [I + 1, MarkItems[I].Kind, MarkItems[I].Box.Left,
+            MarkItems[I].Box.Bottom]);
+        if not ChooseValue(Self, 'Move or resize placed item', 'Item', Choices[0], Choices, False, Choice) then Exit;
+        Index := RequireInt(Copy(Choice, 1, Pos(' ', Choice) - 1), 'Item', 1, Length(MarkItems)) - 1;
+        if MarkItems[Index].Locked then raise EPdf.Create('The placed item is locked');
+        Box := MarkItems[Index].Box;
+        Fields := TDialogFields.Create(Field('Left, points from left', FloatToStr(Box.Left)),
+          Field('Top, points from top', FloatToStr(Box.Bottom)), Field('Width, points', FloatToStr(Box.Right - Box.Left)),
+          Field('Height, points', FloatToStr(Box.Top - Box.Bottom)));
+        if not EditFields(Self, 'Move or resize placed item', Fields, 'Apply') then Exit;
+        Box.Left := NumberField(Fields[0].Value, 'Left');
+        Box.Bottom := NumberField(Fields[1].Value, 'Top');
+        Box.Right := Box.Left + NumberField(Fields[2].Value, 'Width');
+        Box.Top := Box.Bottom + NumberField(Fields[3].Value, 'Height');
+        Apply('fill_sign_move', TJSONObject.Create(['page', FViewer.Page, 'id', MarkItems[Index].Id,
+          'rect', JsonRect(Box)]));
+        FViewer.SelectFillMark(FViewer.Page, MarkItems[Index].Id, Box);
+        Exit;
+      end;
+  end;
+  Draft := nil;
+  try
+    case CommandAction of
+      daTypedSignature, daFillInitials:
+        begin
+          if CommandAction = daFillInitials then Kind := 'initials' else Kind := 'signature';
+          Slot := 'fill_saved_' + Kind;
+          Outcome := PrepareSignature(Self, CommandAction = daFillInitials, FSettings.Data.Find(Slot), FTheme, Draft);
+          if Outcome = mrAbort then
+          begin
+            FSettings.Data.Delete(Slot);
+            FSettings.Save;
+          end;
+          if Outcome <> mrOk then Exit;
+          if Draft.Get('remember', False) then
+          begin
+            Draft.Delete('remember');
+            FSettings.Data.Objects[Slot] := TJSONObject(Draft.Clone);
+            FSettings.Save;
+          end;
+        end;
+      daFillText:
+        begin
+          Value := '';
+          if not EditLongText(Self, 'Type form text', 'Text to place on the page', Value) then Exit;
+          Kind := 'text';
+          Draft := TJSONObject.Create(['text', Value]);
+        end;
+      daFillDate:
+        begin
+          Kind := 'date';
+          Draft := TJSONObject.Create(['format', FSettings.Data.Get('fill_date_format', 'm/d/yyyy'),
+            'language', FSettings.Data.Get('fill_date_language', 'auto')]);
+        end;
+      daFillCheck: Kind := 'check';
+      daFillCross: Kind := 'cross';
+      daFillDot: Kind := 'dot';
+      daFillLine: Kind := 'line';
+      else Exit;
+    end;
+    if Draft = nil then Draft := TJSONObject.Create;
+    Draft.Add('type', Kind);
+    Draft.Add('author', FSettings.Data.Get('comment_author', ''));
+    if (Kind = 'text') or (Kind = 'date') then
+    begin
+      Draft.Add('font_size', FSettings.Data.Get('fill_text_size', 10.0));
+      Draft.Add('color', FSettings.Data.Get('fill_text_color', '#000000'));
+      Draft.Add('border', FSettings.Data.Get('fill_border', 0.0));
+      Draft.Add('border_shape', FSettings.Data.Get('fill_border_shape', 'rectangle'));
+    end;
+    FFillDraft.Free;
+    FFillDraft := Draft;
+    Draft := nil;
+    FOrganizing := False;
+    FViewer.Mode := 'fill-sign';
+    ChangeVisibility;
+    if FViewer.CanFocus then FViewer.SetFocus;
+    UpdateStatus('Click the page or press Enter to place the item');
+  finally
+    Draft.Free;
+  end;
+end;
+
+procedure TMainWindow.PlaceFill(Page: Integer; const Point: TPoint);
+var
+  Draft: TJSONObject;
+  Data: TJSONData;
+  Kind, Id: string;
+  X, Y, DisplayX, DisplayY: Double;
+  Mark: TPlacedFillMark;
+  SaveOffer: Boolean;
+begin
+  if (FFillDraft = nil) or (FView = nil) then Exit;
+  Kind := FFillDraft.Strings['type'];
+  FViewer.PointToPdf(Page, Point, X, Y);
+  MapPoint(ActiveSession.Doc.DisplayMatrix(Page), X, Y, DisplayX, DisplayY);
+  Draft := TJSONObject(FFillDraft.Clone);
+  Draft.Add('page', Page);
+  Draft.Add('at', TJSONArray.Create([DisplayX, DisplayY]));
+  Data := Command('fill_sign_add', Draft);
+  try
+    Id := TJSONObject(Data).Strings['id'];
+  finally
+    Data.Free;
+  end;
+  SyncView;
+  SaveOffer := (Kind = 'signature') or (Kind = 'initials');
+  if SaveOffer then
+  begin
+    FView.PendingFillLock := True;
+    FreeAndNil(FFillDraft);
+    FViewer.Mode := 'select';
+  end;
+  for Mark in FillMarksOnPage(ActiveSession.Doc, Page) do
+    if Mark.Id = Id then
+    begin
+      FViewer.SelectFillMark(Page, Id, Mark.Box);
+      Break;
+    end;
+  if SaveOffer then UpdateStatus('Placed ' + Kind + '. You can lock it into the page when you save.')
+  else UpdateStatus('Placed ' + Kind + '. Click again to place another, or press Escape.');
+end;
+
+procedure TMainWindow.ViewerArtworkMenu(Sender: TObject; const Point: TPoint);
+const
+  Labels: array[TArtworkMenuAction] of string = ('Move or resize…', 'Rotate clockwise',
+    'Rotate by angle…', 'Flip horizontally', 'Flip vertically', 'Replace image…', 'Crop artwork…',
+    'Remove crop', 'Ungroup artwork',
+    'Save image as…', 'Bring to front', 'Bring forward', 'Send backward', 'Send to back', 'Delete artwork');
+var
+  Page: Integer;
+  Art: TArtwork;
+  Choice: TArtworkMenuAction;
+  Item: TMenuItem;
+begin
+  if not FViewer.SelectedArtwork(Page, Art) then Exit;
+  FArtworkMenu.Items.Clear;
+  for Choice := Low(TArtworkMenuAction) to High(TArtworkMenuAction) do
+  begin
+    if Choice in [amReplace, amTop, amDelete] then MakeMenuItem(FArtworkMenu, FArtworkMenu.Items, '-');
+    Item := MakeMenuItem(FArtworkMenu, FArtworkMenu.Items, Labels[Choice]);
+    Item.Tag := Ord(Choice);
+    Item.Enabled := not (Art.IsForm and (Choice in [amReplace, amExport]));
+    if Choice = amRemoveCrop then Item.Enabled := Art.Cropped;
+    if Choice = amUngroup then Item.Enabled := Art.IsForm and not Art.Cropped;
+    if Choice = amExport then
+      Item.Enabled := Item.Enabled and (pcCopy in ActiveSession.Doc.Access.Allowed);
+    Item.OnClick := @ArtworkMenuAction;
+  end;
+  FArtworkMenu.PopUp(Point.X, Point.Y);
+end;
+
+procedure TMainWindow.ArtworkMenuAction(Sender: TObject);
+const
+  Operations: array[TArtworkMenuAction] of string = ('move', 'rotate', 'rotate_by', 'flip_horizontal',
+    'flip_vertical', 'replace', 'crop', 'remove_crop', 'ungroup', '', 'bring_to_front', 'bring_forward', 'send_backward',
+    'send_to_back', 'delete');
+  RasterFilter = 'Images|*.png;*.jpg;*.jpeg;*.tif;*.tiff;*.bmp|All files|*.*';
+var
+  Choice: TArtworkMenuAction;
+  Page: Integer;
+  Art, NewArt: TArtwork;
+  P: TJSONObject;
+  ResultData: TJSONData;
+  R: TPdfRect;
+  Inputs: TDialogFields;
+  Operation, Path: string;
+begin
+  if not FViewer.SelectedArtwork(Page, Art) then Exit;
+  Choice := TArtworkMenuAction(TComponent(Sender).Tag);
+  Operation := Operations[Choice];
+  try
+    if Choice = amExport then
+    begin
+      if not PickSave('image-' + IntToStr(Art.Number), 'Raster images|*.png;*.jpg', '', Path) then Exit;
+      ResultData := Command('image_save', TJSONObject.Create(['page', Page, 'image', Art.Number, 'path', Path]));
+      try
+        UpdateStatus('Saved ' + ExtractFileName(TJSONObject(ResultData).Strings['path']));
+      finally
+        ResultData.Free;
+      end;
+      Exit;
+    end;
+    P := TJSONObject.Create(['page', Page, 'image', Art.Number, 'action', Operation,
+      'generation', ActiveSession.Version]);
+    try
+      case Choice of
+        amMove, amCrop:
+          begin
+            R := Art.Bounds;
+            if (Choice = amCrop) and HasArea(Art.Visible) then R := Art.Visible;
+            R := MapBox(ActiveSession.Doc.DisplayMatrix(Page), R);
+            Inputs := TDialogFields.Create(Field('Left', FloatToStr(R.Left)),
+              Field('Top', FloatToStr(R.Bottom)), Field('Right', FloatToStr(R.Right)),
+              Field('Bottom', FloatToStr(R.Top)));
+            if not EditFields(Self, TMenuItem(Sender).Caption, Inputs, 'Apply') then Exit;
+            P.Add('rect', TJSONArray.Create([NumberField(Inputs[0].Value, 'Left'), NumberField(Inputs[1].Value, 'Top'),
+              NumberField(Inputs[2].Value, 'Right'), NumberField(Inputs[3].Value, 'Bottom')]));
+          end;
+        amRotateAngle:
+          begin
+            Inputs := TDialogFields.Create(Field('Clockwise angle in degrees', '90'));
+            if not EditFields(Self, 'Rotate artwork', Inputs, 'Rotate') then Exit;
+            P.Add('degrees', NumberField(Inputs[0].Value, 'Angle'));
+          end;
+        amReplace:
+          begin
+            if not PickAny(RasterFilter, Path) then Exit;
+            P.Add('path', Path);
+          end;
+      end;
+      FCommands.Execute('image_edit', P).Free;
+    finally
+      P.Free;
+    end;
+    SyncView;
+    if not (Choice in [amTop, amUp, amDown, amBottom, amDelete, amUngroup]) then
+      for NewArt in ActiveSession.Doc.Artwork(Page) do
+        if NewArt.Number = Art.Number then
+        begin
+          FViewer.SelectArtwork(Page, NewArt);
+          Break;
+        end;
+  except
+    on E: Exception do ShowError(E.Message);
+  end;
+end;
+
+function TMainWindow.EditBox(const Title: string; var Box: TPdfRect): Boolean;
+var
+  Fields: TDialogFields;
+begin
+  Fields := TDialogFields.Create(Field('Left, PDF points', FloatToStr(Box.Left)),
+    Field('Bottom, PDF points', FloatToStr(Box.Bottom)), Field('Right, PDF points', FloatToStr(Box.Right)),
+    Field('Top, PDF points', FloatToStr(Box.Top)));
+  Result := EditFields(Self, Title, Fields, 'Apply');
+  if not Result then Exit;
+  Box.Left := NumberField(Fields[0].Value, 'Left');
+  Box.Bottom := NumberField(Fields[1].Value, 'Bottom');
+  Box.Right := NumberField(Fields[2].Value, 'Right');
+  Box.Top := NumberField(Fields[3].Value, 'Top');
+end;
+
+procedure TMainWindow.EditContent(CommandAction: TDesktopAction);
+const
+  ImageFilter = 'Images|*.png;*.jpg;*.jpeg;*.tif;*.tiff;*.bmp|All files|*.*';
+var
+  Inputs: TDialogFields;
+  S: TPdfSession;
+  Path, Value, Mode: string;
+  Bounds: TPdfRect;
+  P, I, N, Index: Integer;
+  Items: TTextObjects;
+  Choices: TStringArray;
+  Data: TJSONData;
+  Params: TJSONObject;
+begin
+  S := ActiveSession;
+  P := FViewer.Page;
+  case CommandAction of
+    daFromText:
+      begin
+        Inputs := TDialogFields.Create(Field('Text', ''));
+        if EditFields(Self, 'Create PDF from text', Inputs, 'Create') then
+          Apply('doc_create', TJSONObject.Create(['from', 'text', 'text', Inputs[0].Value]));
+      end;
+    daFromClipboard: Apply('doc_create', TJSONObject.Create(['from', 'text', 'text', Clipboard.AsText]));
+    daFromImage:
+      if PickAny(ImageFilter, Path) then
+        Apply('doc_create', TJSONObject.Create(['from', 'image', 'path', Path]));
+    daAddText:
+      begin
+        Bounds := S.Doc.PageBounds(P);
+        Inputs := TDialogFields.Create(Field('Text', ''),
+          Field('Left, PDF points', FloatToStr(Bounds.Left + 36)),
+          Field('Baseline, PDF points', FloatToStr(Bounds.Bottom + 72)), Field('Font size', '14'));
+        if EditFields(Self, ActionLabels[CommandAction], Inputs, 'Place') then
+          Apply('page_add_text', TJSONObject.Create(['page', P, 'text', Inputs[0].Value,
+            'x', NumberField(Inputs[1].Value, 'Left'), 'y', NumberField(Inputs[2].Value, 'Baseline'),
+            'size', NumberField(Inputs[3].Value, 'Font size')]));
+      end;
+    daEditText:
+      begin
+        Items := S.Doc.TextObjects(P);
+        if Length(Items) = 0 then raise EPdf.Create('This page has no editable text objects');
+        N := Min(Length(Items), 10000);
+        SetLength(Choices, N);
+        for I := 0 to N - 1 do Choices[I] := IntToStr(I + 1) + '  ' + Copy(Items[I].Content, 1, 240);
+        if not ChooseValue(Self, 'Edit existing text', 'Text object', Choices[0], Choices, False, Value) then Exit;
+        Index := RequireInt(Copy(Value, 1, Pos(' ', Value) - 1), 'Text object', 1, N) - 1;
+        Inputs := TDialogFields.Create(Field('Replacement text', Items[Index].Content));
+        if EditFields(Self, 'Edit existing text', Inputs, 'Apply') then
+          Apply('text_edit', TJSONObject.Create(['page', P, 'object', Items[Index].Number,
+            'text', Inputs[0].Value]));
+      end;
+    daCrop, daAddImage, daAddLink:
+      begin
+        Bounds := S.Doc.PageBounds(P);
+        if CommandAction = daCrop then
+        begin
+          if not ChooseValue(Self, 'Crop pages', 'Crop action', 'Set crop box',
+            TStringArray.Create('Set crop box', 'Reset to media box'), False, Mode) then Exit;
+          if Mode = 'Reset to media box' then
+          begin
+            Apply('page_crop', TJSONObject.Create(['pages', PageJson(PagesToEdit), 'reset', True]));
+            Exit;
+          end;
+        end;
+        if (CommandAction = daAddImage) and not PickAny(ImageFilter, Path) then Exit;
+        if not EditBox(ActionLabels[CommandAction], Bounds) then Exit;
+        case CommandAction of
+          daCrop:
+            Apply('page_crop', TJSONObject.Create(['pages', PageJson(PagesToEdit), 'rect', JsonRect(Bounds)]));
+          daAddImage:
+            Apply('page_add_image', TJSONObject.Create(['page', P, 'path', Path, 'rect', JsonRect(Bounds)]));
+          daAddLink:
+            begin
+              Inputs := TDialogFields.Create(Field('Destination page or HTTP(S) address', IntToStr(P)));
+              if not EditFields(Self, 'Create link', Inputs, 'Add link') then Exit;
+              Params := TJSONObject.Create(['page', P, 'rect', JsonRect(Bounds)]);
+              if TryStrToInt(Inputs[0].Value, N) then Params.Add('to_page', N)
+              else Params.Add('url', Inputs[0].Value);
+              Apply('page_add_link', Params);
+            end;
+        end;
+      end;
+    daFlatten:
+      if MessageDlg('Make the annotations and form widgets on the selected pages permanent?',
+        mtConfirmation, [mbYes, mbNo], 0) = mrYes then
+        Apply('page_flatten_annotations', TJSONObject.Create(['pages', PageJson(PagesToEdit)]));
+    daDecorate:
+      begin
+        if not ChooseValue(Self, 'Page decorations', 'Decoration type', 'watermark',
+          TStringArray.Create('header', 'footer', 'watermark', 'background', 'bates'), False, Mode) then Exit;
+        Inputs := TDialogFields.Create(Field('Text or Bates prefix. Tokens are {page}, {pages}, and {date}.', ''),
+          Field('Pages', 'all'), Field('Color, #RRGGBB', '#273B51'), Field('Opacity or remove', '0.45'),
+          Field('Font size', '12'));
+        if not EditFields(Self, 'Page decorations', Inputs, 'Apply') then Exit;
+        if SameText(Inputs[3].Value, 'remove') then
+          Apply('doc_decorate', TJSONObject.Create(['kind', Mode, 'pages', Inputs[1].Value, 'remove', True]))
+        else
+          Apply('doc_decorate', TJSONObject.Create(['kind', Mode, 'text', Inputs[0].Value,
+            'pages', Inputs[1].Value, 'color', Inputs[2].Value,
+            'opacity', NumberField(Inputs[3].Value, 'Opacity'), 'size', NumberField(Inputs[4].Value, 'Size')]));
+      end;
+    daReduce:
+      begin
+        Data := Command('doc_reduce', nil);
+        try
+          SyncView;
+          Params := TJSONObject(Data);
+          if Params.Get('reduced', False) then UpdateStatus(Format('Reduced from %d to %d bytes',
+            [Params.Get('original_size', 0), Params.Get('output_size', 0)]))
+          else UpdateStatus('Lossless compression did not reduce this PDF');
+        finally
+          Data.Free;
+        end;
+      end;
+  end;
+end;
+
+procedure TMainWindow.EditStructure(CommandAction: TDesktopAction);
+var
+  S, Other: TPdfSession;
+  Inputs: TDialogFields;
+  Info: TJSONData;
+  Paths: TStringArray;
+  I, P: Integer;
+  Path, Password, BookmarkTitle, Options: string;
+begin
+  S := ActiveSession;
+  P := FViewer.Page;
+  I := 0;
+  if (FInspectorActive = FOutlineTab) and (FBookmarkTree.Selected <> nil) then
+    I := Integer(PtrUInt(FBookmarkTree.Selected.Data));
+  case CommandAction of
+    daAddBookmark:
+      begin
+        Inputs := TDialogFields.Create(Field('Title', 'Page ' + S.Doc.PageLabel(P)),
+          Field('Destination page', IntToStr(P)), Field('Parent bookmark index (0 for root)', IntToStr(I)));
+        if EditFields(Self, 'Add bookmark', Inputs, 'Add') then
+        begin
+          Apply('bookmark_add', TJSONObject.Create(['title', Inputs[0].Value,
+            'page', RequireInt(Inputs[1].Value, 'Page', 1, S.Doc.PageCount),
+            'parent', RequireInt(Inputs[2].Value, 'Parent', 0, 30000)]));
+          ShowInspector(isBookmarks);
+        end;
+      end;
+    daEditBookmark, daDeleteBookmark:
+      begin
+        if (I < 1) or (I > Length(FBookmarks)) then raise EPdf.Create('Select a bookmark in the Inspector');
+        BookmarkTitle := FBookmarks[I - 1].Title;
+        if CommandAction = daEditBookmark then
+        begin
+          Inputs := TDialogFields.Create(Field('Title', BookmarkTitle),
+            Field('Destination page', IntToStr(Max(1, FBookmarks[I - 1].Page))));
+          if EditFields(Self, 'Edit bookmark', Inputs, 'Apply') then
+            Apply('bookmark_edit', TJSONObject.Create(['index', I, 'title', Inputs[0].Value,
+              'page', RequireInt(Inputs[1].Value, 'Page', 1, S.Doc.PageCount)]));
+        end
+        else if MessageDlg('Delete this bookmark and its children?', mtConfirmation, [mbYes, mbNo], 0) = mrYes then
+          Apply('bookmark_delete', TJSONObject.Create(['index', I]));
+      end;
+    daAddAttachment:
+      if PickAny('All files|*.*', Path) then
+      begin
+        Apply('attachment_add', TJSONObject.Create(['path', Path]));
+        ShowInspector(isAttachments);
+      end;
+    daDeleteAttachment:
+      begin
+        I := FAttachments.ItemIndex;
+        if (FInspectorActive <> FAttachmentTab) or (I < 0) or (I > High(FAttachmentItems)) then
+          raise EPdf.Create('Select an attachment in the Inspector');
+        if MessageDlg('Remove the selected attachment?', mtConfirmation, [mbYes, mbNo], 0) = mrYes then
+          Apply('attachment_delete', TJSONObject.Create(['name', FAttachmentItems[I]]));
+      end;
+    daLanguage:
+      begin
+        Info := Command('accessibility_check', nil);
+        try
+          Inputs := TDialogFields.Create(Field('Language tag', TJSONObject(Info).Get('language', '')));
+        finally
+          Info.Free;
+        end;
+        if EditFields(Self, 'Set document language', Inputs, 'Apply') then
+          Apply('doc_set_language', TJSONObject.Create(['language', Inputs[0].Value]));
+      end;
+    daA11y:
+      begin
+        Info := Command('accessibility_check', nil);
+        try
+          ShowReport(Self, 'Accessibility properties', Info);
+        finally
+          Info.Free;
+        end;
+      end;
+    daSanitize:
+      begin
+        Inputs := TDialogFields.Create(Field('Remove categories', 'metadata, attachments, actions'));
+        if not EditFields(Self, 'Remove metadata and actions', Inputs, 'Remove') then Exit;
+        Options := ',' + StringReplace(LowerCase(Inputs[0].Value), ' ', '', [rfReplaceAll]) + ',';
+        Apply('doc_sanitize', TJSONObject.Create(['metadata', Pos(',metadata,', Options) > 0,
+          'attachments', Pos(',attachments,', Options) > 0, 'actions', Pos(',actions,', Options) > 0]));
+      end;
+    daCompare:
+      if PickFile(False, Paths) then
+      begin
+        Path := Paths[0];
+        Password := '';
+        Other := nil;
+        repeat
+          try
+            Other := TPdfSession.Create(ReadBytes(Path), Password, Path);
+          except
+            on E: EPdfPassword do
+              if not PasswordDialog(Self, 'Unlock comparison PDF', Password) then Exit;
+          end;
+        until Other <> nil;
+        try
+          Other.Doc.Require(pcCopy);
+          CompareDocuments(Self, S, Other);
+        finally
+          Other.Free;
+        end;
+      end;
+  end;
+end;
+
+procedure TMainWindow.PrintActive(Page: Integer; const Area: TPdfRect);
+var
+  S: TPdfSession;
+  Selection: TIntArray;
+  Config: TPrintConfig;
+  Destination: TPrintDestination;
+  Device, PrintDevice: HDC;
+  First, Last, Copies: Integer;
+  Collate, AsImage: Boolean;
+  Path, Paper, Orientation: string;
+  Params: TJSONObject;
+  Report: TJSONData;
+begin
+  S := ActiveSession;
+  S.Doc.Require(pcPrint);
+  if Page > 0 then Selection := TIntArray.Create(Page)
+  else
+  begin
+    Page := FViewer.Page;
+    if FOrganizing then Selection := FGrid.SelectedPages
+    else if FInspectorShown and (FInspectorActive = FPageTab) then Selection := FThumbs.SelectedPages;
+    if not FOrganizing and (Length(Selection) = 1) then Selection := nil;
+  end;
+  Destination := ConfigurePrint(Self, S, Page, Selection, FSettings.Data, FTheme, Area,
+    Config, Paper, Orientation, AsImage);
+  SaveSettings;
+  if Destination = pdCancel then Exit;
+  if Destination = pdPdf then
+  begin
+    if not PickSave(ChangeFileExt(S.Title, '') + '_Print.pdf', 'PDF documents|*.pdf', 'pdf', Path) then Exit;
+    Params := PrintArguments(Config, Paper, Orientation, AsImage);
+    Params.Add('out', Path);
+    Report := ExportWithProgress(Self, S, 'Save print-ready PDF', 'Preparing print sheets…',
+      'doc_print', Params, FTheme);
+    try
+      if Report <> nil then UpdateStatus('Saved ' + ExtractFileName(Path));
+    finally
+      Report.Free;
+    end;
+    Exit;
+  end;
+  Device := 0;
+  if not PickPrintDevice(Handle, S.Doc.PageCount, Device, First, Last, Copies, Collate) then Exit;
+  try
+    if not Config.HasArea and ((First > 1) or (Last < S.Doc.PageCount)) then Config.Pages := SlicePages(First, Last);
+    if Copies > 1 then
+    begin
+      Config.Copies := Copies;
+      Config.Collate := Collate;
+    end;
+    PrintDevice := Device;
+    Device := 0;
+    SendToPrinter(Self, S, PrintDevice, Config);
+    UpdateStatus('Print job submitted');
+  finally
+    if Device <> 0 then DeleteDC(Device);
+  end;
+end;
+
+procedure TMainWindow.PrintAreaDialog;
+var
+  Page: Integer;
+  Area: TPdfRect;
+  Size: TPageSize;
+  Fields: TDialogFields;
+begin
+  Page := FViewer.Page;
+  Size := ActiveSession.Doc.PageSize(Page);
+  Fields := TDialogFields.Create(Field('Left, points from left', '0'),
+    Field('Top, points from top', '0'), Field('Width, points', FloatToStr(Size.Width)),
+    Field('Height, points', FloatToStr(Size.Height)));
+  if not EditFields(Self, 'Print selected area', Fields, 'Preview') then Exit;
+  Area.Left := NumberField(Fields[0].Value, 'Left');
+  Area.Bottom := NumberField(Fields[1].Value, 'Top');
+  Area.Right := Area.Left + NumberField(Fields[2].Value, 'Width');
+  Area.Top := Area.Bottom + NumberField(Fields[3].Value, 'Height');
+  if not HasArea(Area) or (Area.Left < 0) or (Area.Bottom < 0) or
+    (Area.Right > Size.Width + 0.001) or (Area.Top > Size.Height + 0.001) then
+    raise EPdf.Create('The print area must fit inside the page');
+  Area.Right := Min(Area.Right, Size.Width);
+  Area.Top := Min(Area.Top, Size.Height);
+  FViewer.Mode := 'select';
+  ChangeVisibility;
+  PrintActive(Page, Area);
+end;
+
+procedure TMainWindow.EditSignature(CommandAction: TDesktopAction; const FieldName: string);
+var
+  Path, Id, Source, Selection, Reason, Password, Output: string;
+  Fields: TDialogFields;
+  Report: TJSONData;
+  Identities: TJSONArray;
+  Labels: TStringArray;
+  I: Integer;
+  Args: TJSONObject;
+begin
+  if CommandAction = daVerifySignatures then
+  begin
+    Report := Command('sign_validate', nil);
+    try
+      if Report.Count = 0 then UpdateStatus('This PDF has no digital signatures')
+      else ShowReport(Self, 'Digital signatures', Report);
+    finally
+      Report.Free;
+    end;
+    Exit;
+  end;
+  if not ChooseValue(Self, 'Sign with certificate', 'Digital ID source', 'Certificate file',
+    TStringArray.Create('Certificate file', 'Windows Personal certificate store'), False, Source) then Exit;
+  Password := '';
+  if Source = 'Certificate file' then
+  begin
+    if not PickAny('PKCS #12 certificate|*.pfx;*.p12', Path) then Exit;
+    Id := Path;
+    Fields := TDialogFields.Create(Field('Certificate password', '', True), Field('Signing reason', ''));
+    if not EditFields(Self, 'Sign with certificate', Fields, 'Continue') then Exit;
+    Password := Fields[0].Value;
+    Reason := Fields[1].Value;
+  end
+  else
+  begin
+    Report := Command('sign_windows_ids', nil);
+    try
+      Identities := TJSONObject(Report).Arrays['identities'];
+      if Identities.Count = 0 then raise EPdf.Create('The Personal certificate store has no usable signing identities');
+      SetLength(Labels, Identities.Count);
+      for I := 0 to Identities.Count - 1 do
+        Labels[I] := Format('%s (%s)', [Identities.Objects[I].Strings['name'],
+          Copy(Identities.Objects[I].Strings['fingerprint'], 1, 16)]);
+      if not ChooseValue(Self, 'Sign with certificate', 'Windows signing identity', Labels[0], Labels, False, Selection) then Exit;
+      I := 0;
+      while (I < Length(Labels)) and (Labels[I] <> Selection) do Inc(I);
+      if I = Length(Labels) then raise EPdf.Create('Select a Windows signing identity');
+      Id := Identities.Objects[I].Strings['id'];
+    finally
+      Report.Free;
+    end;
+    Fields := TDialogFields.Create(Field('Signing reason', ''));
+    if not EditFields(Self, 'Sign with certificate', Fields, 'Continue') then Exit;
+    Reason := Fields[0].Value;
+  end;
+  if not PickSave(ChangeFileExt(ActiveSession.Title, '_signed.pdf'), 'PDF files|*.pdf', 'pdf', Output) then Exit;
+  Args := TJSONObject.Create(['id', Id, 'reason', Reason, 'page', FViewer.Page, 'out', Output]);
+  if Password <> '' then Args.Add('password', Password);
+  if FieldName <> '' then Args.Add('field', FieldName);
+  Apply('sign_document', Args);
+  UpdateStatus('Saved a signed revision');
+end;
+
+procedure TMainWindow.EditFormDefinition(CommandAction: TDesktopAction);
+const
+  DataFilter = 'Form data|*.xfdf;*.fdf;*.xml;*.xdp;*.csv;*.txt;*.tsv;*.json|All files|*.*';
+var
+  Path, Kind, OptionText, S: string;
+  Fields: TDialogFields;
+  A: TJSONArray;
+  R: TPdfRect;
+  P, I: Integer;
+  Selected: TFormField;
+  Args: TJSONObject;
+  Info: TJSONData;
+  Formats: TStringArray;
+
+begin
+  case CommandAction of
+    daFormProperties, daFormDelete:
+      begin
+        I := FFields.ItemIndex;
+        if (FInspectorActive <> FFormTab) or (I < 0) or (I > High(FFormItems)) then
+          raise EPdf.Create('Select a field in the Fields panel');
+        Selected := FFormItems[I];
+        if CommandAction = daFormDelete then
+        begin
+          if MessageDlg('Delete the field ' + Selected.Name + ' and its widgets?', mtConfirmation,
+            [mbYes, mbNo], 0) = mrYes then Apply('form_delete_field', TJSONObject.Create(['field', Selected.Name]));
+          Exit;
+        end;
+        Info := Command('form_properties', TJSONObject.Create(['field', Selected.Name]));
+        try
+          if not FormFieldPropertiesDialog(Self, Selected, TJSONObject(Info), Args) then Exit;
+        finally
+          Info.Free;
+        end;
+        try
+          if Args.Count = 0 then Exit;
+          Args.Add('field', Selected.Name);
+          FCommands.Execute('form_set_props', Args).Free;
+          SyncView;
+        finally
+          Args.Free;
+        end;
+      end;
+    daFormTabOrder:
+      if ChooseValue(Self, 'Field tab order', 'Order for selected pages', 'row',
+        TStringArray.Create('row', 'column', 'structure', 'annotations'), False, Kind) then
+        Apply('form_tab_order', TJSONObject.Create(['pages', PageJson(PagesToEdit), 'order', Kind]));
+    daFormImport:
+      if PickAny(DataFilter, Path) then
+      begin
+        if SameText(ExtractFileExt(Path), '.json') then Apply('form_import_data', TJSONObject.Create(['path', Path]))
+        else
+        begin
+          Info := Command('doc_import_data', TJSONObject.Create(['path', Path]));
+          try
+            SyncView;
+            if TJSONObject(Info).Get('xfa_data', False) then
+              UpdateStatus('XFA data updated. Open the saved PDF in an XFA viewer to see the new layout.');
+          finally
+            Info.Free;
+          end;
+        end;
+      end;
+    daFormExport:
+      begin
+        if ActiveSession.Doc.FormType in [2, 3] then Formats := TStringArray.Create('xml', 'xdp')
+        else Formats := TStringArray.Create('xfdf', 'fdf', 'xml', 'csv', 'txt', 'json');
+        if ChooseValue(Self, 'Export form data', 'File format', Formats[0], Formats, False, Kind) and
+          PickSave(ChangeFileExt(ActiveSession.Title, '.' + Kind), UpperCase(Kind) + ' files|*.' + Kind, Kind, Path) then
+        begin
+          if Kind = 'json' then Apply('form_export_data', TJSONObject.Create(['out', Path]))
+          else
+          begin
+            Info := Command('doc_export_data', TJSONObject.Create(['path', Path, 'what', 'fields']));
+            try
+              if TJSONObject(Info).Arrays['export_repairs'].Count > 0 then ShowReport(Self, 'Data export details', Info);
+            finally
+              Info.Free;
+            end;
+          end;
+        end;
+      end;
+    daFormCreate:
+      begin
+        if not ChooseValue(Self, 'Create form field', 'Field type', 'text',
+          TStringArray.Create('text', 'checkbox', 'radio', 'combo', 'list', 'reset-button', 'signature'),
+          False, Kind) then Exit;
+        Fields := TDialogFields.Create(Field('Field name', ''), Field('Label', ''), Field('Initial value', ''));
+        if (Kind = 'radio') or (Kind = 'combo') or (Kind = 'list') then
+        begin
+          SetLength(Fields, 4);
+          Fields[3] := Field('Options, separated by commas', '');
+        end;
+        if not EditFields(Self, 'Create form field', Fields, 'Place') then Exit;
+        P := FViewer.Page;
+        R := ActiveSession.Doc.PageBounds(P);
+        R.Left := R.Left + 36;
+        R.Top := R.Top - 36;
+        R.Right := Min(R.Right, R.Left + 180);
+        R.Bottom := Max(R.Bottom, R.Top - 23);
+        if not EditBox('Field rectangle', R) then Exit;
+        A := TJSONArray.Create;
+        if Length(Fields) > 3 then
+        begin
+          OptionText := Fields[3].Value;
+          for S in OptionText.Split([',']) do A.Add(Trim(S));
+        end;
+        Apply('form_create', TJSONObject.Create(['type', Kind, 'name', Fields[0].Value,
+          'label', Fields[1].Value, 'value', Fields[2].Value, 'page', P,
+          'rect', JsonRect(R), 'options', A]));
+        ShowInspector(isFields);
+      end;
+  end;
+end;

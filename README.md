@@ -1,0 +1,72 @@
+# PdfCraft-Pas
+
+PdfCraft-Pas is a native Windows x64 build of PdfCraft using Lazarus and Free Pascal. It uses the Rust workspace as its behaviour specification. The desktop and command-line programs share the same document model, commands and undo history implementation.
+
+## Run
+
+Extract the portable archive into a writable folder. Start `pdfcraft-pas.exe` or run `pdfcraft-pas-cli.exe help` in PowerShell. Keep the DLLs and `tessdata` directory beside the programs. `portable.txt` keeps preferences and recovery data in the local `data` folder. Without that marker the desktop uses the Windows user data folder. Rendering, PDF editing and OCR run locally.
+
+~~~powershell
+.\pdfcraft-pas.exe --two-paged .\manual.pdf
+.\pdfcraft-pas-cli.exe info .\manual.pdf --fonts
+.\pdfcraft-pas-cli.exe text .\manual.pdf --pages 1-3
+.\pdfcraft-pas-cli.exe edit .\manual.pdf --rotate 1:90 --out .\rotated.pdf
+.\pdfcraft-pas-cli.exe combine .\manual.pdf .\appendix.pdf --out .\book.pdf
+.\pdfcraft-pas-cli.exe extract .\book.pdf --pages 1,3-5 --out .\selections.pdf
+.\pdfcraft-pas-cli.exe split .\book.pdf --every 4 --out-dir .\parts
+~~~
+
+Open the desktop command palette with `Ctrl+K`. Use `F4` for the Tools panel, `Shift+F4` for the Inspector and `Ctrl+G` for the next search match.
+
+**Recognize text** supports Arabic, Chinese (Simplified), English, French, German, Hebrew, Japanese, vertical Japanese, Spanish and Vietnamese. Hold Ctrl when choosing languages for a multilingual scan. In automation, pass a language such as `eng+vie` to `ocr_recognize`.
+
+Choose **Editable text PDF** in OCR to save verified words as editable page text in a separate PDF. This mode currently supports Windows-1252 characters. Use **Searchable PDF** for other scripts and to retain the original page appearance. **Dictionary** in OCR Verify saves accepted words for the selected language and skips them when navigating uncertain words. In automation, pass `output: "editable"` with `out` pointing to a new PDF, or pass `verify_only: true` with a `dictionary` array to see which words need review.
+
+**Fill & Sign** places text, dates, checkmarks and other marks on the page. Type a signature, draw one, or choose a PNG or JPEG. Click the PDF or press Enter to place the item. Drag to move it and use a corner to resize it. **Lock Fill & Sign items** bakes the marks into the page while retaining form fields and review comments. Set `flatten_fill_sign: true` in `doc_save` to lock marks when saving through automation.
+
+**Print** previews each output sheet. Choose a Windows printer or save an imposed PDF with selectable text. **Print selected area** accepts a rectangle drawn on the page or entered in points and previews it before printing or saving it as an image PDF.
+
+Office import uses a separately installed LibreOffice. To select a specific installation, set `PDFCRAFT_SOFFICE` to the full path to `soffice.com` or `soffice.exe`.
+
+The **Comments** panel searches text, authors and review states. Its actions menu records review status and checkmarks, locks comments, and imports or exports comment threads. Choose XFDF or FDF to exchange comments and their appearances, or import the comments of another PDF.
+
+The **Fields** panel opens properties for the selected field. On PDFs with XFA, **Import form data** and **Export form data** support XML and XDP datasets. The reader displays the PDF's fallback pages. A viewer with dynamic XFA support is required to lay out those datasets.
+
+**Edit a PDF → Edit text and images** selects artwork on the page. Drag it or a corner, or press `Shift+F10` for transforms, reversible cropping, export and other actions. **Choose artwork** reaches the same menu from the keyboard. **Document properties → Initial View** controls how the saved PDF opens.
+
+**Export a PDF** writes editable DOCX text, HTML with inline images, Markdown, RTF, or a PowerPoint presentation with one page image per slide. **Redact a PDF** marks rectangles or text matches and exports a fresh image-only PDF with the marked pixels covered. The image-only output loses text selection, links, form interaction and attachments.
+
+## Automation
+
+`tools` lists the supported tools and their argument schemas. A script is a JSON array of tool calls. A failed call stops execution and marks later steps as skipped in the report.
+
+~~~json
+[
+  {"tool":"doc_open","args":{"path":"manual.pdf"}},
+  {"tool":"page_rotate","args":{"doc":1,"pages":"1","degrees":90}},
+  {"tool":"doc_save","args":{"doc":1,"path":"rotated.pdf"}}
+]
+~~~
+
+~~~powershell
+.\pdfcraft-pas-cli.exe run --script .\steps.json --root .\work --report
+.\pdfcraft-pas-cli.exe mcp --automation-read-root .\inputs --automation-write-root .\outputs --compact
+.\pdfcraft-pas.exe --control 4242 --control-token-file .\control.token
+.\pdfcraft-pas-cli.exe ui --control 4242 --control-token-file .\control.token inspect
+~~~
+
+The MCP server uses standard input and output. The two automation roots must already exist. The desktop control endpoint binds to loopback and creates an owner-only token file. Run it from a folder only your account can write to.
+
+## Build and verify
+
+Use Windows x64 with Lazarus 4.8 and the bundled Free Pascal 3.2.2 Win64 compiler. Pass `-LazarusDir` if the installation is outside `C:\lazarus`. The fetch script verifies the pinned SHA-256 for each download.
+
+~~~powershell
+.\scripts\fetch_dlls.ps1
+.\scripts\build.ps1 -Zip
+.\scripts\build.ps1 -HeapTrace
+~~~
+
+The release build writes `dist/` and the archive is `build/pdfcraft-pas-win-x64.zip`. The checked build is in `build/heap-dist/`. Open `src/desktop/pdfcraft_pas.lpi` in Lazarus after building the resources once through the build script. Integration tests and fixtures stay in the local development workspace. Use `-Tests` there to run the core suite.
+
+See [PARITY.md](PARITY.md) for the implementation status and [ATTRIBUTION.md](ATTRIBUTION.md) for the dependency sources. The portable package carries notices under `licenses/` and the OCR model licence under `tessdata/`.

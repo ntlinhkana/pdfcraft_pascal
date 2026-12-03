@@ -1,0 +1,1834 @@
+unit pcview;
+
+{$mode objfpc}{$H+}{$codepage utf8}
+
+interface
+
+uses Classes, SysUtils, Types, Windows, Math, Controls, Graphics, Forms, StdCtrls,
+  ExtCtrls, LCLType, LMessages, pcbase, pcdocument, pcsession, pcrenderpipe;
+
+type
+  TViewLayout = (vlContinuous, vlSingle, vlTwoUp, vlTwoUpContinuous, vlTwoUpCover, vlTwoUpContinuousCover);
+  TPagePlacement = record
+    Left, Top, Width, Height, RowBottom: Integer;
+  end;
+  TPagePlacements = array of TPagePlacement;
+  TViewPageEvent = procedure(Sender: TObject; Page: Integer) of object;
+  TViewPointEvent = procedure(Sender: TObject; Page: Integer; X, Y: Double) of object;
+  TViewDragEvent = procedure(Sender: TObject; Page: Integer; const A, B: TPoint;
+    const Path: array of TPoint) of object;
+  TViewErrorEvent = procedure(Sender: TObject; const Error: string) of object;
+  TViewArtworkEvent = procedure(Sender: TObject; const Operation: string; const Bounds: TPdfRect) of object;
+  TViewArtworkMenuEvent = procedure(Sender: TObject; const Point: TPoint) of object;
+  TViewEditTextEvent = procedure(Sender: TObject; Page, Number: Integer) of object;
+
+  TTileKey = record
+    Stamp: QWord;
+    Page, Width, Height, Rotation, X, Y: Integer;
+    Preview: Boolean;
+  end;
+
+  TTileJob = record
+    Key: TTileKey;
+    Area: TRect;
+    Bytes: TBytes;
+    Password: UTF8String;
+    HighlightFields: Boolean;
+    Priority: Integer;
+  end;
+  TTileJobs = array of TTileJob;
+
+  TTile = record
+    Key: TTileKey;
+    Pixels: TPixels;
+    Error: string;
+    Recent: QWord;
+  end;
+  TTileCache = array of TTile;
+
+  TTileWorker = class(TThread)
+  private
+    FGuard: TRTLCriticalSection;
+    FWake: THandle;
+    FJobs: TTileJobs;
+    FDone: TTileCache;
+    FFailed: array of TTileKey;
+    FCurrent: TTileKey;
+    FCurrentPriority: Integer;
+    FRendering: Boolean;
+    FGeneration, FRunningGeneration: QWord;
+    FOutdatedSince: QWord;
+    FCancelledForScroll: Boolean;
+    function Cancelled: Boolean;
+    procedure QueueNeeded(const Job: TTileJob);
+  protected
+    procedure Execute; override;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    procedure Clear;
+    procedure Enqueue(const Job: TTileJob);
+    procedure ReplaceJobs(const Jobs: TTileJobs);
+    function Take(out Tile: TTile): Boolean;
+  end;
+
+  TPageView = class(TCustomControl)
+  private
+    FSession: TPdfSession;
+    FVersion: Integer;
+    FWorker, FPreviewWorker: TTileWorker;
+    FTimer: TTimer;
+    FStamp, FTick: QWord;
+    FCache, FPreviews: TTileCache;
+    FCacheBytes: Integer;
+    FPlan, FPreviewPlan: TTileJobs;
+    FForward: Boolean;
+    FLayout: TViewLayout;
+    FRightBinding: Boolean;
+    FSize, FBaseSize: TPagePlacements;
+    FPage, FRotation, FOffsetX, FOffsetY, FDocW, FDocH: Integer;
+    FZoom, FFit: Double;
+    FBackground, FPaper, FBorder, FTextColor, FAccent: TColor;
+    FMatches: TTextMatches;
+    FMatchPage, FSelectionPage, FAnchor, FLastChar: Integer;
+    FSelectionRects: TPdfRects;
+    FSelectedText, FMode: string;
+    FDown, FPointerPosition, FStartOffset: TPoint;
+    FDragging, FPan: Boolean;
+    FHighlightFields: Boolean;
+    FDownPage: Integer;
+    FDragPath: array of TPoint;
+    FOnPage, FOnNavigate: TViewPageEvent;
+    FOnActivate: TViewPointEvent;
+    FOnMarkup: TViewDragEvent;
+    FOnError: TViewErrorEvent;
+    FOnArtwork: TViewArtworkEvent;
+    FOnArtworkMenu: TViewArtworkMenuEvent;
+    FOnEditText: TViewEditTextEvent;
+    FArtwork: TArtwork;
+    FMarkId: string;
+    FArtworkPage, FArtworkDrag: Integer;
+    FArtworkPreview, FArtworkPreviewVisible: TPdfRect;
+    FGripBox: TRect;
+    FReportedError: string;
+    procedure Poll(Sender: TObject);
+    procedure ReadDimensions;
+    procedure Arrange;
+    procedure SetOffset(X, Y: Integer; TrackPage: Boolean = True);
+    procedure SetPage(Value: Integer);
+    procedure NavigatePage(Value: Integer);
+    procedure SetZoom(Value: Double);
+    procedure SetLayout(Value: TViewLayout);
+    procedure SetRightBinding(Value: Boolean);
+    procedure SetRotation(Value: Integer);
+    procedure SetHighlight(Value: Boolean);
+    procedure SetMode(const Value: string);
+    procedure PaintPage(Index: Integer; const Clip: TRect);
+    procedure PaintTile(const Key: TTileKey; const Area: TRect; DrawX, DrawY: Integer);
+    function PreviewKey(Page: Integer): TTileKey;
+    procedure QueueTile(const Key: TTileKey; const Area: TRect; Priority: Integer);
+    procedure QueuePreview(Page, Priority: Integer);
+    procedure QueueAdjacentPage(Page: Integer);
+    procedure PaintRects(Index: Integer; const Rects: TPdfRects; OverlayColor: TColor);
+    function ScreenBox(Index: Integer; const Bounds: TPdfRect): TRect;
+    procedure PaintArtwork;
+    procedure ClearArtwork;
+    procedure StartArtworkDrag(GripIndex: Integer; const Point: TPoint);
+    procedure ArtworkDown(Button: TMouseButton; Shift: TShiftState; const Point: TPoint);
+    function FillMarkDown(const Point: TPoint): Boolean;
+    procedure PreviewArtwork(const Point: TPoint);
+    function PageAt(P: TPoint): Integer;
+    function FirstVisible: Integer;
+    function LastVisible: Integer;
+    function SpreadStart(Index: Integer): Integer;
+    function SpreadEnd(Index: Integer): Integer;
+    function PagePoint(Index: Integer; const P: TPoint): TPoint;
+    procedure InvalidateTiles;
+    procedure UpdateScrollbars;
+    procedure ScrollMessage(var Message: TLMScroll; Horizontal: Boolean);
+    procedure WMHScroll(var Message: TLMScroll); message LM_HSCROLL;
+    procedure WMVScroll(var Message: TLMScroll); message LM_VSCROLL;
+  protected
+    procedure CreateParams(var Params: TCreateParams); override;
+    procedure Resize; override;
+    procedure Paint; override;
+    procedure KeyDown(var Key: Word; Shift: TShiftState); override;
+    procedure MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
+    procedure MouseMove(Shift: TShiftState; X, Y: Integer); override;
+    procedure MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
+    function DoMouseWheel(Shift: TShiftState; WheelDelta: Integer; MousePos: TPoint): Boolean; override;
+  public
+    constructor Create(AOwner: TComponent); override;
+    destructor Destroy; override;
+    procedure Attach(Session: TPdfSession);
+    procedure MatchOverlay(const Items: TTextMatches; Current: Integer);
+    procedure FocusMatch(const Match: TTextMatch);
+    procedure ClearSelection;
+    procedure UseTheme(Background, Paper, Border, TextColor, Accent: TColor);
+    procedure SelectArtwork(Index: Integer; const Artwork: TArtwork);
+    function SelectedArtwork(out Index: Integer; out Artwork: TArtwork): Boolean;
+    procedure SelectFillMark(Index: Integer; const Id: string; const DisplayBox: TPdfRect);
+    function SelectedFillMark(out Index: Integer; out Id: string): Boolean;
+    procedure PointToPdf(Index: Integer; const P: TPoint; out X, Y: Double);
+    procedure FitPage;
+    procedure FitWidth;
+    procedure ScrollViewport(X, Y: Integer);
+    function ViewportPageBounds: TRect;
+    function PageRenderQuality: string;
+    property Page: Integer read FPage write SetPage;
+    property Zoom: Double read FZoom write SetZoom;
+    property EffectiveZoom: Double read FFit;
+    property Layout: TViewLayout read FLayout write SetLayout;
+    property RightBinding: Boolean read FRightBinding write SetRightBinding;
+    property Rotation: Integer read FRotation write SetRotation;
+    property SelectedText: string read FSelectedText;
+    property HighlightFields: Boolean read FHighlightFields write SetHighlight;
+    property SelectedRects: TPdfRects read FSelectionRects;
+    property SelectionPage: Integer read FSelectionPage;
+    property Mode: string read FMode write SetMode;
+    property OnPage: TViewPageEvent read FOnPage write FOnPage;
+    property OnNavigate: TViewPageEvent read FOnNavigate write FOnNavigate;
+    property OnActivate: TViewPointEvent read FOnActivate write FOnActivate;
+    property OnMarkup: TViewDragEvent read FOnMarkup write FOnMarkup;
+    property OnArtwork: TViewArtworkEvent read FOnArtwork write FOnArtwork;
+    property OnArtworkMenu: TViewArtworkMenuEvent read FOnArtworkMenu write FOnArtworkMenu;
+    property OnEditText: TViewEditTextEvent read FOnEditText write FOnEditText;
+    property OnError: TViewErrorEvent read FOnError write FOnError;
+  end;
+
+function SameTile(const A, B: TTileKey): Boolean;
+procedure DrawPixels(DC: HDC; const Pixels: TPixels; X, Y: Integer);
+
+implementation
+
+uses LCLIntf, pcgeometry, pcfillmarks;
+
+const
+  FlowLayouts = [vlContinuous, vlTwoUpContinuous, vlTwoUpContinuousCover];
+  FacingLayouts = [vlTwoUp, vlTwoUpContinuous, vlTwoUpCover, vlTwoUpContinuousCover];
+  CoverLayouts = [vlTwoUpCover, vlTwoUpContinuousCover];
+  TileEdge = 512;
+  PageGap = 26;
+  MaxTileCount = 56;
+  PreviewEdge = 240;
+  PreviewCount = 90;
+  PageCacheLimit = 96 * 1024 * 1024;
+  CurrentPriority = 0;
+  VisiblePriority = 1;
+  NearbyPriority = 2;
+  ScrollCancelDelay = 48;
+
+function SameSurface(const A, B: TTileKey): Boolean;
+begin
+  Result := (A.Stamp = B.Stamp) and (A.Page = B.Page) and (A.Width = B.Width) and
+    (A.Height = B.Height) and (A.Rotation = B.Rotation) and (A.Preview = B.Preview);
+end;
+
+function SameTile(const A, B: TTileKey): Boolean;
+begin
+  Result := SameSurface(A, B) and (A.X = B.X) and (A.Y = B.Y);
+end;
+
+function FindTile(const Cache: TTileCache; const Key: TTileKey): Integer;
+var
+  I: Integer;
+begin
+  for I := 0 to High(Cache) do
+    if SameTile(Cache[I].Key, Key) then Exit(I);
+  Result := -1;
+end;
+
+function SingleRaster(const Size: TPagePlacement): Boolean;
+begin
+  Result := (Size.Width <= 2200) and (Size.Height <= 2200) and
+    (Int64(Size.Width) * Size.Height <= 2 * 1024 * 1024);
+end;
+
+procedure DibInfo(const Pixels: TPixels; out Info: Windows.TBitmapInfo);
+begin
+  Info := Default(Windows.TBitmapInfo);
+  Info.bmiHeader.biSize := SizeOf(TBitmapInfoHeader);
+  Info.bmiHeader.biWidth := Pixels.Width;
+  Info.bmiHeader.biHeight := -Pixels.Height;
+  Info.bmiHeader.biPlanes := 1;
+  Info.bmiHeader.biBitCount := 32;
+  Info.bmiHeader.biCompression := BI_RGB;
+end;
+
+procedure DrawPixels(DC: HDC; const Pixels: TPixels; X, Y: Integer);
+var
+  Info: Windows.TBitmapInfo;
+begin
+  if Length(Pixels.BGRA) = 0 then Exit;
+  DibInfo(Pixels, Info);
+  Windows.SetDIBitsToDevice(DC, X, Y, Pixels.Width, Pixels.Height, 0, 0, 0, Pixels.Height,
+    Pointer(Pixels.BGRA), Info, DIB_RGB_COLORS);
+end;
+
+procedure DrawPreview(DC: HDC; const Pixels: TPixels; const Bounds, Clipped: TRect);
+var
+  Info: Windows.TBitmapInfo;
+  Source: TRect;
+begin
+  if Length(Pixels.BGRA) = 0 then Exit;
+  DibInfo(Pixels, Info);
+  if (Bounds.Width <= 16384) and (Bounds.Height <= 16384) then
+  begin
+    Windows.StretchDIBits(DC, Bounds.Left, Bounds.Top, Bounds.Width, Bounds.Height,
+      0, 0, Pixels.Width, Pixels.Height, Pointer(Pixels.BGRA), Info, DIB_RGB_COLORS, SRCCOPY);
+    Exit;
+  end;
+  Source.Left := Floor((Clipped.Left - Bounds.Left) * Pixels.Width / Bounds.Width);
+  Source.Top := Floor((Clipped.Top - Bounds.Top) * Pixels.Height / Bounds.Height);
+  Source.Right := Ceil((Clipped.Right - Bounds.Left) * Pixels.Width / Bounds.Width);
+  Source.Bottom := Ceil((Clipped.Bottom - Bounds.Top) * Pixels.Height / Bounds.Height);
+  Windows.StretchDIBits(DC, Clipped.Left, Clipped.Top, Clipped.Width, Clipped.Height,
+    Source.Left, Source.Top, Source.Width, Source.Height, Pointer(Pixels.BGRA), Info, DIB_RGB_COLORS, SRCCOPY);
+end;
+
+constructor TTileWorker.Create;
+begin
+  inherited Create(True);
+  InitCriticalSection(FGuard);
+  FWake := CreateEvent(nil, False, False, nil);
+  if FWake = 0 then RaiseLastOSError;
+  Start;
+end;
+
+destructor TTileWorker.Destroy;
+begin
+  Terminate;
+  if FWake <> 0 then
+  begin
+    SetEvent(FWake);
+    WaitFor;
+    CloseHandle(FWake);
+  end;
+  DoneCriticalSection(FGuard);
+  inherited Destroy;
+end;
+
+procedure TTileWorker.Clear;
+begin
+  EnterCriticalSection(FGuard);
+  try
+    FJobs := nil;
+    FDone := nil;
+    FFailed := nil;
+    Inc(FGeneration);
+    FOutdatedSince := 0;
+  finally
+    LeaveCriticalSection(FGuard);
+  end;
+end;
+
+procedure TTileWorker.QueueNeeded(const Job: TTileJob);
+var
+  I: Integer;
+begin
+  for I := 0 to High(FFailed) do
+    if SameSurface(FFailed[I], Job.Key) then Exit;
+  if FRendering and not FCancelledForScroll and (FRunningGeneration = FGeneration) and
+    SameTile(FCurrent, Job.Key) then Exit;
+  if FindTile(FDone, Job.Key) >= 0 then Exit;
+  if Length(FJobs) >= MaxTileCount then Exit;
+  for I := 0 to High(FJobs) do
+    if SameTile(FJobs[I].Key, Job.Key) then Exit;
+  I := Length(FJobs);
+  SetLength(FJobs, I + 1);
+  FJobs[I] := Job;
+end;
+
+procedure TTileWorker.Enqueue(const Job: TTileJob);
+begin
+  EnterCriticalSection(FGuard);
+  try
+    QueueNeeded(Job);
+  finally
+    LeaveCriticalSection(FGuard);
+  end;
+  SetEvent(FWake);
+end;
+
+procedure TTileWorker.ReplaceJobs(const Jobs: TTileJobs);
+var
+  Job: TTileJob;
+  QueuePriority: Integer;
+  StillNeeded, Urgent: Boolean;
+begin
+  EnterCriticalSection(FGuard);
+  try
+    FJobs := nil;
+    StillNeeded := False;
+    for QueuePriority := CurrentPriority to NearbyPriority do
+      for Job in Jobs do
+        if Job.Priority = QueuePriority then
+        begin
+          if FRendering and not FCancelledForScroll and (FRunningGeneration = FGeneration) and
+            SameTile(FCurrent, Job.Key) then
+          begin
+            StillNeeded := True;
+            FCurrentPriority := Job.Priority;
+          end
+          else QueueNeeded(Job);
+        end;
+    Urgent := (Length(FJobs) > 0) and (FJobs[0].Priority < FCurrentPriority) and
+      (FCurrentPriority = NearbyPriority);
+    if not FRendering or (StillNeeded and not Urgent) then FOutdatedSince := 0
+    else if FOutdatedSince = 0 then FOutdatedSince := GetTickCount64;
+  finally
+    LeaveCriticalSection(FGuard);
+  end;
+  if Length(Jobs) > 0 then SetEvent(FWake);
+end;
+
+function TTileWorker.Take(out Tile: TTile): Boolean;
+var
+  I: Integer;
+begin
+  EnterCriticalSection(FGuard);
+  try
+    Result := Length(FDone) > 0;
+    if Result then
+    begin
+      Tile := FDone[0];
+      for I := 1 to High(FDone) do FDone[I - 1] := FDone[I];
+      SetLength(FDone, Length(FDone) - 1);
+    end;
+  finally
+    LeaveCriticalSection(FGuard);
+  end;
+end;
+
+function TTileWorker.Cancelled: Boolean;
+begin
+  EnterCriticalSection(FGuard);
+  try
+    if (FOutdatedSince <> 0) and (GetTickCount64 - FOutdatedSince >= ScrollCancelDelay) then
+      FCancelledForScroll := True;
+    Result := Terminated or FCancelledForScroll or (FRunningGeneration <> FGeneration);
+  finally
+    LeaveCriticalSection(FGuard);
+  end;
+end;
+
+procedure TTileWorker.Execute;
+var
+  Job: TTileJob;
+  Tile: TTile;
+  Renderer: TPdfRenderClient;
+  I: Integer;
+  HasJob: Boolean;
+begin
+  InitWorker;
+  Renderer := TPdfRenderClient.Create(@Cancelled);
+  try
+    while not Terminated do
+    begin
+      EnterCriticalSection(FGuard);
+      try
+        HasJob := Length(FJobs) > 0;
+        if HasJob then
+        begin
+          Job := FJobs[0];
+          FCurrent := Job.Key;
+          FCurrentPriority := Job.Priority;
+          FRunningGeneration := FGeneration;
+          FRendering := True;
+          FOutdatedSince := 0;
+          FCancelledForScroll := False;
+          for I := 1 to High(FJobs) do FJobs[I - 1] := FJobs[I];
+          SetLength(FJobs, Length(FJobs) - 1);
+        end;
+      finally
+        LeaveCriticalSection(FGuard);
+      end;
+      if not HasJob then
+      begin
+        WaitForSingleObject(FWake, INFINITE);
+        Continue;
+      end;
+      Tile := Default(TTile);
+      Tile.Key := Job.Key;
+      try
+        Tile.Pixels := Renderer.Render(Job.Bytes, Job.Password, Job.Key.Page, Job.Key.Width, Job.Key.Height,
+          Job.Key.Rotation, Job.Area, True, False, Job.HighlightFields);
+      except
+        on E: Exception do Tile.Error := E.Message;
+      end;
+      Job := Default(TTileJob);
+      EnterCriticalSection(FGuard);
+      try
+        FRendering := False;
+        if (FRunningGeneration <> FGeneration) or FCancelledForScroll then Continue;
+        if Tile.Error <> '' then
+        begin
+          I := Length(FFailed);
+          if I < 256 then
+          begin
+            SetLength(FFailed, I + 1);
+            FFailed[I] := Tile.Key;
+          end;
+          for I := High(FJobs) downto 0 do
+            if SameSurface(FJobs[I].Key, Tile.Key) then
+              Delete(FJobs, I, 1);
+        end;
+        I := Length(FDone);
+        if I < MaxTileCount then
+        begin
+          SetLength(FDone, I + 1);
+          FDone[I] := Tile;
+        end;
+      finally
+        LeaveCriticalSection(FGuard);
+      end;
+    end;
+  finally
+    Renderer.Free;
+  end;
+end;
+
+constructor TPageView.Create(AOwner: TComponent);
+begin
+  inherited Create(AOwner);
+  DoubleBuffered := True;
+  TabStop := True;
+  AccessibleName := 'PDF page view';
+  AccessibleDescription := 'Use Page Up and Page Down to move between pages.';
+  FPage := 1;
+  FForward := True;
+  FVersion := -1;
+  FZoom := 0;
+  FFit := 1;
+  FMatchPage := -1;
+  FSelectionPage := -1;
+  FAnchor := -1;
+  FMode := 'select';
+  FArtworkDrag := -1;
+  FBackground := RGBToColor(228, 234, 239);
+  FPaper := clWhite;
+  FBorder := RGBToColor(193, 204, 214);
+  FTextColor := RGBToColor(39, 53, 67);
+  FAccent := RGBToColor(36, 103, 218);
+  FWorker := TTileWorker.Create;
+  FPreviewWorker := TTileWorker.Create;
+  FTimer := TTimer.Create(Self);
+  FTimer.Interval := 16;
+  FTimer.OnTimer := @Poll;
+  FTimer.Enabled := True;
+end;
+
+destructor TPageView.Destroy;
+begin
+  if FTimer <> nil then FTimer.Enabled := False;
+  FreeAndNil(FPreviewWorker);
+  FreeAndNil(FWorker);
+  inherited Destroy;
+end;
+
+procedure TPageView.CreateParams(var Params: TCreateParams);
+begin
+  inherited CreateParams(Params);
+  Params.Style := Params.Style or WS_HSCROLL or WS_VSCROLL;
+end;
+
+procedure TPageView.UseTheme(Background, Paper, Border, TextColor, Accent: TColor);
+begin
+  FBackground := Background;
+  FPaper := Paper;
+  FBorder := Border;
+  FTextColor := TextColor;
+  FAccent := Accent;
+  Invalidate;
+end;
+
+procedure TPageView.InvalidateTiles;
+begin
+  Inc(FStamp);
+  FCache := nil;
+  FCacheBytes := 0;
+  FPreviews := nil;
+  FReportedError := '';
+  if FWorker <> nil then FWorker.Clear;
+  if FPreviewWorker <> nil then FPreviewWorker.Clear;
+end;
+
+procedure TPageView.Attach(Session: TPdfSession);
+var
+  NewView: Boolean;
+begin
+  NewView := FSession <> Session;
+  if not NewView and (Session <> nil) and (FVersion = Session.Version) then Exit;
+  if NewView then
+  begin
+    FPage := 1;
+    FOffsetX := 0;
+    FOffsetY := 0;
+  end;
+  FSession := Session;
+  FVersion := -1;
+  if FSession <> nil then FVersion := FSession.Version;
+  FMatches := nil;
+  FMatchPage := -1;
+  ClearSelection;
+  ClearArtwork;
+  InvalidateTiles;
+  ReadDimensions;
+  Arrange;
+end;
+
+procedure TPageView.ReadDimensions;
+var
+  I: Integer;
+  S: TPageSize;
+begin
+  FBaseSize := nil;
+  if FSession = nil then Exit;
+  SetLength(FBaseSize, FSession.Doc.PageCount);
+  for I := 0 to High(FBaseSize) do
+  begin
+    try
+      S := FSession.Doc.PageSize(I + 1);
+      FBaseSize[I].Width := Round(EnsureRange(S.Width, 1, 30000));
+      FBaseSize[I].Height := Round(EnsureRange(S.Height, 1, 30000));
+    except
+      on E: EPdf do
+      begin
+        FBaseSize[I].Width := 612;
+        FBaseSize[I].Height := 792;
+      end;
+    end;
+  end;
+  FPage := EnsureRange(FPage, 1, Length(FBaseSize));
+end;
+
+function TPageView.SpreadStart(Index: Integer): Integer;
+begin
+  if not (FLayout in FacingLayouts) then Exit(Index);
+  if FLayout in CoverLayouts then
+  begin
+    if Index = 0 then Exit(0);
+    Exit(((Index - 1) and not 1) + 1);
+  end;
+  Result := Index and not 1;
+end;
+
+function TPageView.SpreadEnd(Index: Integer): Integer;
+begin
+  Result := Index;
+  if (FLayout in FacingLayouts) and not ((FLayout in CoverLayouts) and (Index = 0)) then
+    Result := Min(Index + 1, High(FBaseSize));
+end;
+
+procedure TPageView.Arrange;
+var
+  I, J, W, H, Y, Group, Limit, First, Last, Row, RowEnd, RowWidth, X: Integer;
+
+  function BaseWidth(Index: Integer): Integer;
+  begin
+    if Odd(FRotation) then Result := FBaseSize[Index].Height
+    else Result := FBaseSize[Index].Width;
+  end;
+
+  function BaseHeight(Index: Integer): Integer;
+  begin
+    if Odd(FRotation) then Result := FBaseSize[Index].Width
+    else Result := FBaseSize[Index].Height;
+  end;
+
+begin
+  if Length(FBaseSize) = 0 then
+  begin
+    FSize := nil;
+    FDocW := 0;
+    FDocH := 0;
+    UpdateScrollbars;
+    Invalidate;
+    Exit;
+  end;
+  if (ClientWidth < 1) or (ClientHeight < 1) then Exit;
+  I := EnsureRange(FPage - 1, 0, High(FBaseSize));
+  Group := SpreadStart(I);
+  Limit := SpreadEnd(Group);
+  W := 0;
+  H := 0;
+  for J := Group to Limit do
+  begin
+    Inc(W, BaseWidth(J));
+    H := Max(H, BaseHeight(J));
+  end;
+  if FZoom <= 0 then
+  begin
+    FFit := Max(0.05, (ClientWidth - 3 * PageGap) / Max(1, W));
+    if FZoom = -1 then FFit := Min(FFit, Max(0.05, (ClientHeight - 2 * PageGap) / Max(1, H)))
+    else if FZoom = -2 then FFit := Max(0.05, (ClientHeight - 2 * PageGap) / Max(1, H));
+    FFit := Min(FFit, 3.0);
+  end
+  else FFit := FZoom;
+  SetLength(FSize, Length(FBaseSize));
+  FDocW := ClientWidth;
+  First := Group;
+  Last := Limit;
+  if FLayout in FlowLayouts then
+  begin
+    First := 0;
+    Last := High(FSize);
+  end;
+  Y := PageGap;
+  Row := First;
+  while Row <= Last do
+  begin
+    RowEnd := SpreadEnd(Row);
+    W := 0;
+    H := 0;
+    for J := Row to RowEnd do
+    begin
+      FSize[J].Width := Max(1, Round(BaseWidth(J) * FFit));
+      FSize[J].Height := Max(1, Round(BaseHeight(J) * FFit));
+      Inc(W, FSize[J].Width);
+      H := Max(H, FSize[J].Height);
+    end;
+    Inc(W, PageGap * (RowEnd - Row));
+    FDocW := Max(FDocW, W + PageGap * 2);
+    Y := Min(High(Integer) - H - PageGap, Y);
+    X := 0;
+    for J := Row to RowEnd do
+    begin
+      FSize[J].Left := X;
+      FSize[J].Top := Y;
+      FSize[J].RowBottom := Y + H;
+      Inc(X, FSize[J].Width + PageGap);
+    end;
+    Inc(Y, H + PageGap);
+    Row := RowEnd + 1;
+  end;
+  if FLayout in FlowLayouts then FDocH := Y else FDocH := Max(ClientHeight, Y);
+  Row := First;
+  while Row <= Last do
+  begin
+    RowEnd := SpreadEnd(Row);
+    RowWidth := FSize[RowEnd].Left + FSize[RowEnd].Width;
+    for J := Row to RowEnd do
+    begin
+      if FRightBinding then FSize[J].Left := RowWidth - FSize[J].Left - FSize[J].Width;
+      Inc(FSize[J].Left, (FDocW - RowWidth) div 2);
+      if not (FLayout in FlowLayouts) then FSize[J].Top := (FDocH - FSize[J].Height) div 2;
+    end;
+    Row := RowEnd + 1;
+  end;
+  SetOffset(FOffsetX, FOffsetY, False);
+  UpdateScrollbars;
+  Invalidate;
+end;
+
+procedure TPageView.Resize;
+var
+  Y, P: Integer;
+begin
+  inherited Resize;
+  if FWorker = nil then Exit;
+  P := FPage - 1;
+  if (FLayout in FlowLayouts) and (P >= 0) and (P <= High(FSize)) then
+    Y := FOffsetY - FSize[P].Top
+  else Y := -PageGap;
+  Arrange;
+  if (FLayout in FlowLayouts) and (P >= 0) and (P <= High(FSize)) then
+    SetOffset(FOffsetX, FSize[P].Top + Y, False);
+end;
+
+procedure TPageView.UpdateScrollbars;
+var
+  SI: Windows.TScrollInfo;
+  procedure Update(Bar, Content, Available, Offset: Integer);
+  begin
+    SI.nMax := Max(0, Content - 1);
+    SI.nPage := Max(1, Available);
+    SI.nPos := Offset;
+    Windows.SetScrollInfo(Handle, Bar, SI, True);
+  end;
+begin
+  if not HandleAllocated then Exit;
+  FillChar(SI, SizeOf(SI), 0);
+  SI.cbSize := SizeOf(SI);
+  SI.fMask := SIF_ALL;
+  Update(SB_HORZ, FDocW, ClientWidth, FOffsetX);
+  Update(SB_VERT, FDocH, ClientHeight, FOffsetY);
+end;
+
+procedure TPageView.ScrollMessage(var Message: TLMScroll; Horizontal: Boolean);
+var
+  Wanted, Step, Available, Bar: Integer;
+  SI: Windows.TScrollInfo;
+begin
+  if Horizontal then
+  begin
+    Wanted := FOffsetX;
+    Available := ClientWidth;
+    Bar := SB_HORZ;
+  end
+  else
+  begin
+    Wanted := FOffsetY;
+    Available := ClientHeight;
+    Bar := SB_VERT;
+  end;
+  Step := Max(30, Available - 40);
+  case Message.ScrollCode of
+    SB_LINEUP: Dec(Wanted, 45);
+    SB_LINEDOWN: Inc(Wanted, 45);
+    SB_PAGEUP: Dec(Wanted, Step);
+    SB_PAGEDOWN: Inc(Wanted, Step);
+    SB_TOP: Wanted := 0;
+    SB_BOTTOM: Wanted := High(Integer);
+    SB_THUMBTRACK, SB_THUMBPOSITION:
+      begin
+        FillChar(SI, SizeOf(SI), 0);
+        SI.cbSize := SizeOf(SI);
+        SI.fMask := SIF_TRACKPOS;
+        if Windows.GetScrollInfo(Handle, Bar, SI) then Wanted := SI.nTrackPos;
+      end;
+  end;
+  if Horizontal then SetOffset(Wanted, FOffsetY) else SetOffset(FOffsetX, Wanted);
+  Message.Result := 0;
+end;
+
+procedure TPageView.WMHScroll(var Message: TLMScroll);
+begin
+  ScrollMessage(Message, True);
+end;
+
+procedure TPageView.WMVScroll(var Message: TLMScroll);
+begin
+  ScrollMessage(Message, False);
+end;
+
+function TPageView.FirstVisible: Integer;
+var
+  L, R, Mid: Integer;
+begin
+  if Length(FSize) = 0 then Exit(0);
+  if not (FLayout in FlowLayouts) then Exit(SpreadStart(FPage - 1) + 1);
+  L := 0;
+  R := High(FSize);
+  while L < R do
+  begin
+    Mid := L + (R - L) div 2;
+    if FSize[Mid].RowBottom <= FOffsetY then L := Mid + 1
+    else R := Mid;
+  end;
+  Result := SpreadStart(L) + 1;
+end;
+
+function TPageView.LastVisible: Integer;
+begin
+  Result := FirstVisible;
+  if Result = 0 then Exit;
+  if not (FLayout in FlowLayouts) then Exit(SpreadEnd(Result - 1) + 1);
+  while (Result < Length(FSize)) and (FSize[Result].Top < Int64(FOffsetY) + ClientHeight) do Inc(Result);
+end;
+
+procedure TPageView.SetOffset(X, Y: Integer; TrackPage: Boolean);
+var
+  P: Integer;
+begin
+  X := EnsureRange(X, 0, Max(0, FDocW - ClientWidth));
+  Y := EnsureRange(Y, 0, Max(0, FDocH - ClientHeight));
+  if (FOffsetX = X) and (FOffsetY = Y) then Exit;
+  if Y <> FOffsetY then FForward := Y > FOffsetY;
+  FOffsetX := X;
+  FOffsetY := Y;
+  if TrackPage and (FLayout in FlowLayouts) then
+  begin
+    P := FirstVisible;
+    if (P > 0) and (P <> FPage) then
+    begin
+      FPage := P;
+      if Assigned(FOnPage) then FOnPage(Self, P);
+    end;
+  end;
+  UpdateScrollbars;
+  Invalidate;
+end;
+
+procedure TPageView.SetPage(Value: Integer);
+begin
+  if Length(FBaseSize) = 0 then Exit;
+  Value := EnsureRange(Value, 1, Length(FBaseSize));
+  if FLayout in FlowLayouts then
+  begin
+    FPage := Value;
+    if Value <= Length(FSize) then SetOffset(FOffsetX, FSize[Value - 1].Top - PageGap, False);
+  end
+  else
+  begin
+    if Value <> FPage then FForward := Value > FPage;
+    FPage := Value;
+    FOffsetY := 0;
+    Arrange;
+  end;
+  if Assigned(FOnPage) then FOnPage(Self, FPage);
+end;
+
+procedure TPageView.NavigatePage(Value: Integer);
+begin
+  if Assigned(FOnNavigate) then FOnNavigate(Self, Value)
+  else Page := Value;
+end;
+
+procedure TPageView.SetZoom(Value: Double);
+var
+  Position: Double;
+begin
+  if Value > 0 then Value := EnsureRange(Value, 0.05, 32.0);
+  if Abs(Value - FZoom) < 0.00001 then Exit;
+  Position := 0;
+  if (FLayout in FlowLayouts) and (FPage <= Length(FSize)) then
+    Position := (FOffsetY - FSize[FPage - 1].Top) / Max(1, FSize[FPage - 1].Height);
+  FZoom := Value;
+  Arrange;
+  if (FLayout in FlowLayouts) and (FPage <= Length(FSize)) then
+    SetOffset(FOffsetX, FSize[FPage - 1].Top + Round(Position * FSize[FPage - 1].Height), False);
+end;
+
+procedure TPageView.SetLayout(Value: TViewLayout);
+begin
+  if Value = FLayout then Exit;
+  FLayout := Value;
+  FOffsetX := 0;
+  FOffsetY := 0;
+  Arrange;
+  SetPage(FPage);
+end;
+
+procedure TPageView.SetRightBinding(Value: Boolean);
+begin
+  if FRightBinding = Value then Exit;
+  FRightBinding := Value;
+  Arrange;
+end;
+
+procedure TPageView.SetRotation(Value: Integer);
+begin
+  Value := (Value mod 4 + 4) mod 4;
+  if Value = FRotation then Exit;
+  FRotation := Value;
+  Arrange;
+  SetPage(FPage);
+end;
+
+procedure TPageView.SetHighlight(Value: Boolean);
+begin
+  if Value = FHighlightFields then Exit;
+  FHighlightFields := Value;
+  InvalidateTiles;
+  Invalidate;
+end;
+
+procedure TPageView.FitPage;
+begin
+  Zoom := -1;
+end;
+
+procedure TPageView.FitWidth;
+begin
+  Zoom := 0;
+end;
+
+procedure TPageView.ScrollViewport(X, Y: Integer);
+begin
+  SetOffset(FOffsetX + X, FOffsetY + Y);
+end;
+
+function OldestTile(const Cache: TTileCache): Integer;
+var
+  I: Integer;
+begin
+  Result := 0;
+  for I := 1 to High(Cache) do
+    if Cache[I].Recent < Cache[Result].Recent then Result := I;
+end;
+
+procedure TPageView.Poll(Sender: TObject);
+var
+  Tile: TTile;
+  Oldest, Bytes: Integer;
+  HaveNewTiles: Boolean;
+begin
+  HaveNewTiles := False;
+  while FPreviewWorker.Take(Tile) do
+  begin
+    if Tile.Key.Stamp <> FStamp then Continue;
+    Inc(FTick);
+    Tile.Recent := FTick;
+    if Length(FPreviews) >= PreviewCount then Delete(FPreviews, OldestTile(FPreviews), 1);
+    SetLength(FPreviews, Length(FPreviews) + 1);
+    FPreviews[High(FPreviews)] := Tile;
+    HaveNewTiles := True;
+  end;
+  while FWorker.Take(Tile) do
+  begin
+    if Tile.Key.Stamp <> FStamp then Continue;
+    Inc(FTick);
+    Tile.Recent := FTick;
+    Bytes := Length(Tile.Pixels.BGRA);
+    while (Length(FCache) >= MaxTileCount) or (FCacheBytes + Bytes > PageCacheLimit) do
+    begin
+      Oldest := OldestTile(FCache);
+      Dec(FCacheBytes, Length(FCache[Oldest].Pixels.BGRA));
+      Delete(FCache, Oldest, 1);
+    end;
+    SetLength(FCache, Length(FCache) + 1);
+    FCache[High(FCache)] := Tile;
+    Inc(FCacheBytes, Bytes);
+    if (Tile.Error <> '') and (FReportedError <> Tile.Error) and
+      (Tile.Key.Page >= FirstVisible) and (Tile.Key.Page <= LastVisible) then
+    begin
+      FReportedError := Tile.Error;
+      if Assigned(FOnError) then FOnError(Self, Tile.Error);
+    end;
+    HaveNewTiles := True;
+  end;
+  if HaveNewTiles then Invalidate;
+end;
+
+function TPageView.PreviewKey(Page: Integer): TTileKey;
+var
+  Size: TPagePlacement;
+  W, H: Integer;
+  Scale: Double;
+begin
+  Result := Default(TTileKey);
+  Size := FBaseSize[Page - 1];
+  W := Size.Width;
+  H := Size.Height;
+  if Odd(FRotation) then
+  begin
+    W := Size.Height;
+    H := Size.Width;
+  end;
+  Scale := PreviewEdge / Max(W, H);
+  Result.Stamp := FStamp;
+  Result.Preview := True;
+  Result.Page := Page;
+  Result.Width := Max(1, Round(W * Scale));
+  Result.Height := Max(1, Round(H * Scale));
+  Result.Rotation := FRotation;
+end;
+
+procedure TPageView.QueueTile(const Key: TTileKey; const Area: TRect; Priority: Integer);
+var
+  Job: TTileJob;
+begin
+  Job.Key := Key;
+  Job.Area := Area;
+  Job.Bytes := FSession.Doc.Bytes;
+  Job.Password := FSession.Doc.Password;
+  Job.HighlightFields := FHighlightFields;
+  Job.Priority := Priority;
+  if Key.Preview then Insert(Job, FPreviewPlan, Length(FPreviewPlan))
+  else Insert(Job, FPlan, Length(FPlan));
+end;
+
+procedure TPageView.QueuePreview(Page, Priority: Integer);
+var
+  Key: TTileKey;
+begin
+  if (Page < 1) or (Page > Length(FBaseSize)) then Exit;
+  Key := PreviewKey(Page);
+  if FindTile(FPreviews, Key) < 0 then
+    QueueTile(Key, Types.Rect(0, 0, Key.Width, Key.Height), Priority);
+end;
+
+procedure TPageView.QueueAdjacentPage(Page: Integer);
+var
+  Key: TTileKey;
+  Size: TPagePlacement;
+begin
+  if not (FLayout in FlowLayouts) or (Page < 1) or (Page > Length(FSize)) then Exit;
+  Size := FSize[Page - 1];
+  if not SingleRaster(Size) then Exit;
+  Key := Default(TTileKey);
+  Key.Stamp := FStamp;
+  Key.Page := Page;
+  Key.Width := Size.Width;
+  Key.Height := Size.Height;
+  Key.Rotation := FRotation;
+  if FindTile(FCache, Key) < 0 then QueueTile(Key, Types.Rect(0, 0, Size.Width, Size.Height), NearbyPriority);
+end;
+
+procedure TPageView.PaintTile(const Key: TTileKey; const Area: TRect; DrawX, DrawY: Integer);
+var
+  I: Integer;
+begin
+  I := FindTile(FCache, Key);
+  if I < 0 then
+  begin
+    if Key.Page = FPage then QueueTile(Key, Area, CurrentPriority)
+    else QueueTile(Key, Area, VisiblePriority);
+  end
+  else
+  begin
+    Inc(FTick);
+    FCache[I].Recent := FTick;
+    if FCache[I].Error = '' then DrawPixels(Canvas.Handle, FCache[I].Pixels, DrawX, DrawY);
+  end;
+end;
+
+procedure TPageView.PaintRects(Index: Integer; const Rects: TPdfRects; OverlayColor: TColor);
+var
+  Box: TPdfRect;
+  S: TPagePlacement;
+  A, B: TPoint;
+  R: TRect;
+begin
+  if Length(Rects) = 0 then Exit;
+  S := FSize[Index - 1];
+  Canvas.Brush.Style := bsClear;
+  Canvas.Pen.Color := OverlayColor;
+  Canvas.Pen.Width := 2;
+  try
+    for Box in Rects do
+    begin
+      A := FSession.Doc.PageToPixel(Index, S.Width, S.Height, FRotation, Box.Left, Box.Bottom);
+      B := FSession.Doc.PageToPixel(Index, S.Width, S.Height, FRotation, Box.Right, Box.Top);
+      R := Types.Rect(Min(A.X, B.X), Min(A.Y, B.Y), Max(A.X, B.X), Max(A.Y, B.Y));
+      Types.OffsetRect(R, S.Left - FOffsetX, S.Top - FOffsetY);
+      Canvas.Rectangle(R);
+    end;
+  finally
+    Canvas.Brush.Style := bsSolid;
+    Canvas.Pen.Width := 1;
+  end;
+end;
+
+procedure TPageView.PaintPage(Index: Integer; const Clip: TRect);
+var
+  S: TPagePlacement;
+  R, Clipped, A: TRect;
+  Key: TTileKey;
+  X, Y, I, Preview, Detail: Integer;
+  Full, Failed: Boolean;
+begin
+  S := FSize[Index - 1];
+  R := Types.Rect(S.Left - FOffsetX, S.Top - FOffsetY, S.Left - FOffsetX + S.Width,
+    S.Top - FOffsetY + S.Height);
+  if not Types.IntersectRect(Clipped, R, Clip) then Exit;
+  Canvas.Brush.Color := FBorder;
+  Canvas.FillRect(Types.Rect(R.Left - 1, R.Top - 1, R.Right + 3, R.Bottom + 3));
+  Canvas.Brush.Color := FPaper;
+  Canvas.FillRect(R);
+  Key := Default(TTileKey);
+  Key.Stamp := FStamp;
+  Key.Page := Index;
+  Key.Width := S.Width;
+  Key.Height := S.Height;
+  Key.Rotation := FRotation;
+  Full := SingleRaster(S);
+  Preview := -1;
+  Detail := -1;
+  if Full then Detail := FindTile(FCache, Key);
+  if (Detail < 0) or (FCache[Detail].Error <> '') then
+  begin
+    Preview := FindTile(FPreviews, PreviewKey(Index));
+    if (Preview >= 0) and (FPreviews[Preview].Error = '') then
+    begin
+      Inc(FTick);
+      FPreviews[Preview].Recent := FTick;
+      DrawPreview(Canvas.Handle, FPreviews[Preview].Pixels, R, Clipped);
+    end
+    else if Index = FPage then QueuePreview(Index, CurrentPriority)
+    else QueuePreview(Index, VisiblePriority);
+  end;
+  Failed := False;
+  for I := 0 to High(FCache) do
+    if SameSurface(FCache[I].Key, Key) and (FCache[I].Error <> '') then
+    begin
+      Failed := True;
+      Break;
+    end;
+  if Failed then
+  begin
+    if (Preview < 0) or (FPreviews[Preview].Error <> '') then
+    begin
+      Canvas.Font.Assign(Font);
+      Canvas.Font.Color := clBlack;
+      Canvas.TextOut(Clipped.Left + 14, Clipped.Top + 14, 'Could not render this page');
+    end;
+  end
+  else if Full then PaintTile(Key, Types.Rect(0, 0, S.Width, S.Height), R.Left, R.Top)
+  else
+  begin
+    Y := (Clipped.Top - R.Top) div TileEdge * TileEdge;
+    while Y < Clipped.Bottom - R.Top do
+    begin
+      X := (Clipped.Left - R.Left) div TileEdge * TileEdge;
+      while X < Clipped.Right - R.Left do
+      begin
+        Key.X := X;
+        Key.Y := Y;
+        A := Types.Rect(X, Y, Min(S.Width, X + TileEdge), Min(S.Height, Y + TileEdge));
+        PaintTile(Key, A, R.Left + X, R.Top + Y);
+        Inc(X, TileEdge);
+      end;
+      Inc(Y, TileEdge);
+    end;
+  end;
+  for I := 0 to High(FMatches) do
+    if FMatches[I].Page = Index then
+    begin
+      if I = FMatchPage then PaintRects(Index, FMatches[I].Rects, RGBToColor(180, 95, 0))
+      else PaintRects(Index, FMatches[I].Rects, RGBToColor(209, 156, 18));
+    end;
+  if FSelectionPage = Index then PaintRects(Index, FSelectionRects, RGBToColor(36, 103, 218));
+  if FArtworkPage = Index then PaintArtwork;
+end;
+
+procedure TPageView.Paint;
+var
+  P, First, Last: Integer;
+  R: TRect;
+  CaptionText: string;
+begin
+  R := ClientRect;
+  FPlan := nil;
+  FPreviewPlan := nil;
+  Canvas.Brush.Color := FBackground;
+  Canvas.FillRect(R);
+  if FSession = nil then
+  begin
+    Canvas.Font.Assign(Font);
+    Canvas.Font.Color := FTextColor;
+    Canvas.Font.Size := 15;
+    CaptionText := 'Open a PDF to get started';
+    Canvas.TextOut((ClientWidth - Canvas.TextWidth(CaptionText)) div 2,
+      (ClientHeight - Canvas.TextHeight(CaptionText)) div 2, CaptionText);
+    Exit;
+  end;
+  try
+    First := FirstVisible;
+    Last := LastVisible;
+    if First > 0 then
+    begin
+      for P := First to Last do PaintPage(P, R);
+      if FForward then
+      begin
+        for P := Last + 1 to Last + 6 do QueuePreview(P, NearbyPriority);
+        QueuePreview(First - 1, NearbyPriority);
+        QueueAdjacentPage(Last + 1);
+      end
+      else
+      begin
+        for P := First - 1 downto First - 6 do QueuePreview(P, NearbyPriority);
+        QueuePreview(Last + 1, NearbyPriority);
+        QueueAdjacentPage(First - 1);
+      end;
+    end;
+    FWorker.ReplaceJobs(FPlan);
+    FPreviewWorker.ReplaceJobs(FPreviewPlan);
+    FPlan := nil;
+    FPreviewPlan := nil;
+    if FDragging and (FMode <> 'select') and (FMode <> 'fill-sign') and (FDownPage > 0) and not FPan then
+    begin
+      Canvas.Brush.Style := bsClear;
+      Canvas.Pen.Color := RGBToColor(36, 103, 218);
+      if FMode = 'ink' then
+      begin
+        Canvas.MoveTo(FDown.X, FDown.Y);
+        for P := 0 to High(FDragPath) do Canvas.LineTo(FDragPath[P].X, FDragPath[P].Y);
+      end
+      else
+        Canvas.Rectangle(Types.Rect(Min(FDown.X, FPointerPosition.X), Min(FDown.Y, FPointerPosition.Y),
+          Max(FDown.X, FPointerPosition.X), Max(FDown.Y, FPointerPosition.Y)));
+      Canvas.Brush.Style := bsSolid;
+    end;
+  except
+    on E: Exception do
+      if (FReportedError <> E.Message) and Assigned(FOnError) then
+      begin
+        FReportedError := E.Message;
+        FOnError(Self, E.Message);
+      end;
+  end;
+end;
+
+function TPageView.PageRenderQuality: string;
+var
+  Key: TTileKey;
+  Placement: TPagePlacement;
+  VisibleArea, Bounds: TRect;
+  I, Y: Integer;
+  Complete: Boolean;
+begin
+  if (FPage < 1) or (FPage > Length(FSize)) then Exit('empty');
+  Placement := FSize[FPage - 1];
+  Key := Default(TTileKey);
+  Key.Stamp := FStamp;
+  Key.Page := FPage;
+  Key.Width := Placement.Width;
+  Key.Height := Placement.Height;
+  Key.Rotation := FRotation;
+  for I := 0 to High(FCache) do
+    if SameSurface(FCache[I].Key, Key) then
+    begin
+      if FCache[I].Error <> '' then Exit('error');
+      if SingleRaster(Placement) then Exit('sharp');
+    end;
+  Bounds := ViewportPageBounds;
+  if not SingleRaster(Placement) and Types.IntersectRect(VisibleArea, Bounds, ClientRect) then
+  begin
+    Types.OffsetRect(VisibleArea, -Bounds.Left, -Bounds.Top);
+    Complete := True;
+    Y := VisibleArea.Top div TileEdge * TileEdge;
+    while Complete and (Y < VisibleArea.Bottom) do
+    begin
+      Key.Y := Y;
+      Key.X := VisibleArea.Left div TileEdge * TileEdge;
+      while Complete and (Key.X < VisibleArea.Right) do
+      begin
+        Complete := FindTile(FCache, Key) >= 0;
+        Inc(Key.X, TileEdge);
+      end;
+      Inc(Y, TileEdge);
+    end;
+    if Complete then Exit('sharp');
+  end;
+  I := FindTile(FPreviews, PreviewKey(FPage));
+  if (I >= 0) and (FPreviews[I].Error = '') then Exit('preview');
+  Result := 'pending';
+end;
+
+function TPageView.PageAt(P: TPoint): Integer;
+var
+  I, First: Integer;
+  S: TPagePlacement;
+begin
+  Result := 0;
+  First := FirstVisible;
+  if First = 0 then Exit;
+  Inc(P.X, FOffsetX);
+  Inc(P.Y, FOffsetY);
+  for I := First to LastVisible do
+  begin
+    S := FSize[I - 1];
+    if (P.X >= S.Left) and (P.X < S.Left + S.Width) and (P.Y >= S.Top) and
+      (P.Y < S.Top + S.Height) then Exit(I);
+  end;
+end;
+
+function TPageView.PagePoint(Index: Integer; const P: TPoint): TPoint;
+begin
+  Result.X := P.X + FOffsetX - FSize[Index - 1].Left;
+  Result.Y := P.Y + FOffsetY - FSize[Index - 1].Top;
+end;
+
+procedure TPageView.PointToPdf(Index: Integer; const P: TPoint; out X, Y: Double);
+var
+  S: TPagePlacement;
+  Local: TPoint;
+begin
+  S := FSize[Index - 1];
+  Local := PagePoint(Index, P);
+  FSession.Doc.PixelToPage(Index, S.Width, S.Height, FRotation, Local.X, Local.Y, X, Y);
+end;
+
+procedure TPageView.SetMode(const Value: string);
+begin
+  if FMode = Value then Exit;
+  FMode := Value;
+  if (Value = 'fill-sign') or (Value = 'print area') then Cursor := crCross else Cursor := crDefault;
+  ClearArtwork;
+  ClearSelection;
+  Invalidate;
+end;
+
+procedure TPageView.ClearArtwork;
+begin
+  if FArtworkDrag <> -1 then MouseCapture := False;
+  FArtworkDrag := -1;
+  FArtworkPage := 0;
+  FArtwork := Default(TArtwork);
+  FMarkId := '';
+  if FMode = 'edit content' then
+    AccessibleDescription := 'Click artwork to select it. Use Choose artwork to select with the keyboard.'
+  else if FMode = 'fill-sign' then
+    AccessibleDescription := 'Click the page or press Enter to place the prepared item. Press Escape to exit.'
+  else if FMode = 'print area' then
+    AccessibleDescription := 'Drag over the area to print, or press Enter to enter its bounds.'
+  else AccessibleDescription := 'Use Page Up and Page Down to move between pages.';
+  Invalidate;
+end;
+
+procedure TPageView.SelectArtwork(Index: Integer; const Artwork: TArtwork);
+begin
+  FMarkId := '';
+  FArtworkPage := Index;
+  FArtwork := Artwork;
+  AccessibleDescription := Format('Artwork %d on page %d selected. Press Shift+F10 for actions.',
+    [Artwork.Number, Index]);
+  if CanFocus then SetFocus;
+  Invalidate;
+end;
+
+procedure TPageView.SelectFillMark(Index: Integer; const Id: string; const DisplayBox: TPdfRect);
+begin
+  FMarkId := Id;
+  FArtworkPage := Index;
+  FArtwork := Default(TArtwork);
+  FArtwork.Bounds := MapBox(Invert(FSession.Doc.DisplayMatrix(Index)), DisplayBox);
+  FArtwork.Visible := FArtwork.Bounds;
+  AccessibleDescription := Format('Fill and Sign item on page %d selected. Drag to move it or use the corner handles to resize it.', [Index]);
+  if CanFocus then SetFocus;
+  Invalidate;
+end;
+
+function TPageView.SelectedFillMark(out Index: Integer; out Id: string): Boolean;
+begin
+  Index := FArtworkPage;
+  Id := FMarkId;
+  Result := (Id <> '') and (Index > 0);
+end;
+
+function TPageView.SelectedArtwork(out Index: Integer; out Artwork: TArtwork): Boolean;
+begin
+  Index := FArtworkPage;
+  Artwork := FArtwork;
+  Result := (FMode = 'edit content') and (Index > 0) and (Artwork.Number > 0);
+end;
+
+function TPageView.ScreenBox(Index: Integer; const Bounds: TPdfRect): TRect;
+var
+  A, B: TPoint;
+  S: TPagePlacement;
+begin
+  S := FSize[Index - 1];
+  A := FSession.Doc.PageToPixel(Index, S.Width, S.Height, FRotation, Bounds.Left, Bounds.Bottom);
+  B := FSession.Doc.PageToPixel(Index, S.Width, S.Height, FRotation, Bounds.Right, Bounds.Top);
+  Result := Types.Rect(Min(A.X, B.X), Min(A.Y, B.Y), Max(A.X, B.X), Max(A.Y, B.Y));
+  Types.OffsetRect(Result, S.Left - FOffsetX, S.Top - FOffsetY);
+end;
+
+function TPageView.ViewportPageBounds: TRect;
+var
+  P: TPagePlacement;
+begin
+  if (FPage < 1) or (FPage > Length(FSize)) then Exit(Types.Rect(0, 0, 0, 0));
+  P := FSize[FPage - 1];
+  Result := Types.Rect(P.Left - FOffsetX, P.Top - FOffsetY,
+    P.Left + P.Width - FOffsetX, P.Top + P.Height - FOffsetY);
+end;
+
+function Grip(const R: TRect; Index: Integer): TPoint;
+begin
+  if Odd(Index) then Result.X := R.Right else Result.X := R.Left;
+  if Index >= 2 then Result.Y := R.Bottom else Result.Y := R.Top;
+end;
+
+procedure TPageView.PaintArtwork;
+var
+  Bounds: TPdfRect;
+  R: TRect;
+  Corner: TPoint;
+  I: Integer;
+begin
+  if FArtworkDrag = -1 then Bounds := FArtwork.Visible else Bounds := FArtworkPreviewVisible;
+  if not HasArea(Bounds) then Exit;
+  R := ScreenBox(FArtworkPage, Bounds);
+  Canvas.Brush.Style := bsClear;
+  Canvas.Pen.Color := FAccent;
+  Canvas.Pen.Width := 2;
+  Canvas.Rectangle(R);
+  Canvas.Pen.Width := 1;
+  Canvas.Brush.Style := bsSolid;
+  Canvas.Brush.Color := FPaper;
+  for I := 0 to 3 do
+  begin
+    Corner := Grip(R, I);
+    Canvas.Rectangle(Corner.X - 4, Corner.Y - 4, Corner.X + 5, Corner.Y + 5);
+  end;
+end;
+
+procedure TPageView.StartArtworkDrag(GripIndex: Integer; const Point: TPoint);
+begin
+  FArtworkDrag := GripIndex;
+  FDown := Point;
+  FArtworkPreview := FArtwork.Bounds;
+  FArtworkPreviewVisible := FArtwork.Visible;
+  MouseCapture := True;
+end;
+
+function TPageView.FillMarkDown(const Point: TPoint): Boolean;
+var
+  Index, I: Integer;
+  X, Y, DX, DY: Double;
+  Marks: TPlacedFillMarks;
+  Corner: TPoint;
+begin
+  if not (pcComment in FSession.Doc.Access.Allowed) then Exit(False);
+  if FMarkId <> '' then
+  begin
+    FGripBox := ScreenBox(FArtworkPage, FArtwork.Visible);
+    for I := 0 to 3 do
+    begin
+      Corner := Grip(FGripBox, I);
+      if (Abs(Corner.X - Point.X) <= 7) and (Abs(Corner.Y - Point.Y) <= 7) then
+      begin
+        StartArtworkDrag(I, Point);
+        Exit(True);
+      end;
+    end;
+    if Types.PtInRect(FGripBox, Point) then
+    begin
+      StartArtworkDrag(-2, Point);
+      Exit(True);
+    end;
+    ClearArtwork;
+  end;
+  Index := PageAt(Point);
+  if Index < 1 then Exit(False);
+  PointToPdf(Index, Point, X, Y);
+  if not FSession.Doc.HasFillCandidate(Index, X, Y) then Exit(False);
+  MapPoint(FSession.Doc.DisplayMatrix(Index), X, Y, DX, DY);
+  Marks := FillMarksOnPage(FSession.Doc, Index);
+  for I := High(Marks) downto 0 do
+    if not Marks[I].Locked and InBox(Marks[I].Box, DX, DY) then
+    begin
+      SelectFillMark(Index, Marks[I].Id, Marks[I].Box);
+      StartArtworkDrag(-2, Point);
+      Exit(True);
+    end;
+  Result := False;
+end;
+
+procedure TPageView.ArtworkDown(Button: TMouseButton; Shift: TShiftState; const Point: TPoint);
+var
+  HitPage, I: Integer;
+  X, Y: Double;
+  Corner: TPoint;
+  Items: TArtworkList;
+  TextItem: TTextObject;
+
+begin
+  if CanFocus then SetFocus;
+  if (Button = mbLeft) and (FArtworkPage > 0) and HasArea(FArtwork.Visible) then
+  begin
+    FGripBox := ScreenBox(FArtworkPage, FArtwork.Visible);
+    for I := 0 to 3 do
+    begin
+      Corner := Grip(FGripBox, I);
+      if (Abs(Corner.X - Point.X) <= 7) and (Abs(Corner.Y - Point.Y) <= 7) then
+      begin
+        StartArtworkDrag(I, Point);
+        Exit;
+      end;
+    end;
+  end;
+  HitPage := PageAt(Point);
+  ClearArtwork;
+  if (HitPage = 0) or not (pcModify in FSession.Doc.Access.Allowed) then Exit;
+  PointToPdf(HitPage, Point, X, Y);
+  if (Button = mbLeft) and (pcCopy in FSession.Doc.Access.Allowed) and
+    (FSession.Doc.TextPosition(HitPage, X, Y, 1 / Max(FFit, 0.01)) >= 0) then
+  begin
+    if (ssDouble in Shift) and Assigned(FOnEditText) then
+      for TextItem in FSession.Doc.TextObjects(HitPage) do
+        if InBox(TextItem.Bounds, X, Y) then
+        begin
+          FOnEditText(Self, HitPage, TextItem.Number);
+          Break;
+        end;
+    Exit;
+  end;
+  Items := FSession.Doc.Artwork(HitPage);
+  for I := High(Items) downto 0 do
+    if InBox(Items[I].Visible, X, Y) then
+    begin
+      SelectArtwork(HitPage, Items[I]);
+      if Button = mbLeft then StartArtworkDrag(-2, Point)
+      else if Assigned(FOnArtworkMenu) then FOnArtworkMenu(Self, ClientToScreen(Point));
+      Exit;
+    end;
+end;
+
+procedure TPageView.PreviewArtwork(const Point: TPoint);
+var
+  X, Y, DownX, DownY, AnchorX, AnchorY, VX, VY, SizeSquared, Scale: Double;
+  Corner, Anchor: TPoint;
+  M: TPdfAffine;
+begin
+  if FArtworkDrag = -1 then Exit;
+  if FArtworkDrag = -2 then
+  begin
+    PointToPdf(FArtworkPage, FDown, DownX, DownY);
+    PointToPdf(FArtworkPage, Point, X, Y);
+    M := Affine(1, 0, 0, 1, X - DownX, Y - DownY);
+  end
+  else
+  begin
+    Corner := Grip(FGripBox, FArtworkDrag);
+    Anchor := Grip(FGripBox, FArtworkDrag xor 3);
+    VX := Corner.X - Anchor.X;
+    VY := Corner.Y - Anchor.Y;
+    SizeSquared := VX * VX + VY * VY;
+    if SizeSquared < 1 then Exit;
+    Scale := Max(0.03, 1 + ((Point.X - FDown.X) * VX + (Point.Y - FDown.Y) * VY) / SizeSquared);
+    PointToPdf(FArtworkPage, Anchor, AnchorX, AnchorY);
+    M := Affine(Scale, 0, 0, Scale, AnchorX - Scale * AnchorX, AnchorY - Scale * AnchorY);
+  end;
+  FArtworkPreview := MapBox(M, FArtwork.Bounds);
+  FArtworkPreviewVisible := MapBox(M, FArtwork.Visible);
+  Invalidate;
+end;
+
+procedure TPageView.MatchOverlay(const Items: TTextMatches; Current: Integer);
+begin
+  FMatches := Items;
+  FMatchPage := Current;
+  Invalidate;
+end;
+
+procedure TPageView.FocusMatch(const Match: TTextMatch);
+var
+  S: TPagePlacement;
+  Where: TPoint;
+begin
+  Page := Match.Page;
+  if Length(Match.Rects) = 0 then Exit;
+  S := FSize[Match.Page - 1];
+  Where := FSession.Doc.PageToPixel(Match.Page, S.Width, S.Height, FRotation,
+    Match.Rects[0].Left, Match.Rects[0].Top);
+  SetOffset(S.Left + Where.X - ClientWidth div 3, S.Top + Where.Y - ClientHeight div 3, False);
+end;
+
+procedure TPageView.ClearSelection;
+begin
+  FSelectedText := '';
+  FSelectionRects := nil;
+  FSelectionPage := -1;
+  FAnchor := -1;
+  FLastChar := -1;
+  Invalidate;
+end;
+
+procedure TPageView.MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
+var
+  PX, PY: Double;
+begin
+  inherited MouseDown(Button, Shift, X, Y);
+  if (FSession <> nil) and (FMode = 'edit content') and (Button in [mbLeft, mbRight]) then
+  begin
+    try
+      ArtworkDown(Button, Shift, Types.Point(X, Y));
+    except
+      on E: Exception do if Assigned(FOnError) then FOnError(Self, E.Message);
+    end;
+    Exit;
+  end;
+  if (FSession = nil) or not (Button in [mbLeft, mbMiddle]) then Exit;
+  if CanFocus then SetFocus;
+  if (Button = mbLeft) and ((FMode = 'select') or (FMode = 'fill-sign')) then
+    try
+      if FillMarkDown(Types.Point(X, Y)) then Exit;
+    except
+      on E: Exception do if Assigned(FOnError) then FOnError(Self, E.Message);
+    end;
+  FDown := Types.Point(X, Y);
+  FPointerPosition := FDown;
+  FDownPage := PageAt(FDown);
+  FDragging := True;
+  MouseCapture := True;
+  FPan := (Button = mbMiddle) or (FMode = 'hand');
+  FStartOffset := Types.Point(FOffsetX, FOffsetY);
+  FDragPath := nil;
+  if FPan then Exit;
+  ClearSelection;
+  try
+    if (FMode = 'select') and (FDownPage > 0) and (pcCopy in FSession.Doc.Access.Allowed) then
+    begin
+      PointToPdf(FDownPage, FDown, PX, PY);
+      FAnchor := FSession.Doc.TextPosition(FDownPage, PX, PY, 8 / FFit);
+    end;
+  except
+    on E: Exception do if Assigned(FOnError) then FOnError(Self, E.Message);
+  end;
+end;
+
+procedure TPageView.MouseMove(Shift: TShiftState; X, Y: Integer);
+var
+  PX, PY: Double;
+  CharIndex, N: Integer;
+begin
+  inherited MouseMove(Shift, X, Y);
+  if FArtworkDrag <> -1 then
+  begin
+    PreviewArtwork(Types.Point(X, Y));
+    Exit;
+  end;
+  if not FDragging then Exit;
+  FPointerPosition := Types.Point(X, Y);
+  if FPan then
+  begin
+    SetOffset(FStartOffset.X + FDown.X - X, FStartOffset.Y + FDown.Y - Y);
+    Exit;
+  end;
+  if FDownPage < 1 then Exit;
+  if FMode <> 'select' then
+  begin
+    if FMode = 'ink' then
+    begin
+      N := Length(FDragPath);
+      if N < 4096 then
+      begin
+        SetLength(FDragPath, N + 1);
+        FDragPath[N] := FPointerPosition;
+      end;
+    end;
+    Invalidate;
+    Exit;
+  end;
+  if FAnchor < 0 then Exit;
+  try
+    PointToPdf(FDownPage, FPointerPosition, PX, PY);
+    CharIndex := FSession.Doc.TextPosition(FDownPage, PX, PY, 30 / FFit);
+    if (CharIndex < 0) or (FLastChar = CharIndex) then Exit;
+    FSelectedText := FSession.Doc.SelectText(FDownPage, FAnchor, CharIndex, FSelectionRects);
+    FSelectionPage := FDownPage;
+    FLastChar := CharIndex;
+    Invalidate;
+  except
+    on E: Exception do if Assigned(FOnError) then FOnError(Self, E.Message);
+  end;
+end;
+
+procedure TPageView.MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
+var
+  PX, PY: Double;
+begin
+  inherited MouseUp(Button, Shift, X, Y);
+  if (Button = mbLeft) and (FArtworkDrag <> -1) then
+  begin
+    try
+      PreviewArtwork(Types.Point(X, Y));
+      FArtworkDrag := -1;
+      MouseCapture := False;
+      if Assigned(FOnArtwork) and (Abs(FDown.X - X) + Abs(FDown.Y - Y) >= 3) then
+      begin
+        if FMarkId <> '' then FOnArtwork(Self, 'move fill mark', FArtworkPreview)
+        else FOnArtwork(Self, 'move', FArtworkPreview);
+      end;
+    except
+      on E: Exception do if Assigned(FOnError) then FOnError(Self, E.Message);
+    end;
+    Invalidate;
+    Exit;
+  end;
+  if not FDragging then Exit;
+  FDragging := False;
+  MouseCapture := False;
+  if FPan or (FDownPage < 1) then Exit;
+  try
+    if (FMode <> 'select') and Assigned(FOnMarkup) then
+    begin
+      FOnMarkup(Self, FDownPage, FDown, Types.Point(X, Y), FDragPath);
+      Invalidate;
+    end
+    else if ((Abs(X - FDown.X) + Abs(Y - FDown.Y)) < 5) and Assigned(FOnActivate) then
+    begin
+      PointToPdf(FDownPage, Types.Point(X, Y), PX, PY);
+      FOnActivate(Self, FDownPage, PX, PY);
+    end;
+  except
+    on E: Exception do if Assigned(FOnError) then FOnError(Self, E.Message);
+  end;
+end;
+
+function TPageView.DoMouseWheel(Shift: TShiftState; WheelDelta: Integer; MousePos: TPoint): Boolean;
+begin
+  Result := FSession <> nil;
+  if not Result then Exit;
+  if ssCtrl in Shift then
+    Zoom := FFit * Power(1.15, WheelDelta / 120)
+  else if ssShift in Shift then
+    SetOffset(FOffsetX - WheelDelta, FOffsetY)
+  else if not (FLayout in FlowLayouts) and (FDocH <= ClientHeight) then
+  begin
+    if WheelDelta < 0 then Page := SpreadEnd(SpreadStart(Page - 1)) + 2
+    else if WheelDelta > 0 then Page := SpreadStart(Max(0, SpreadStart(Page - 1) - 1)) + 1;
+  end
+  else SetOffset(FOffsetX, FOffsetY - WheelDelta);
+end;
+
+procedure TPageView.KeyDown(var Key: Word; Shift: TShiftState);
+var
+  R, Area: TRect;
+  Position: TPoint;
+begin
+  if (FMarkId <> '') and (Key = VK_ESCAPE) then
+  begin
+    ClearArtwork;
+    Key := 0;
+    Exit;
+  end;
+  if (FSession <> nil) and (FMode = 'fill-sign') and (Key = VK_RETURN) and Assigned(FOnMarkup) then
+  begin
+    Key := 0;
+    if Types.IntersectRect(Area, ViewportPageBounds, ClientRect) then
+    begin
+      Position := Types.Point((Area.Left + Area.Right) div 2, (Area.Top + Area.Bottom) div 2);
+      try
+        FOnMarkup(Self, FPage, Position, Position, []);
+      except
+        on E: Exception do if Assigned(FOnError) then FOnError(Self, E.Message);
+      end;
+    end;
+    Exit;
+  end;
+  if (FMarkId <> '') and (Key = VK_DELETE) and Assigned(FOnArtwork) then
+  begin
+    Key := 0;
+    try
+      FOnArtwork(Self, 'delete fill mark', FArtwork.Bounds);
+    except
+      on E: Exception do if Assigned(FOnError) then FOnError(Self, E.Message);
+    end;
+    Exit;
+  end;
+  if (FArtworkPage > 0) and (FMode = 'edit content') then
+  begin
+    if ((Key = VK_APPS) or ((Key = VK_F10) and (ssShift in Shift))) and Assigned(FOnArtworkMenu) then
+    begin
+      R := ScreenBox(FArtworkPage, FArtwork.Visible);
+      FOnArtworkMenu(Self, ClientToScreen(Types.Point(R.Left, R.Bottom)));
+      Key := 0;
+      Exit;
+    end;
+    if (Key = VK_DELETE) and Assigned(FOnArtwork) then
+    begin
+      try
+        FOnArtwork(Self, 'delete', FArtwork.Bounds);
+      except
+        on E: Exception do if Assigned(FOnError) then FOnError(Self, E.Message);
+      end;
+      Key := 0;
+      Exit;
+    end;
+  end;
+  if FSession <> nil then
+    case Key of
+      VK_PRIOR: NavigatePage(Page - 1);
+      VK_NEXT: NavigatePage(Page + 1);
+      VK_HOME: NavigatePage(1);
+      VK_END: NavigatePage(FSession.Doc.PageCount);
+      VK_UP: SetOffset(FOffsetX, FOffsetY - 38);
+      VK_DOWN: SetOffset(FOffsetX, FOffsetY + 38);
+      VK_LEFT: SetOffset(FOffsetX - 38, FOffsetY);
+      VK_RIGHT: SetOffset(FOffsetX + 38, FOffsetY);
+      else
+      begin
+        inherited KeyDown(Key, Shift);
+        Exit;
+      end;
+    end;
+  Key := 0;
+end;
+
+end.

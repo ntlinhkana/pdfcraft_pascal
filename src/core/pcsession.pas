@@ -1,0 +1,606 @@
+unit pcsession;
+
+{$mode objfpc}{$H+}{$codepage utf8}
+
+interface
+
+uses Classes, SysUtils, pcbase, pcdocument, pcqpdf;
+
+type
+  TRevision = record
+    Bytes: TBytes;
+    Password: UTF8String;
+    Step: string;
+  end;
+  TRevisionHistory = array of TRevision;
+
+  TPdfSession = class
+  private
+    FDocument: TPdfDocument;
+    FHistory: TRevisionHistory;
+    FSaved: TBytes;
+    FSavedPassword: UTF8String;
+    FPath, FTitle, FId, FSaveMethod: string;
+    FIndex, FVersion, FNumber, FOpenPage: Integer;
+    FFileStamp: Int64;
+    function GetDirty: Boolean;
+    function UndoName: string;
+    function RedoName: string;
+    procedure OpenHistory(Index: Integer);
+    procedure TrimHistory;
+  public
+    constructor Create(const Data: TBytes; const Password: UTF8String;
+      const Path: string = ''; const Title: string = '');
+    destructor Destroy; override;
+    procedure Change(const Name: string; const Data: TBytes); overload;
+    procedure Change(const Name: string; const Data: TBytes; const Password: UTF8String); overload;
+    procedure Undo;
+    procedure Redo;
+    procedure Save(const Target: string = ''; Restricted: Boolean = False; Full: Boolean = False;
+      const EditName: string = ''; const EditData: TBytes = nil);
+    procedure RestoreBaseline(const Data: TBytes);
+    procedure Unlock(const Password: UTF8String);
+    procedure RenameTo(const Destination: string; Restricted: Boolean = False);
+    procedure Reload(Discard: Boolean; const Password: UTF8String; Restricted: Boolean = False);
+    function DiskChanged: Boolean;
+    property Doc: TPdfDocument read FDocument;
+    property Dirty: Boolean read GetDirty;
+    property UndoStep: string read UndoName;
+    property RedoStep: string read RedoName;
+    property Path: string read FPath;
+    property Title: string read FTitle;
+    property Id: string read FId;
+    property Version: Integer read FVersion;
+    property Number: Integer read FNumber;
+    property SaveMethod: string read FSaveMethod;
+    property SavedBytes: TBytes read FSaved;
+    property SavedPassword: UTF8String read FSavedPassword;
+    property OpenPage: Integer read FOpenPage;
+  end;
+
+  TPdfSessions = array of TPdfSession;
+
+  TPdfWorkspace = class
+  private
+    FSessions: TList;
+    FActive: TPdfSession;
+    FLastNumber: Integer;
+    function GetCount: Integer;
+    function GetItem(Index: Integer): TPdfSession;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function Add(const Data: TBytes; const Password: UTF8String;
+      const FileName: string = ''; const Caption: string = ''): TPdfSession;
+    function Open(const FileName: string; const Password: UTF8String;
+      Restricted: Boolean = False; const Fragment: string = ''): TPdfSession;
+    procedure Close(Session: TPdfSession; Discard: Boolean);
+    function Find(const Id: string): TPdfSession;
+    function FindPath(const FileName: string): TPdfSession;
+    property Count: Integer read GetCount;
+    property Items[Index: Integer]: TPdfSession read GetItem; default;
+    property Active: TPdfSession read FActive write FActive;
+  end;
+
+procedure VerifyPdf(const Data: TBytes; const Password: UTF8String; Strict: Boolean = True);
+function HasPdfPrefix(const Prefix, Data: TBytes): Boolean;
+
+implementation
+
+uses Math, Windows;
+
+const
+  HistoryLimit = 128;
+  HistoryByteLimit = 384 * 1024 * 1024;
+  WorkspaceLimit = 128;
+
+function PathHash(Input: PByte; InputSize: DWORD; Output: PByte; OutputSize: DWORD): HResult;
+  stdcall; external 'shlwapi.dll' name 'HashData';
+
+function LockSave(const Path: string): THandle;
+var
+  Key: UnicodeString;
+  Hash: array[0..15] of Byte;
+  MutexName: string;
+  I: Integer;
+  Wait: DWORD;
+begin
+  Key := UnicodeUpperCase(UTF8Decode(Path));
+  if PathHash(PByte(PWideChar(Key)), Length(Key) * 2, @Hash[0], SizeOf(Hash)) <> 0 then
+    raise EPdf.Create('Could not identify the output path');
+  MutexName := 'Local\PdfCraft-Pas-save-';
+  for I := 0 to High(Hash) do MutexName := MutexName + IntToHex(Hash[I], 2);
+  Result := CreateMutexW(nil, False, PWideChar(UTF8Decode(MutexName)));
+  if Result = 0 then RaiseLastOSError;
+  Wait := WaitForSingleObject(Result, 3000);
+  if (Wait = WAIT_OBJECT_0) or (Wait = WAIT_ABANDONED) then Exit;
+  CloseHandle(Result);
+  raise EPdf.Create('The output file is busy');
+end;
+
+function FileStamp(const Path: string): Int64;
+var
+  Attr: TWin32FileAttributeData;
+begin
+  Result := 0;
+  if (Path <> '') and GetFileAttributesExW(PWideChar(UTF8Decode(Path)), GetFileExInfoStandard, @Attr) then
+    Result := (Int64(Attr.ftLastWriteTime.dwHighDateTime) shl 32) or Attr.ftLastWriteTime.dwLowDateTime;
+end;
+
+procedure VerifyPdf(const Data: TBytes; const Password: UTF8String; Strict: Boolean);
+var
+  Q: TQPdf;
+begin
+  Q := TQPdf.Create(Data, Password);
+  try
+    Q.Verify(Strict);
+  finally
+    Q.Free;
+  end;
+end;
+
+function HasPdfPrefix(const Prefix, Data: TBytes): Boolean;
+begin
+  Result := (Length(Prefix) > 0) and (Length(Data) >= Length(Prefix)) and
+    CompareMem(Pointer(Prefix), Pointer(Data), Length(Prefix));
+end;
+
+constructor TPdfSession.Create(const Data: TBytes; const Password: UTF8String;
+  const Path: string; const Title: string);
+begin
+  inherited Create;
+  FDocument := TPdfDocument.Create(Data, Password);
+  FId := NewId;
+  FTitle := Title;
+  if Path <> '' then
+  begin
+    FPath := AbsolutePath(Path);
+    FSaved := Data;
+    FSavedPassword := FDocument.Password;
+    FFileStamp := FileStamp(FPath);
+    FTitle := ExtractFileName(FPath);
+  end;
+  if FTitle = '' then FTitle := 'Untitled.pdf';
+  SetLength(FHistory, 1);
+  FHistory[0].Bytes := Data;
+  FHistory[0].Password := FDocument.Password;
+end;
+
+destructor TPdfSession.Destroy;
+begin
+  FDocument.Free;
+  inherited Destroy;
+end;
+
+function TPdfSession.GetDirty: Boolean;
+begin
+  Result := not BytesEqual(FSaved, FHistory[FIndex].Bytes);
+end;
+
+function TPdfSession.UndoName: string;
+begin
+  Result := '';
+  if FIndex > 0 then Result := FHistory[FIndex].Step;
+end;
+
+function TPdfSession.RedoName: string;
+begin
+  Result := '';
+  if FIndex < High(FHistory) then Result := FHistory[FIndex + 1].Step;
+end;
+
+procedure TPdfSession.OpenHistory(Index: Integer);
+var
+  Candidate: TPdfDocument;
+begin
+  if (Index < 0) or (Index >= Length(FHistory)) then raise EPdf.Create('No such history step');
+  Candidate := TPdfDocument.Create(FHistory[Index].Bytes, FHistory[Index].Password);
+  FDocument.Free;
+  FDocument := Candidate;
+  FIndex := Index;
+  Inc(FVersion);
+end;
+
+procedure TPdfSession.TrimHistory;
+var
+  I, First: Integer;
+  Total: Int64;
+begin
+  Total := Length(FHistory[FIndex].Bytes);
+  First := FIndex;
+  while (First > 0) and (FIndex - First + 1 < HistoryLimit) do
+  begin
+    Inc(Total, Length(FHistory[First - 1].Bytes));
+    if (Total > HistoryByteLimit) and (First < FIndex) then Break;
+    Dec(First);
+  end;
+  if First = 0 then Exit;
+  for I := First to FIndex do FHistory[I - First] := FHistory[I];
+  Dec(FIndex, First);
+  SetLength(FHistory, FIndex + 1);
+  FHistory[0].Step := '';
+end;
+
+procedure TPdfSession.Change(const Name: string; const Data: TBytes);
+begin
+  Change(Name, Data, FDocument.Password);
+end;
+
+procedure TPdfSession.Change(const Name: string; const Data: TBytes; const Password: UTF8String);
+var
+  Candidate: TPdfDocument;
+  NewIndex: Integer;
+  Signature: TSignature;
+begin
+  if BytesEqual(FDocument.Bytes, Data) then Exit;
+  for Signature in FDocument.Signatures do
+  begin
+    if Signature.Certification > 0 then
+      raise EPdfPermission.Create('A certification signature restricts changes to this PDF');
+    if not HasPdfPrefix(FDocument.Bytes, Data) then
+      raise EPdfPermission.Create('This operation would invalidate the existing digital signature');
+  end;
+  Candidate := TPdfDocument.Create(Data, Password);
+  try
+    VerifyPdf(Data, Candidate.Password);
+    NewIndex := FIndex + 1;
+    SetLength(FHistory, NewIndex + 1);
+    FHistory[NewIndex].Bytes := Data;
+    FHistory[NewIndex].Password := Candidate.Password;
+    FHistory[NewIndex].Step := Name;
+    FDocument.Free;
+    FDocument := Candidate;
+    Candidate := nil;
+    FIndex := NewIndex;
+    Inc(FVersion);
+    TrimHistory;
+  finally
+    Candidate.Free;
+  end;
+end;
+
+procedure TPdfSession.Undo;
+begin
+  if FIndex < 1 then raise EPdf.Create('There is no edit to undo');
+  OpenHistory(FIndex - 1);
+end;
+
+procedure TPdfSession.Redo;
+begin
+  if FIndex >= High(FHistory) then raise EPdf.Create('There is no edit to redo');
+  OpenHistory(FIndex + 1);
+end;
+
+procedure TPdfSession.Save(const Target: string; Restricted: Boolean; Full: Boolean;
+  const EditName: string; const EditData: TBytes);
+var
+  Destination, Caption: string;
+  InPlace, Signed, NeedsEdit: Boolean;
+  Bytes, Existing, Rebased: TBytes;
+  Q: TQPdf;
+  Method: string;
+  SaveLock: THandle;
+  Working, Pending, Replacement: TPdfDocument;
+  History: TRevisionHistory;
+begin
+  if Target = '' then Destination := FPath else Destination := AbsolutePath(Target);
+  if Destination = '' then raise EPdf.Create('An output path is required for a new PDF');
+  InPlace := (FPath <> '') and SamePath(FPath, Destination);
+  Signed := Length(FDocument.Signatures) > 0;
+  NeedsEdit := (EditName <> '') and not BytesEqual(FDocument.Bytes, EditData);
+  if InPlace and not Full and not Dirty and not NeedsEdit and
+    ((Length(FDocument.RepairedBytes) = 0) or Signed) then
+  begin
+    if not FileExists(Destination) then
+      raise EPdfSaveConflict.Create('The original PDF is no longer at its saved location. Choose another location to save it.');
+    FSaveMethod := 'unchanged';
+    Exit;
+  end;
+  if Full and Signed then raise EPdfPermission.Create('A full rewrite would invalidate the existing signatures');
+  if NeedsEdit and Signed then raise EPdfPermission.Create('Save cannot apply an edit to a digitally signed PDF');
+  Working := FDocument;
+  Pending := nil;
+  Replacement := nil;
+  try
+    if NeedsEdit then
+    begin
+      Pending := TPdfDocument.Create(EditData, FDocument.Password);
+      Working := Pending;
+    end;
+    Bytes := Working.Bytes;
+    if not Signed and (Length(Working.RepairedBytes) > 0) then Bytes := Working.RepairedBytes;
+    if not Signed and (Full or not InPlace) then
+    begin
+      Q := Working.OpenObjects;
+      try
+        Bytes := Q.Rewrite;
+      finally
+        Q.Free;
+      end;
+    end;
+    if not Full and InPlace and HasPdfPrefix(Bytes, FSaved) and not BytesEqual(Bytes, FSaved) and
+      not Working.Access.Encrypted then
+    begin
+      Q := Working.OpenObjects;
+      try
+        if Q.TryDifference(FSaved, Rebased) then Bytes := Rebased;
+      finally
+        Q.Free;
+      end;
+    end;
+    try
+      VerifyPdf(Bytes, Working.Password, not Signed);
+    except
+      on E: EPdfPassword do raise;
+      on E: EPdf do
+      begin
+        if Signed then raise;
+        Q := Working.OpenObjects;
+        try
+          Bytes := Q.Rewrite;
+          VerifyPdf(Bytes, Working.Password);
+        finally
+          Q.Free;
+        end;
+      end;
+    end;
+    if not BytesEqual(Bytes, Working.Bytes) then Replacement := TPdfDocument.Create(Bytes, Working.Password)
+    else if Pending <> nil then
+    begin
+      Replacement := Pending;
+      Pending := nil;
+    end;
+    if NeedsEdit then
+    begin
+      History := Copy(FHistory, 0, FIndex + 1);
+      SetLength(History, FIndex + 2);
+      History[FIndex + 1].Bytes := Bytes;
+      History[FIndex + 1].Password := Replacement.Password;
+      History[FIndex + 1].Step := EditName;
+    end;
+    Caption := ExtractFileName(Destination);
+    Method := 'full';
+    if InPlace and HasPdfPrefix(FSaved, Bytes) then Method := 'incremental';
+    SaveLock := LockSave(Destination);
+    try
+      if InPlace then
+      begin
+        try
+          Existing := ReadBytes(Destination, MaxPdfBytes, Restricted);
+        except
+          on E: EOSError do
+            raise EPdfSaveConflict.Create('Could not read the original PDF before saving. ' + E.Message);
+        end;
+        if not BytesEqual(Existing, FSaved) then
+          raise EPdfSaveConflict.Create('The PDF changed on disk. Choose a different name to keep your work.');
+      end;
+      try
+        WriteAtomic(Destination, Bytes);
+      except
+        on E: EOSError do
+          if InPlace then raise EPdfSaveConflict.Create('Windows could not replace the original PDF. ' + E.Message)
+          else raise EPdf.Create('Windows could not save to the chosen location. ' + E.Message);
+      end;
+    finally
+      ReleaseMutex(SaveLock);
+      CloseHandle(SaveLock);
+    end;
+    if Replacement <> nil then
+    begin
+      if NeedsEdit then
+      begin
+        FHistory := History;
+        History := nil;
+        Inc(FIndex);
+        TrimHistory;
+      end
+      else
+      begin
+        FHistory[FIndex].Bytes := Bytes;
+        FHistory[FIndex].Password := Replacement.Password;
+      end;
+      FDocument.Free;
+      FDocument := Replacement;
+      Replacement := nil;
+      Inc(FVersion);
+    end;
+    FSaved := Bytes;
+    FSavedPassword := FDocument.Password;
+    FPath := Destination;
+    FFileStamp := FileStamp(FPath);
+    FTitle := Caption;
+    FSaveMethod := Method;
+  finally
+    Replacement.Free;
+    Pending.Free;
+  end;
+end;
+
+procedure TPdfSession.RestoreBaseline(const Data: TBytes);
+begin
+  FSaved := Data;
+  FSavedPassword := FDocument.Password;
+end;
+
+procedure TPdfSession.Unlock(const Password: UTF8String);
+var
+  Candidate: TPdfDocument;
+  I: Integer;
+begin
+  Candidate := TPdfDocument.Create(FDocument.Bytes, Password);
+  if Candidate.Access.Encrypted and not Candidate.Access.Owner then
+  begin
+    Candidate.Free;
+    raise EPdfPassword.Create('The password did not unlock owner permissions');
+  end;
+  for I := 0 to High(FHistory) do
+    if FHistory[I].Password = FDocument.Password then
+      FHistory[I].Password := Candidate.Password;
+  if FSavedPassword = FDocument.Password then FSavedPassword := Candidate.Password;
+  FDocument.Free;
+  FDocument := Candidate;
+  Inc(FVersion);
+end;
+
+function TPdfSession.DiskChanged: Boolean;
+var
+  Stamp: Int64;
+begin
+  Stamp := FileStamp(FPath);
+  Result := (Stamp <> 0) and (Stamp <> FFileStamp);
+end;
+
+procedure TPdfSession.RenameTo(const Destination: string; Restricted: Boolean);
+var
+  Lock: THandle;
+begin
+  if FPath = '' then raise EPdf.Create('Save the PDF before renaming it');
+  if Dirty then raise EPdf.Create('Save the document changes before renaming it');
+  if FPath = Destination then Exit;
+  Lock := LockSave(FPath);
+  try
+    if not BytesEqual(ReadBytes(FPath, MaxPdfBytes, Restricted), FSaved) then
+      raise EPdf.Create('The PDF changed on disk. Reload it before renaming.');
+    if not MoveFileExW(PWideChar(UTF8Decode(FPath)), PWideChar(UTF8Decode(Destination)), MoveWriteThrough) then
+      RaiseLastOSError;
+    FPath := Destination;
+    FTitle := ExtractFileName(FPath);
+    FFileStamp := FileStamp(FPath);
+  finally
+    ReleaseMutex(Lock);
+    CloseHandle(Lock);
+  end;
+end;
+
+procedure TPdfSession.Reload(Discard: Boolean; const Password: UTF8String; Restricted: Boolean);
+var
+  Data: TBytes;
+  NewDoc: TPdfDocument;
+  History: array of TRevision;
+begin
+  if FPath = '' then raise EPdf.Create('Save the PDF before reloading it');
+  if Dirty and not Discard then raise EPdf.Create('Save or discard your changes before reloading this PDF');
+  Data := ReadBytes(FPath, MaxPdfBytes, Restricted);
+  NewDoc := TPdfDocument.Create(Data, Password);
+  try
+    SetLength(History, 1);
+    History[0].Bytes := Data;
+    History[0].Password := NewDoc.Password;
+    FHistory := History;
+    FIndex := 0;
+    FSaved := Data;
+    FSavedPassword := NewDoc.Password;
+    FFileStamp := FileStamp(FPath);
+    FDocument.Free;
+    FDocument := NewDoc;
+    NewDoc := nil;
+    Inc(FVersion);
+  finally
+    NewDoc.Free;
+  end;
+end;
+
+constructor TPdfWorkspace.Create;
+begin
+  inherited Create;
+  FSessions := TList.Create;
+end;
+
+destructor TPdfWorkspace.Destroy;
+var
+  I: Integer;
+begin
+  if FSessions <> nil then
+  begin
+    for I := 0 to FSessions.Count - 1 do TObject(FSessions[I]).Free;
+    FSessions.Free;
+  end;
+  inherited Destroy;
+end;
+
+function TPdfWorkspace.GetCount: Integer;
+begin
+  Result := FSessions.Count;
+end;
+
+function TPdfWorkspace.GetItem(Index: Integer): TPdfSession;
+begin
+  Result := TPdfSession(FSessions[Index]);
+end;
+
+function TPdfWorkspace.Add(const Data: TBytes; const Password: UTF8String;
+  const FileName: string; const Caption: string): TPdfSession;
+begin
+  if Count >= WorkspaceLimit then raise EPdf.Create('Too many open documents');
+  Result := TPdfSession.Create(Data, Password, FileName, Caption);
+  try
+    Inc(FLastNumber);
+    Result.FNumber := FLastNumber;
+    FSessions.Add(Result);
+  except
+    Result.Free;
+    raise;
+  end;
+  FActive := Result;
+end;
+
+function TPdfWorkspace.FindPath(const FileName: string): TPdfSession;
+var
+  I: Integer;
+begin
+  Result := nil;
+  if FileName = '' then Exit;
+  for I := 0 to Count - 1 do
+    if SamePath(Items[I].Path, FileName) then Exit(Items[I]);
+end;
+
+function TPdfWorkspace.Open(const FileName: string; const Password: UTF8String;
+  Restricted: Boolean; const Fragment: string): TPdfSession;
+var
+  Name, NamePart, Parameters: string;
+begin
+  if not Restricted and not FileExists(FileName) then SplitOpenPath(FileName, NamePart, Parameters)
+  else
+  begin
+    NamePart := FileName;
+    Parameters := '';
+  end;
+  if Fragment <> '' then Parameters := Fragment;
+  Name := AbsolutePath(NamePart);
+  Result := FindPath(Name);
+  if Result = nil then Result := Add(ReadBytes(Name, MaxPdfBytes, Restricted), Password, Name);
+  Result.FOpenPage := Result.Doc.OpenPage(Parameters);
+  FActive := Result;
+end;
+
+procedure TPdfWorkspace.Close(Session: TPdfSession; Discard: Boolean);
+var
+  Index: Integer;
+begin
+  Index := FSessions.IndexOf(Session);
+  if Index < 0 then raise EPdf.Create('Document is already closed');
+  if Session.Dirty and not Discard then raise EPdf.Create('Document has unsaved changes');
+  FSessions.Delete(Index);
+  if Session = FActive then
+  begin
+    FActive := nil;
+    if Count > 0 then FActive := Items[Min(Index, Count - 1)];
+  end;
+  Session.Free;
+end;
+
+function TPdfWorkspace.Find(const Id: string): TPdfSession;
+var
+  I: Integer;
+begin
+  if Id = '' then
+  begin
+    if FActive = nil then raise EPdf.Create('No document is active');
+    Exit(FActive);
+  end;
+  for I := 0 to Count - 1 do
+    if (Items[I].Id = Id) or (IntToStr(Items[I].Number) = Id) then Exit(Items[I]);
+  raise EPdf.Create('No such open document');
+end;
+
+end.

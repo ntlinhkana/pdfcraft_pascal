@@ -1,0 +1,479 @@
+unit pcstructure;
+
+{$mode objfpc}{$H+}{$codepage utf8}
+
+interface
+
+uses SysUtils, fpjson, pcbase, pcdocument;
+
+function EditBookmarks(Doc: TPdfDocument; const Operation, Title: string;
+  Item, Parent, Page: Integer): TBytes;
+function AddAttachment(Doc: TPdfDocument; const Name, Description: string; const Data: TBytes): TBytes;
+function RemoveAttachment(Doc: TPdfDocument; const Name: string): TBytes;
+function SetDocumentLanguage(Doc: TPdfDocument; const Language: string): TBytes;
+function AccessibilityChecks(Doc: TPdfDocument): TJSONObject;
+function SanitizePdf(Doc: TPdfDocument; Metadata, Attachments, Actions: Boolean): TBytes;
+function ComparePdf(Left, Right: TPdfDocument; Raster, Text: Boolean; MaxPagePairs: Integer): TJSONObject;
+
+implementation
+
+uses Classes, Types, Math, FGL, pcpages, pcedits, pcqpdf, pcqpdfapi;
+
+type
+  TSeenObjects = specialize TFPGMap<Int64, Boolean>;
+
+function NoteId(Q: TQPdf; Obj: TQObj): Int64;
+begin
+  Result := (Int64(Q.ObjId(Obj)) shl 32) or LongWord(Q.ObjGen(Obj));
+end;
+
+function EditBookmarks(Doc: TPdfDocument; const Operation, Title: string;
+  Item, Parent, Page: Integer): TBytes;
+var
+  Q: TQPdf;
+  Nodes: TQObjects;
+  Root, Outlines, B, ParentObj, Previous, Following: TQObj;
+  Used, Budget: Integer;
+
+  procedure Gather(First: TQObj; Depth: Integer);
+  begin
+    while Q.IsDict(First) do
+    begin
+      if (Depth > 64) or (Used >= 30000) then raise EPdf.Create('Bookmark tree exceeds supported limits');
+      if Used = Length(Nodes) then SetLength(Nodes, Min(30000, Max(32, Used * 2)));
+      Nodes[Used] := First;
+      Inc(Used);
+      Gather(Q.Key(First, '/First'), Depth + 1);
+      First := Q.Key(First, '/Next');
+    end;
+  end;
+
+  function ResetCount(Parent: TQObj; Depth: Integer): Integer;
+  var
+    Item, Child: TQObj;
+    Count: Integer;
+    Closed: Boolean;
+  begin
+    Result := 0;
+    Child := Q.Key(Parent, '/First');
+    while Q.IsDict(Child) do
+    begin
+      if (Depth > 64) or (Budget <= 0) then raise EPdf.Create('Bookmark tree exceeds supported limits');
+      Dec(Budget);
+      Item := Child;
+      Closed := Q.IntegerValue(Q.Key(Item, '/Count')) < 0;
+      Count := ResetCount(Item, Depth + 1);
+      if Count <> 0 then
+      begin
+        if Closed then Q.Put(Item, '/Count', Q.NewInt(-Count))
+        else Q.Put(Item, '/Count', Q.NewInt(Count));
+      end
+      else Q.Remove(Item, '/Count');
+      Inc(Result);
+      if not Closed then Inc(Result, Count);
+      Child := Q.Key(Child, '/Next');
+    end;
+  end;
+
+begin
+  Doc.Require(pcAssemble);
+  if (Length(Title) > 65536) or (Pos(#0, Title) <> 0) then raise EPdf.Create('Bookmark title is too long');
+  Q := Doc.OpenObjects;
+  try
+    Root := Q.Root;
+    Outlines := Q.Key(Root, '/Outlines');
+    if not Q.IsDict(Outlines) then
+    begin
+      Outlines := OutlineRoot(Q);
+      Q.Put(Root, '/Outlines', Outlines);
+    end;
+    Used := 0;
+    Gather(Q.Key(Outlines, '/First'), 0);
+    case Operation of
+      'add':
+        begin
+          if (Parent < 0) or (Parent > Used) or (Trim(Title) = '') or (Page < 1) then
+            raise EPdf.Create('Provide a title, page, and optional parent bookmark');
+          ParentObj := Outlines;
+          if Parent > 0 then ParentObj := Nodes[Parent - 1];
+          B := Q.Indirect(Q.NewDict);
+          Q.Put(B, '/Title', Q.NewText(Title));
+          Q.Put(B, '/Dest', PageDestination(Q, Q.Page(Page)));
+          AppendOutline(Q, ParentObj, B);
+        end;
+      'edit':
+        begin
+          if (Item < 1) or (Item > Used) then raise EPdf.Create('Bookmark number is out of range');
+          if (Title = '') and (Page = 0) then Exit(Doc.Bytes);
+          B := Nodes[Item - 1];
+          if Title <> '' then Q.Put(B, '/Title', Q.NewText(Title));
+          if Page > 0 then
+          begin
+            Q.Remove(B, '/A');
+            Q.Put(B, '/Dest', PageDestination(Q, Q.Page(Page)));
+          end;
+        end;
+      'delete':
+        begin
+          if (Item < 1) or (Item > Used) then raise EPdf.Create('Bookmark number is out of range');
+          B := Nodes[Item - 1];
+          ParentObj := Q.Key(B, '/Parent');
+          Previous := Q.Key(B, '/Prev');
+          Following := Q.Key(B, '/Next');
+          if not Q.IsDict(ParentObj) then raise EPdf.Create('Bookmark has no valid parent');
+          if Q.IsDict(Previous) then
+          begin
+            if Q.IsDict(Following) then Q.Put(Previous, '/Next', Following)
+            else Q.Remove(Previous, '/Next');
+          end
+          else if Q.IsDict(Following) then Q.Put(ParentObj, '/First', Following)
+          else Q.Remove(ParentObj, '/First');
+          if Q.IsDict(Following) then
+          begin
+            if Q.IsDict(Previous) then Q.Put(Following, '/Prev', Previous)
+            else Q.Remove(Following, '/Prev');
+          end
+          else if Q.IsDict(Previous) then Q.Put(ParentObj, '/Last', Previous)
+          else Q.Remove(ParentObj, '/Last');
+        end;
+      else raise EPdf.Create('Unknown bookmark edit');
+    end;
+    Budget := 30000;
+    Q.Put(Outlines, '/Count', Q.NewInt(ResetCount(Outlines, 0)));
+    if not Q.Has(Outlines, '/First') then Q.Remove(Root, '/Outlines');
+    Result := Q.Edited;
+  finally
+    Q.Free;
+  end;
+end;
+
+function AddAttachment(Doc: TPdfDocument; const Name, Description: string; const Data: TBytes): TBytes;
+var
+  Q: TQPdf;
+  Tree: TStringList;
+  Stream, StreamDict, Params, Spec, FileDict: TQObj;
+  C: Char;
+begin
+  Doc.Require(pcModify);
+  if (Name = '') or (Length(Name) > 4096) or (Length(Description) > 16384) or
+    (Length(Data) > 128 * 1024 * 1024) then raise EPdf.Create('Invalid attachment name or size');
+  for C in Name do if C in [#0..#31, '/', '\', ':'] then raise EPdf.Create('Attachment requires a basename');
+  Q := Doc.OpenObjects;
+  Tree := nil;
+  try
+    Tree := NameTree(Q, '/EmbeddedFiles');
+    if Tree.IndexOf(Name) >= 0 then raise EPdf.Create('An attachment already has this name');
+    Stream := Q.NewStream(BytesString(Data));
+    StreamDict := qpdf_oh_get_dict(Q.Handle, Stream);
+    Q.Put(StreamDict, '/Type', Q.NewName('/EmbeddedFile'));
+    Params := Q.NewDict;
+    Q.Put(Params, '/Size', Q.NewInt(Length(Data)));
+    Q.Put(StreamDict, '/Params', Params);
+    Spec := Q.Indirect(Q.NewDict);
+    Q.Put(Spec, '/Type', Q.NewName('/Filespec'));
+    Q.Put(Spec, '/F', Q.NewText(Name));
+    Q.Put(Spec, '/UF', Q.NewText(Name));
+    if Description <> '' then Q.Put(Spec, '/Desc', Q.NewText(Description));
+    FileDict := Q.NewDict;
+    Q.Put(FileDict, '/F', Stream);
+    Q.Put(FileDict, '/UF', Stream);
+    Q.Put(Spec, '/EF', FileDict);
+    Tree.AddObject(Name, TObject(PtrUInt(Spec)));
+    WriteNameTree(Q, '/EmbeddedFiles', Tree);
+    if string(qpdf_get_pdf_version(Q.Handle)) < '1.7' then Q.Put(Q.Root, '/Version', Q.NewName('/1.7'));
+    Result := Q.Edited;
+  finally
+    Tree.Free;
+    Q.Free;
+  end;
+end;
+
+function RemoveAttachment(Doc: TPdfDocument; const Name: string): TBytes;
+var
+  Q: TQPdf;
+  Tree: TStringList;
+  Index: Integer;
+  Spec, AF: TQObj;
+begin
+  Doc.Require(pcModify);
+  Q := Doc.OpenObjects;
+  Tree := nil;
+  try
+    Tree := NameTree(Q, '/EmbeddedFiles');
+    Index := Tree.IndexOf(Name);
+    if Index < 0 then raise EPdf.Create('The attachment was not found');
+    Spec := TQObj(PtrUInt(Tree.Objects[Index]));
+    Tree.Delete(Index);
+    AF := Q.Key(Q.Root, '/AF');
+    for Index := Q.Count(AF) - 1 downto 0 do
+      if Q.SameObject(Spec, Q.Item(AF, Index)) then Q.Erase(AF, Index);
+    WriteNameTree(Q, '/EmbeddedFiles', Tree);
+    Result := Q.Edited;
+  finally
+    Tree.Free;
+    Q.Free;
+  end;
+end;
+
+function SetDocumentLanguage(Doc: TPdfDocument; const Language: string): TBytes;
+var
+  Q: TQPdf;
+  Root: TQObj;
+  C: Char;
+begin
+  Doc.Require(pcModify);
+  if Length(Language) > 63 then raise EPdf.Create('The language tag is too long');
+  for C in Language do
+    if not (C in ['A'..'Z', 'a'..'z', '0'..'9', '-']) then
+      raise EPdf.Create('Use a BCP 47 tag such as en or ja-JP');
+  if (Language <> '') and (not (Language[1] in ['A'..'Z', 'a'..'z']) or
+    (Language[Length(Language)] = '-') or (Pos('--', Language) > 0)) then
+    raise EPdf.Create('The language tag is invalid');
+  Q := Doc.OpenObjects;
+  try
+    Root := Q.Root;
+    if Q.TextValue(Q.Key(Root, '/Lang')) = Language then Exit(Doc.Bytes);
+    if Language = '' then Q.Remove(Root, '/Lang')
+    else Q.Put(Root, '/Lang', Q.NewText(Language));
+    Result := SaveObjects(Doc, Q, TQObjects.Create(Root));
+  finally
+    Q.Free;
+  end;
+end;
+
+function AccessibilityChecks(Doc: TPdfDocument): TJSONObject;
+var
+  Q: TQPdf;
+  Root, Tree, Item: TQObj;
+  Checks: TJSONArray;
+  Budget, Figures, Missing, EmptyOutline, I: Integer;
+  Lang, TitleText: string;
+  Bookmarks: TBookmarks;
+
+  procedure Entry(const Check, Status, Detail: string);
+  begin
+    Checks.Add(TJSONObject.Create(['check', Check, 'status', Status, 'detail', Detail]));
+  end;
+
+  procedure CheckFlag(const Check, Detail: string; Passed: Boolean);
+  begin
+    if Passed then Entry(Check, 'pass', Detail) else Entry(Check, 'fail', Detail);
+  end;
+
+  procedure Scan(Obj: TQObj; Depth: Integer);
+  var
+    J: Integer;
+  begin
+    Dec(Budget);
+    if (Depth > 64) or (Budget < 0) then raise EPdf.Create('The structure tree exceeds the inspection limit');
+    if Q.IsDict(Obj) then
+    begin
+      if Q.NameValue(Q.Key(Obj, '/S')) = '/Figure' then
+      begin
+        Inc(Figures);
+        if Trim(Q.TextValue(Q.Key(Obj, '/Alt'))) = '' then Inc(Missing);
+      end;
+      Scan(Q.Key(Obj, '/K'), Depth + 1);
+    end;
+    if Q.IsArray(Obj) then
+      for J := 0 to Q.Count(Obj) - 1 do Scan(Q.Item(Obj, J), Depth + 1);
+  end;
+
+begin
+  Q := Doc.OpenObjects;
+  try
+    Root := Q.Root;
+    Tree := Q.Key(Root, '/StructTreeRoot');
+    Lang := Trim(Q.TextValue(Q.Key(Root, '/Lang')));
+    TitleText := Trim(Doc.Metadata('Title'));
+    Figures := 0;
+    Missing := 0;
+    Budget := 100000;
+    Scan(Q.Key(Tree, '/K'), 0);
+    Bookmarks := Doc.Bookmarks;
+    EmptyOutline := 0;
+    for I := 0 to High(Bookmarks) do
+      if Trim(Bookmarks[I].Title) = '' then Inc(EmptyOutline);
+    Checks := TJSONArray.Create;
+    Result := TJSONObject.Create(['checks', Checks, 'language', Lang, 'title', TitleText]);
+    try
+      CheckFlag('document_title', TitleText, TitleText <> '');
+      CheckFlag('document_language', Lang, Lang <> '');
+      CheckFlag('tag_tree', 'Document structure tree', Q.IsDict(Tree));
+      if Figures = 0 then Entry('figure_alt_text', 'not_applicable', 'No tagged figures')
+      else CheckFlag('figure_alt_text', IntToStr(Missing) + ' figures missing alternate text', Missing = 0);
+      CheckFlag('bookmark_names', IntToStr(EmptyOutline) + ' empty bookmark titles', EmptyOutline = 0);
+      if Doc.PageCount >= 21 then CheckFlag('long_document_outline', IntToStr(Length(Bookmarks)) + ' bookmarks',
+        Length(Bookmarks) > 0);
+      Item := Q.Key(Q.Key(Root, '/ViewerPreferences'), '/DisplayDocTitle');
+      CheckFlag('window_title', 'Use the document title in the title bar', (not Q.IsNull(Item)) and
+        (qpdf_oh_unparse(Q.Handle, Item) = 'true'));
+      Entry('reading_order', 'manual', 'Review page content and tags in reading order');
+    except
+      Result.Free;
+      raise;
+    end;
+  finally
+    Q.Free;
+  end;
+end;
+
+function SanitizePdf(Doc: TPdfDocument; Metadata, Attachments, Actions: Boolean): TBytes;
+var
+  Q: TQPdf;
+  Seen: TSeenObjects;
+  Root, NameDict: TQObj;
+  Budget: Integer;
+
+  procedure Visit(Obj: TQObj; Depth: Integer);
+  var
+    Key: string;
+    I: Integer;
+    Number: Int64;
+    WasNew: Boolean;
+    Value: TQObj;
+  begin
+    if not (Q.IsArray(Obj) or Q.IsDict(Obj) or Q.IsStream(Obj)) then Exit;
+    if Depth > 128 then raise EPdf.Create('Document structure exceeds the sanitization depth limit');
+    Number := NoteId(Q, Obj);
+    if Number <> 0 then
+    begin
+      WasNew := Seen.IndexOf(Number) < 0;
+      if not WasNew then Exit;
+      Seen.Add(Number, True);
+    end;
+    Dec(Budget);
+    if Budget < 0 then raise EPdf.Create('Document structure exceeds the sanitization object limit');
+    if Q.IsArray(Obj) then
+    begin
+      for I := 0 to Q.Count(Obj) - 1 do Visit(Q.Item(Obj, I), Depth + 1);
+      Exit;
+    end;
+    if Q.IsStream(Obj) then Obj := qpdf_oh_get_dict(Q.Handle, Obj);
+    if Actions then
+    begin
+      Q.Remove(Obj, '/AA');
+      Q.Remove(Obj, '/OpenAction');
+      Q.Remove(Obj, '/JS');
+      if (Q.NameValue(Q.Key(Obj, '/S')) = '/JavaScript') or (Q.NameValue(Q.Key(Obj, '/S')) = '/Launch') then
+      begin
+        Q.Remove(Obj, '/S');
+        Q.Remove(Obj, '/Next');
+      end;
+    end;
+    if Attachments then
+    begin
+      Q.Remove(Obj, '/AF');
+      Q.Remove(Obj, '/EF');
+      if Q.NameValue(Q.Key(Obj, '/Subtype')) = '/FileAttachment' then Q.Remove(Obj, '/FS');
+    end;
+    if Metadata then
+    begin
+      Q.Remove(Obj, '/Metadata');
+      Q.Remove(Obj, '/PieceInfo');
+    end;
+    for Key in Q.Keys(Obj) do
+    begin
+      Value := Q.Key(Obj, Key);
+      Visit(Value, Depth + 1);
+    end;
+  end;
+
+begin
+  Doc.Require(pcModify);
+  if not (Metadata or Attachments or Actions) then Exit(Doc.Bytes);
+  Q := Doc.OpenObjects;
+  Seen := nil;
+  try
+    Seen := TSeenObjects.Create;
+    Seen.Sorted := True;
+    Budget := 350000;
+    Root := Q.Root;
+    NameDict := Q.Key(Root, '/Names');
+    if Q.IsDict(NameDict) then
+    begin
+      if Actions then Q.Remove(NameDict, '/JavaScript');
+      if Attachments then Q.Remove(NameDict, '/EmbeddedFiles');
+    end;
+    if Metadata then Q.Remove(Q.Trailer, '/Info');
+    Visit(Root, 0);
+    Result := Q.Rewrite;
+  finally
+    Seen.Free;
+    Q.Free;
+  end;
+end;
+
+function ComparePdf(Left, Right: TPdfDocument; Raster, Text: Boolean; MaxPagePairs: Integer): TJSONObject;
+var
+  Pages: TJSONArray;
+  Item: TJSONObject;
+  P, N, W, H, X, Changed, Pairs: Integer;
+  LS, RS: TPageSize;
+  A, B: TPixels;
+  Factor: Double;
+  Same, TextSame, VisualSame: Boolean;
+begin
+  if not (Raster or Text) then raise EPdf.Create('Choose text comparison, visual comparison, or both');
+  Left.Require(pcCopy);
+  Right.Require(pcCopy);
+  N := Max(Left.PageCount, Right.PageCount);
+  if (MaxPagePairs < 1) or (MaxPagePairs > 5000) then raise EPdf.Create('Invalid page comparison limit');
+  Pairs := Min(N, MaxPagePairs);
+  Pages := TJSONArray.Create;
+  Result := TJSONObject.Create(['left_pages', Left.PageCount, 'right_pages', Right.PageCount,
+    'complete', Pairs = N, 'pages', Pages]);
+  try
+    for P := 1 to Pairs do
+    begin
+      Item := TJSONObject.Create(['page', P]);
+      Pages.Add(Item);
+      if (P > Left.PageCount) or (P > Right.PageCount) then
+      begin
+        if P > Left.PageCount then Item.Add('status', 'added')
+        else Item.Add('status', 'removed');
+        Continue;
+      end;
+      TextSame := True;
+      VisualSame := True;
+      if Text then
+      begin
+        TextSame := Left.Text(P) = Right.Text(P);
+        Item.Add('text_same', TextSame);
+      end;
+      if Raster then
+      begin
+        LS := Left.PageSize(P);
+        RS := Right.PageSize(P);
+        if (Abs(LS.Width - RS.Width) > 0.01) or (Abs(LS.Height - RS.Height) > 0.01) then
+        begin
+          Item.Add('same_dimensions', False);
+          VisualSame := False;
+        end
+        else
+        begin
+          Factor := Min(1.0, 1100 / Max(LS.Width, LS.Height));
+          W := Max(1, Round(LS.Width * Factor));
+          H := Max(1, Round(LS.Height * Factor));
+          A := Left.Render(P, W, H, 0, Types.Rect(0, 0, W, H));
+          B := Right.Render(P, W, H, 0, Types.Rect(0, 0, W, H));
+          Changed := 0;
+          for X := 0 to W * H - 1 do
+            if (A.BGRA[X * 4] <> B.BGRA[X * 4]) or (A.BGRA[X * 4 + 1] <> B.BGRA[X * 4 + 1]) or
+              (A.BGRA[X * 4 + 2] <> B.BGRA[X * 4 + 2]) then Inc(Changed);
+          VisualSame := Changed = 0;
+          Item.Add('same_dimensions', True);
+          Item.Add('changed_pixels_ratio', Changed / (W * H));
+        end;
+        Item.Add('visual_same', VisualSame);
+      end;
+      Same := TextSame and VisualSame;
+      if Same then Item.Add('status', 'unchanged') else Item.Add('status', 'changed');
+    end;
+  except
+    Result.Free;
+    raise;
+  end;
+end;
+
+end.

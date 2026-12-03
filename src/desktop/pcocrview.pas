@@ -1,0 +1,1005 @@
+unit pcocrview;
+
+{$mode objfpc}{$H+}{$codepage utf8}
+
+interface
+
+uses Classes, SysUtils, Forms, pcbase, pcsession, pccommands, pcocr, pcsettings;
+
+function ReviewScan(Owner: TForm; Commands: TPdfCommands; Settings: TDesktopSettings; Session: TPdfSession; const Pages: TIntArray;
+  const Options: TOcrOptions; Editable: Boolean; out Recognized: TOcrPages; out Destination: string): Boolean;
+function RunOcrFolder(Owner: TForm; const Source, Destination: string;
+  const Options: TOcrOptions): string;
+
+implementation
+
+uses Types, Math, StrUtils, Controls, Graphics, StdCtrls, ExtCtrls, ComCtrls, Dialogs,
+  LCLType, fpjson, pcdocument, pcedits, pcdialogs, pcview;
+
+type
+  TOcrTask = class(TThread)
+  private
+    FData: TBytes;
+    FPassword: UTF8String;
+    FPages: TIntArray;
+    FOptions: TOcrOptions;
+    FHasRegion: Boolean;
+    FRegion: TPdfRect;
+    FCompleted: LongInt;
+  protected
+    procedure Execute; override;
+  public
+    Recognized: TOcrPages;
+    Problem: string;
+    constructor Create(Doc: TPdfDocument; const Pages: TIntArray;
+      const Options: TOcrOptions; HasRegion: Boolean; const Region: TPdfRect);
+    function AbortRequested: Boolean;
+    function Completed: Integer;
+  end;
+
+  TFolderTask = class(TThread)
+  private
+    FSource, FDestination: string;
+    FOptions: TOcrOptions;
+  protected
+    procedure Execute; override;
+  public
+    ResultText, Problem: string;
+    constructor Create(const Source, Destination: string; const Options: TOcrOptions);
+  end;
+
+  TOcrPreview = class(TCustomControl)
+  private
+    FDoc: TPdfDocument;
+    FWords: TOcrWords;
+    FBoxes: array of TRect;
+    FImage: TPixels;
+    FImagePlaced: TRect;
+    FPage, FWord: Integer;
+    FDragging, FSelecting: Boolean;
+    FStart, FEnd: TPoint;
+    FRegion: TPdfRect;
+    FOnWord, FOnRegion: TNotifyEvent;
+    procedure SetWord(Value: Integer);
+  protected
+    procedure Paint; override;
+    procedure MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
+    procedure MouseMove(Shift: TShiftState; X, Y: Integer); override;
+    procedure MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
+  public
+    constructor Create(AOwner: TComponent); override;
+    procedure SetPage(Doc: TPdfDocument; Page: Integer; const Words: TOcrWords);
+    property WordIndex: Integer read FWord write SetWord;
+    property Region: TPdfRect read FRegion;
+    property Selecting: Boolean read FSelecting write FSelecting;
+    property OnWord: TNotifyEvent read FOnWord write FOnWord;
+    property OnRegion: TNotifyEvent read FOnRegion write FOnRegion;
+  end;
+
+  TOcrVerify = class(TForm)
+  private
+    FCommands: TPdfCommands;
+    FSettings: TDesktopSettings;
+    FDictionary: TStringList;
+    FDictionaryKey: string;
+    FSession: TPdfSession;
+    FEditable: Boolean;
+    FDestination: string;
+    FOptions: TOcrOptions;
+    FInitialPages: TIntArray;
+    FTask: TOcrTask;
+    FTimer: TTimer;
+    FPreview: TOcrPreview;
+    FPageList: TComboBox;
+    FWords: TListView;
+    FEdit: TEdit;
+    FStatus: TLabel;
+    FApply, FNext, FRegion, FUpdate, FCancel, FDictionaryButton: TButton;
+    FPages: TOcrPages;
+    FUpdatingRegion: Boolean;
+    FPageIndex, FWordIndex: Integer;
+    FSelectedRegion: TPdfRect;
+    procedure BeginWork(Sender: TObject);
+    procedure Poll(Sender: TObject);
+    procedure FillWords;
+    procedure PickPage(Sender: TObject);
+    procedure PickWord(Sender: TObject; Item: TListItem; Selected: Boolean);
+    procedure PickPreview(Sender: TObject);
+    procedure NextSuspect(Sender: TObject);
+    procedure UpdateWord(Sender: TObject);
+    procedure EditDictionary(Sender: TObject);
+    function IsKnownWord(const Value: string): Boolean;
+    procedure SelectRegion(Sender: TObject);
+    procedure ReadRegion(Sender: TObject);
+    procedure AllowClose(Sender: TObject; var CanClose: Boolean);
+    procedure SetBusy(Value: Boolean);
+    procedure SetStatus(const Value: string);
+    procedure Accept(Sender: TObject);
+    function SaveEditable: Boolean;
+  public
+    constructor CreateVerify(AOwner: TForm; Commands: TPdfCommands; Settings: TDesktopSettings;
+      Session: TPdfSession; const Pages: TIntArray;
+      const Options: TOcrOptions; Editable: Boolean);
+    destructor Destroy; override;
+  end;
+
+  TBatchDialog = class(TForm)
+  private
+    FTask: TFolderTask;
+    FTimer: TTimer;
+    FStatus: TLabel;
+    FClose: TButton;
+    FText: TMemo;
+    procedure Poll(Sender: TObject);
+    procedure AllowClose(Sender: TObject; var CanClose: Boolean);
+  public
+    constructor CreateBatch(AOwner: TForm; const Source, Destination: string; const Options: TOcrOptions);
+    destructor Destroy; override;
+  end;
+
+function CancelOcr(State: Pointer; Words: LongInt): LongBool; cdecl;
+begin
+  Result := TOcrTask(State).AbortRequested;
+end;
+
+constructor TOcrTask.Create(Doc: TPdfDocument; const Pages: TIntArray;
+  const Options: TOcrOptions; HasRegion: Boolean; const Region: TPdfRect);
+begin
+  inherited Create(True);
+  FData := Doc.Bytes;
+  FPassword := Doc.Password;
+  FPages := Pages;
+  FOptions := Options;
+  FHasRegion := HasRegion;
+  FRegion := Region;
+  Start;
+end;
+
+function TOcrTask.AbortRequested: Boolean;
+begin
+  Result := Terminated;
+end;
+
+function TOcrTask.Completed: Integer;
+begin
+  Result := InterlockedCompareExchange(FCompleted, 0, 0);
+end;
+
+procedure TOcrTask.Execute;
+var
+  Doc: TPdfDocument;
+  Engine: TOcrEngine;
+  I, N: Integer;
+begin
+  InitWorker;
+  Doc := nil;
+  Engine := nil;
+  try
+    try
+      Doc := TPdfDocument.Create(FData, FPassword);
+      Doc.Require(pcCopy);
+      Doc.Require(pcModify);
+      Engine := TOcrEngine.Create(FOptions, @CancelOcr, Self);
+      SetLength(Recognized, Length(FPages));
+      N := 0;
+      for I := 0 to High(FPages) do
+      begin
+        if Terminated then Exit;
+        Recognized[I] := Engine.Recognize(Doc, FPages[I], FRegion, FHasRegion);
+        Inc(N, Length(Recognized[I].Words));
+        if N > 400000 then raise EPdf.Create('This OCR review exceeds the word limit');
+        InterlockedIncrement(FCompleted);
+      end;
+    except
+      on E: Exception do Problem := E.Message;
+    end;
+  finally
+    Engine.Free;
+    Doc.Free;
+  end;
+end;
+
+constructor TFolderTask.Create(const Source, Destination: string; const Options: TOcrOptions);
+begin
+  inherited Create(True);
+  FSource := Source;
+  FDestination := Destination;
+  FOptions := Options;
+  Start;
+end;
+
+procedure TFolderTask.Execute;
+var
+  Workspace: TPdfWorkspace;
+  Commands: TPdfCommands;
+  Args, Row: TJSONObject;
+  Value: TJSONData;
+  Results: TJSONArray;
+  I: Integer;
+begin
+  InitWorker;
+  Workspace := nil;
+  Commands := nil;
+  Args := nil;
+  Value := nil;
+  try
+    try
+      Workspace := TPdfWorkspace.Create;
+      Commands := TPdfCommands.Create(Workspace);
+      Args := TJSONObject.Create(['folder', FSource, 'out_dir', FDestination,
+        'language', FOptions.Language, 'dpi', FOptions.DPI, 'auto_rotate', FOptions.AutoRotate,
+        'deskew', FOptions.Deskew, 'denoise', FOptions.Denoise, 'binarize', FOptions.Binarize]);
+      Value := Commands.Execute('ocr_recognize_files', Args);
+      Results := TJSONArray(Value);
+      for I := 0 to Results.Count - 1 do
+      begin
+        Row := Results.Objects[I];
+        ResultText := ResultText + Row.Get('file', '') + '  ';
+        if Row.Get('ok', False) then ResultText := ResultText + Row.Get('out', '')
+        else ResultText := ResultText + Row.Get('error', 'OCR failed');
+        ResultText := ResultText + LineEnding;
+      end;
+    except
+      on E: Exception do Problem := E.Message;
+    end;
+  finally
+    Value.Free;
+    Args.Free;
+    Commands.Free;
+    Workspace.Free;
+  end;
+end;
+
+constructor TOcrPreview.Create(AOwner: TComponent);
+begin
+  inherited Create(AOwner);
+  DoubleBuffered := True;
+  AccessibleName := 'Scan and recognized word boxes';
+  AccessibleDescription := 'The word list exposes confidence and supports editing with the keyboard.';
+  FWord := -1;
+end;
+
+procedure TOcrPreview.SetWord(Value: Integer);
+begin
+  if Value = FWord then Exit;
+  FWord := Value;
+  Invalidate;
+end;
+
+procedure TOcrPreview.SetPage(Doc: TPdfDocument; Page: Integer; const Words: TOcrWords);
+var
+  Size: TPageSize;
+  Scale: Double;
+  W, H, I: Integer;
+  A, B: TPoint;
+begin
+  if (Doc <> FDoc) or (FPage <> Page) then
+  begin
+    Size := Doc.PageSize(Page);
+    Scale := Min(1300 / Size.Width, 1500 / Size.Height);
+    W := Max(1, Round(Size.Width * Scale));
+    H := Max(1, Round(Size.Height * Scale));
+    FImage := Doc.Render(Page, W, H, 0, Types.Rect(0, 0, W, H), False);
+  end;
+  FDoc := Doc;
+  FPage := Page;
+  FWords := Words;
+  FWord := -1;
+  SetLength(FBoxes, Length(Words));
+  for I := 0 to High(Words) do
+  begin
+    A := Doc.PageToPixel(Page, FImage.Width, FImage.Height, 0, Words[I].Box.Left, Words[I].Box.Bottom);
+    B := Doc.PageToPixel(Page, FImage.Width, FImage.Height, 0, Words[I].Box.Right, Words[I].Box.Top);
+    FBoxes[I] := Types.Rect(Min(A.X, B.X), Min(A.Y, B.Y), Max(A.X, B.X), Max(A.Y, B.Y));
+  end;
+  Invalidate;
+end;
+
+procedure TOcrPreview.Paint;
+var
+  Bitmap: TBitmap;
+  Scale: Double;
+  W, H, I: Integer;
+  R: TRect;
+begin
+  Canvas.Brush.Color := RGBToColor(220, 229, 238);
+  Canvas.FillRect(ClientRect);
+  if Length(FImage.BGRA) = 0 then Exit;
+  Scale := Max(0.001, Min((ClientWidth - 24) / FImage.Width, (ClientHeight - 24) / FImage.Height));
+  W := Round(FImage.Width * Scale);
+  H := Round(FImage.Height * Scale);
+  FImagePlaced := Types.Rect((ClientWidth - W) div 2, (ClientHeight - H) div 2,
+    (ClientWidth + W) div 2, (ClientHeight + H) div 2);
+  Bitmap := TBitmap.Create;
+  try
+    Bitmap.SetSize(FImage.Width, FImage.Height);
+    DrawPixels(Bitmap.Canvas.Handle, FImage, 0, 0);
+    Canvas.StretchDraw(FImagePlaced, Bitmap);
+  finally
+    Bitmap.Free;
+  end;
+  Canvas.Brush.Style := bsClear;
+  for I := 0 to High(FBoxes) do
+  begin
+    if I = FWord then Canvas.Pen.Color := RGBToColor(17, 79, 191)
+    else if FWords[I].Confidence < 55 then Canvas.Pen.Color := RGBToColor(165, 36, 41)
+    else if FWords[I].Confidence < 80 then Canvas.Pen.Color := RGBToColor(160, 93, 2)
+    else Canvas.Pen.Color := RGBToColor(40, 122, 80);
+    Canvas.Pen.Width := 1 + Ord(I = FWord) * 2;
+    R := FBoxes[I];
+    Canvas.Rectangle(Types.Rect(FImagePlaced.Left + Round(R.Left * Scale),
+      FImagePlaced.Top + Round(R.Top * Scale), FImagePlaced.Left + Round(R.Right * Scale),
+      FImagePlaced.Top + Round(R.Bottom * Scale)));
+  end;
+  if FDragging then
+  begin
+    Canvas.Pen.Color := RGBToColor(17, 79, 191);
+    Canvas.Pen.Width := 2;
+    Canvas.Rectangle(Types.Rect(Min(FStart.X, FEnd.X), Min(FStart.Y, FEnd.Y),
+      Max(FStart.X, FEnd.X), Max(FStart.Y, FEnd.Y)));
+  end;
+  Canvas.Pen.Width := 1;
+  Canvas.Brush.Style := bsSolid;
+end;
+
+procedure TOcrPreview.MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
+var
+  I: Integer;
+  P: TPoint;
+begin
+  inherited MouseDown(Button, Shift, X, Y);
+  if (Button <> mbLeft) or not Types.PtInRect(FImagePlaced, Types.Point(X, Y)) then Exit;
+  if FSelecting then
+  begin
+    FStart := Types.Point(X, Y);
+    FEnd := FStart;
+    FDragging := True;
+    MouseCapture := True;
+    Exit;
+  end;
+  P.X := Round((X - FImagePlaced.Left) * FImage.Width / Max(1, FImagePlaced.Width));
+  P.Y := Round((Y - FImagePlaced.Top) * FImage.Height / Max(1, FImagePlaced.Height));
+  for I := 0 to High(FBoxes) do
+    if Types.PtInRect(FBoxes[I], P) then
+    begin
+      WordIndex := I;
+      if Assigned(FOnWord) then FOnWord(Self);
+      Break;
+    end;
+end;
+
+procedure TOcrPreview.MouseMove(Shift: TShiftState; X, Y: Integer);
+begin
+  inherited MouseMove(Shift, X, Y);
+  if not FDragging then Exit;
+  FEnd := Types.Point(EnsureRange(X, FImagePlaced.Left, FImagePlaced.Right),
+    EnsureRange(Y, FImagePlaced.Top, FImagePlaced.Bottom));
+  Invalidate;
+end;
+
+procedure TOcrPreview.MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
+var
+  X1, Y1, X2, Y2: Double;
+  function Pixel(P: TPoint): TPoint;
+  begin
+    Result.X := Round((P.X - FImagePlaced.Left) * FImage.Width / Max(1, FImagePlaced.Width));
+    Result.Y := Round((P.Y - FImagePlaced.Top) * FImage.Height / Max(1, FImagePlaced.Height));
+  end;
+  procedure Translate(P: TPoint; out XX, YY: Double);
+  begin
+    P := Pixel(P);
+    FDoc.PixelToPage(FPage, FImage.Width, FImage.Height, 0, P.X, P.Y, XX, YY);
+  end;
+begin
+  inherited MouseUp(Button, Shift, X, Y);
+  if not FDragging then Exit;
+  FDragging := False;
+  MouseCapture := False;
+  Invalidate;
+  if (Abs(FStart.X - FEnd.X) < 4) or (Abs(FStart.Y - FEnd.Y) < 4) then Exit;
+  FSelecting := False;
+  Translate(FStart, X1, Y1);
+  Translate(FEnd, X2, Y2);
+  FRegion.Left := Min(X1, X2);
+  FRegion.Bottom := Min(Y1, Y2);
+  FRegion.Right := Max(X1, X2);
+  FRegion.Top := Max(Y1, Y2);
+  if Assigned(FOnRegion) then FOnRegion(Self);
+end;
+
+function AddButton(Owner: TForm; Parent: TWinControl; const LabelText: string;
+  X, Y, Width: Integer; Click: TNotifyEvent): TButton;
+begin
+  Result := TButton.Create(Owner);
+  Result.Parent := Parent;
+  Result.Caption := LabelText;
+  Result.AccessibleName := LabelText;
+  Result.SetBounds(X, Y, Width, 30);
+  Result.OnClick := Click;
+end;
+
+constructor TOcrVerify.CreateVerify(AOwner: TForm; Commands: TPdfCommands; Settings: TDesktopSettings; Session: TPdfSession;
+  const Pages: TIntArray; const Options: TOcrOptions; Editable: Boolean);
+var
+  Header, Bottom, Buttons, Rail, EditPanel: TPanel;
+  LabelText: TLabel;
+  Stored: string;
+begin
+  inherited CreateNew(AOwner);
+  FCommands := Commands;
+  FSettings := Settings;
+  FSession := Session;
+  FEditable := Editable;
+  FInitialPages := Pages;
+  FOptions := Options;
+  FDictionaryKey := 'ocr_dictionary_' + Options.Language;
+  FDictionary := TStringList.Create;
+  FDictionary.Sorted := True;
+  FDictionary.CaseSensitive := True;
+  FDictionary.Duplicates := dupIgnore;
+  Stored := Settings.Data.Get(FDictionaryKey, '');
+  if Length(Stored) <= 64 * 1024 then FDictionary.Text := Stored;
+  FPageIndex := 0;
+  FWordIndex := -1;
+  Caption := 'OCR Verify';
+  Position := poOwnerFormCenter;
+  Width := Min(1070, AOwner.Width);
+  Height := Min(745, AOwner.Height);
+  Constraints.MinWidth := 660;
+  Constraints.MinHeight := 430;
+  Font.Assign(AOwner.Font);
+  Header := TPanel.Create(Self);
+  Header.Parent := Self;
+  Header.Align := alTop;
+  Header.Height := 45;
+  Header.BevelOuter := bvNone;
+  LabelText := TLabel.Create(Self);
+  LabelText.Parent := Header;
+  LabelText.Caption := 'Page';
+  LabelText.SetBounds(12, 14, 35, 24);
+  FPageList := TComboBox.Create(Self);
+  FPageList.Parent := Header;
+  FPageList.SetBounds(53, 8, 130, 28);
+  FPageList.Style := csDropDownList;
+  FPageList.AccessibleName := 'OCR review page';
+  FPageList.OnChange := @PickPage;
+  LabelText.FocusControl := FPageList;
+  FNext := AddButton(Self, Header, 'Next suspect', 195, 7, 106, @NextSuspect);
+  FRegion := AddButton(Self, Header, 'Re-OCR region', 310, 7, 118, @SelectRegion);
+  FDictionaryButton := AddButton(Self, Header, 'Dictionary…', 437, 7, 94, @EditDictionary);
+  LabelText := TLabel.Create(Self);
+  LabelText.Parent := Header;
+  LabelText.Caption := 'Confidence: high ≥80, review 55–79, low <55';
+  LabelText.SetBounds(542, 14, 297, 24);
+
+  Bottom := TPanel.Create(Self);
+  Bottom.Parent := Self;
+  Bottom.Align := alBottom;
+  Bottom.Height := 52;
+  Bottom.BevelOuter := bvNone;
+  FStatus := TLabel.Create(Self);
+  FStatus.Parent := Bottom;
+  FStatus.SetBounds(12, 16, 375, 20);
+  Buttons := TPanel.Create(Self);
+  Buttons.Parent := Bottom;
+  Buttons.Align := alRight;
+  Buttons.Width := 286;
+  Buttons.BevelOuter := bvNone;
+  FCancel := AddButton(Self, Buttons, 'Cancel', 10, 10, 82, nil);
+  FCancel.ModalResult := mrCancel;
+  FCancel.Cancel := True;
+  if Editable then FApply := AddButton(Self, Buttons, 'Save editable PDF…', 104, 10, 166, @Accept)
+  else FApply := AddButton(Self, Buttons, 'Apply searchable text', 104, 10, 166, @Accept);
+
+  Rail := TPanel.Create(Self);
+  Rail.Parent := Self;
+  Rail.Align := alRight;
+  Rail.Width := 330;
+  Rail.BevelOuter := bvNone;
+  EditPanel := TPanel.Create(Self);
+  EditPanel.Parent := Rail;
+  EditPanel.Align := alBottom;
+  EditPanel.Height := 79;
+  EditPanel.BevelOuter := bvNone;
+  LabelText := TLabel.Create(Self);
+  LabelText.Parent := EditPanel;
+  LabelText.Caption := 'Selected word';
+  LabelText.SetBounds(8, 10, 240, 22);
+  FEdit := TEdit.Create(Self);
+  FEdit.Parent := EditPanel;
+  FEdit.SetBounds(8, 31, 211, 29);
+  FEdit.AccessibleName := 'Selected word correction';
+  LabelText.FocusControl := FEdit;
+  FUpdate := AddButton(Self, EditPanel, 'Update word', 226, 30, 95, @UpdateWord);
+  FWords := TListView.Create(Self);
+  FWords.Parent := Rail;
+  FWords.Align := alClient;
+  FWords.ReadOnly := True;
+  FWords.RowSelect := True;
+  FWords.HideSelection := False;
+  FWords.AccessibleName := 'Recognized words and confidence';
+  FWords.ViewStyle := vsReport;
+  FWords.OnSelectItem := @PickWord;
+  with FWords.Columns.Add do begin Caption := 'Word'; Width := 211; end;
+  with FWords.Columns.Add do begin Caption := 'Confidence'; Width := 104; end;
+
+  FPreview := TOcrPreview.Create(Self);
+  FPreview.Parent := Self;
+  FPreview.Align := alClient;
+  FPreview.OnWord := @PickPreview;
+  FPreview.OnRegion := @ReadRegion;
+  FTimer := TTimer.Create(Self);
+  FTimer.Enabled := False;
+  FTimer.Interval := 80;
+  FTimer.OnTimer := @Poll;
+  OnShow := @BeginWork;
+  OnCloseQuery := @AllowClose;
+end;
+
+destructor TOcrVerify.Destroy;
+begin
+  if FTimer <> nil then FTimer.Enabled := False;
+  if FTask <> nil then
+  begin
+    FTask.Terminate;
+    FTask.WaitFor;
+    FreeAndNil(FTask);
+  end;
+  FDictionary.Free;
+  inherited Destroy;
+end;
+
+procedure TOcrVerify.BeginWork(Sender: TObject);
+begin
+  OnShow := nil;
+  FTask := TOcrTask.Create(FSession.Doc, FInitialPages, FOptions, False, Default(TPdfRect));
+  SetBusy(True);
+  FTimer.Enabled := True;
+end;
+
+procedure TOcrVerify.SetStatus(const Value: string);
+begin
+  FStatus.Caption := Value;
+  FStatus.AccessibleDescription := Value;
+end;
+
+procedure TOcrVerify.SetBusy(Value: Boolean);
+begin
+  FPageList.Enabled := not Value;
+  FNext.Enabled := not Value and (Length(FPages) > 0);
+  FRegion.Enabled := FNext.Enabled;
+  FWords.Enabled := not Value;
+  FEdit.Enabled := not Value and (FWordIndex >= 0);
+  FUpdate.Enabled := FEdit.Enabled;
+  FDictionaryButton.Enabled := not Value;
+  FApply.Enabled := FNext.Enabled;
+end;
+
+procedure TOcrVerify.Poll(Sender: TObject);
+var
+  P: TOcrPage;
+  W: TOcrWord;
+  RevisedWords: TOcrWords;
+  Region: TPdfRect;
+  X, Y: Double;
+  I, N: Integer;
+begin
+  if FTask = nil then Exit;
+  if not FTask.Finished then
+  begin
+    SetStatus(Format('Recognizing  %d / %d', [FTask.Completed, Length(FTask.FPages)]));
+    Exit;
+  end;
+  FTask.WaitFor;
+  FTimer.Enabled := False;
+  try
+    if FTask.AbortRequested then
+    begin
+      SetStatus('OCR canceled');
+      Exit;
+    end;
+    if FTask.Problem <> '' then
+    begin
+      SetStatus(FTask.Problem);
+      Exit;
+    end;
+    if FUpdatingRegion then
+    begin
+      Region := FSelectedRegion;
+      P := FTask.Recognized[0];
+      if Length(P.Words) = 0 then
+      begin
+        SetStatus('No words found in this region');
+        Exit;
+      end;
+      SetLength(RevisedWords, Length(FPages[FPageIndex].Words) + Length(P.Words));
+      N := 0;
+      for W in FPages[FPageIndex].Words do
+      begin
+        X := (W.Box.Left + W.Box.Right) / 2;
+        Y := (W.Box.Top + W.Box.Bottom) / 2;
+        if (X >= Region.Left) and (X <= Region.Right) and (Y >= Region.Bottom) and (Y <= Region.Top) then
+          Continue;
+        RevisedWords[N] := W;
+        Inc(N);
+      end;
+      for W in P.Words do
+      begin
+        RevisedWords[N] := W;
+        Inc(N);
+      end;
+      SetLength(RevisedWords, N);
+      FPages[FPageIndex].Words := RevisedWords;
+    end
+    else
+    begin
+      FPages := FTask.Recognized;
+      FPageList.Items.BeginUpdate;
+      try
+        FPageList.Clear;
+        for I := 0 to High(FPages) do FPageList.Items.Add(FSession.Doc.PageLabel(FPages[I].Page));
+        FPageList.ItemIndex := 0;
+      finally
+        FPageList.Items.EndUpdate;
+      end;
+    end;
+    FillWords;
+  finally
+    FreeAndNil(FTask);
+    SetBusy(False);
+    FUpdatingRegion := False;
+  end;
+end;
+
+procedure TOcrVerify.FillWords;
+var
+  W: TOcrWord;
+  Item: TListItem;
+  Sum: Double;
+  Suspects, Count: Integer;
+begin
+  FWordIndex := -1;
+  FEdit.Text := '';
+  Sum := 0;
+  Suspects := 0;
+  FWords.Items.BeginUpdate;
+  try
+    FWords.Items.Clear;
+    for W in FPages[FPageIndex].Words do
+    begin
+      Item := FWords.Items.Add;
+      Item.Caption := W.Value;
+      if W.Confidence > 100 then Item.SubItems.Add('Corrected')
+      else if IsKnownWord(W.Value) then Item.SubItems.Add('Dictionary')
+      else Item.SubItems.Add(Format('%.0f%%', [W.Confidence]));
+      if (W.Confidence < 80) and not IsKnownWord(W.Value) then Inc(Suspects);
+      Sum := Sum + Min(100, W.Confidence);
+    end;
+  finally
+    FWords.Items.EndUpdate;
+  end;
+  FPreview.SetPage(FSession.Doc, FPages[FPageIndex].Page, FPages[FPageIndex].Words);
+  Count := Length(FPages[FPageIndex].Words);
+  if Count = 0 then SetStatus('This page has no recognized words')
+  else SetStatus(Format('%d words  |  %.0f%% average  |  %d to review', [Count, Sum / Count, Suspects]));
+end;
+
+procedure TOcrVerify.PickPage(Sender: TObject);
+begin
+  if (FPageList.ItemIndex < 0) or (FPageList.ItemIndex > High(FPages)) then Exit;
+  FPageIndex := FPageList.ItemIndex;
+  FillWords;
+  SetBusy(False);
+end;
+
+procedure TOcrVerify.PickWord(Sender: TObject; Item: TListItem; Selected: Boolean);
+begin
+  if not Selected or (Item = nil) or (Length(FPages) = 0) then Exit;
+  FWordIndex := Item.Index;
+  if FWordIndex > High(FPages[FPageIndex].Words) then Exit;
+  FEdit.Text := FPages[FPageIndex].Words[FWordIndex].Value;
+  FPreview.WordIndex := FWordIndex;
+  if FTask = nil then SetBusy(False);
+end;
+
+procedure TOcrVerify.PickPreview(Sender: TObject);
+begin
+  if (FPreview.WordIndex < 0) or (FPreview.WordIndex >= FWords.Items.Count) then Exit;
+  FWords.Selected := FWords.Items[FPreview.WordIndex];
+  FWords.Selected.MakeVisible(False);
+end;
+
+procedure TOcrVerify.NextSuspect(Sender: TObject);
+var
+  P, K, Start, Count: Integer;
+begin
+  P := FPageIndex;
+  Start := FWordIndex + 1;
+  for Count := 0 to Length(FPages) do
+  begin
+    for K := Start to High(FPages[P].Words) do
+      if (FPages[P].Words[K].Confidence < 80) and not IsKnownWord(FPages[P].Words[K].Value) then
+      begin
+        if P <> FPageIndex then
+        begin
+          FPageList.ItemIndex := P;
+          PickPage(Self);
+        end;
+        FWords.Selected := FWords.Items[K];
+        FWords.Selected.MakeVisible(False);
+        if FEdit.CanFocus then FEdit.SetFocus;
+        Exit;
+      end;
+    P := (P + 1) mod Length(FPages);
+    Start := 0;
+  end;
+  SetStatus('No uncertain words remain outside the dictionary');
+end;
+
+procedure TOcrVerify.UpdateWord(Sender: TObject);
+var
+  K: Integer;
+begin
+  K := FWordIndex;
+  if (K < 0) or (K > High(FPages[FPageIndex].Words)) then Exit;
+  FPages[FPageIndex].Words[K].Value := FEdit.Text;
+  FPages[FPageIndex].Words[K].Confidence := 101;
+  FillWords;
+  FWords.Selected := FWords.Items[K];
+  FWords.Selected.MakeVisible(False);
+end;
+
+function TOcrVerify.IsKnownWord(const Value: string): Boolean;
+begin
+  Result := (FDictionary.Count > 0) and (FDictionary.IndexOf(OcrDictionaryKey(Value)) >= 0);
+end;
+
+procedure TOcrVerify.EditDictionary(Sender: TObject);
+var
+  Candidate: TStringList;
+  Edited, WordText, WordKey, PriorEntry: string;
+  HadEntry: Boolean;
+  I, KeyIndex: Integer;
+begin
+  Edited := FDictionary.Text;
+  if (FWordIndex >= 0) and (Trim(FEdit.Text) <> '') and not IsKnownWord(FEdit.Text) then
+    Edited := Edited + Trim(FEdit.Text) + LineEnding;
+  if not EditLongText(Self, 'OCR dictionary', 'Accepted words for ' + FOptions.Language + ', one per line', Edited) then Exit;
+  if Length(Edited) > 64 * 1024 then
+  begin
+    SetStatus('The OCR dictionary can be up to 64 KiB');
+    Exit;
+  end;
+  Candidate := TStringList.Create;
+  try
+    Candidate.Sorted := True;
+    Candidate.CaseSensitive := True;
+    Candidate.Duplicates := dupIgnore;
+    for WordText in Edited.Split([#13, #10]) do
+    begin
+      WordKey := OcrDictionaryKey(WordText);
+      if WordKey = '' then Continue;
+      if (Length(WordKey) > 512) or (Pos(#0, WordKey) > 0) then
+      begin
+        SetStatus('A dictionary word exceeds its length limit');
+        Exit;
+      end;
+      Candidate.Add(WordKey);
+    end;
+    PriorEntry := FSettings.Data.Get(FDictionaryKey, '');
+    HadEntry := FSettings.Data.Find(FDictionaryKey) <> nil;
+    FSettings.Data.Strings[FDictionaryKey] := Candidate.Text;
+    try
+      FSettings.Save;
+    except
+      on E: Exception do
+      begin
+        if HadEntry then FSettings.Data.Strings[FDictionaryKey] := PriorEntry
+        else FSettings.Data.Delete(FDictionaryKey);
+        SetStatus(E.Message);
+        Exit;
+      end;
+    end;
+    FDictionary.Assign(Candidate);
+    if Length(FPages) > 0 then
+    begin
+      KeyIndex := FWordIndex;
+      FillWords;
+      if (KeyIndex >= 0) and (KeyIndex < FWords.Items.Count) then FWords.Selected := FWords.Items[KeyIndex];
+    end;
+    I := FDictionary.Count;
+    SetStatus(Format('Saved %d accepted dictionary words', [I]));
+  finally
+    Candidate.Free;
+  end;
+end;
+
+procedure TOcrVerify.SelectRegion(Sender: TObject);
+var
+  F: TDialogFields;
+  B: TPdfRect;
+  Mode: string;
+begin
+  if not ChooseValue(Self, 'Re-OCR region', 'Region selection', 'Draw on the page',
+    TStringArray.Create('Draw on the page', 'Enter coordinates', 'Entire page'), False, Mode) then Exit;
+  if Mode = 'Draw on the page' then
+  begin
+    FPreview.Selecting := True;
+    SetStatus('Draw a rectangle over the scan');
+    Exit;
+  end;
+  B := FSession.Doc.PageBounds(FPages[FPageIndex].Page);
+  if Mode = 'Enter coordinates' then
+  begin
+    F := TDialogFields.Create(Field('Left, PDF points', FloatToStr(B.Left)),
+      Field('Bottom, PDF points', FloatToStr(B.Bottom)), Field('Right, PDF points', FloatToStr(B.Right)),
+      Field('Top, PDF points', FloatToStr(B.Top)));
+    if not EditFields(Self, 'OCR region coordinates', F, 'Recognize') then Exit;
+    if not TryStrToFloat(F[0].Value, B.Left) or not TryStrToFloat(F[1].Value, B.Bottom) or
+      not TryStrToFloat(F[2].Value, B.Right) or not TryStrToFloat(F[3].Value, B.Top) or
+      (B.Left >= B.Right) or (B.Bottom >= B.Top) then
+    begin
+      SetStatus('The region coordinates must form a rectangle');
+      Exit;
+    end;
+  end;
+  FSelectedRegion := B;
+  ReadRegion(Self);
+end;
+
+procedure TOcrVerify.ReadRegion(Sender: TObject);
+begin
+  if FTask <> nil then Exit;
+  if Sender = FPreview then FSelectedRegion := FPreview.Region;
+  FUpdatingRegion := True;
+  FTask := TOcrTask.Create(FSession.Doc, TIntArray.Create(FPages[FPageIndex].Page), FOptions,
+    True, FSelectedRegion);
+  SetBusy(True);
+  FTimer.Enabled := True;
+end;
+
+procedure TOcrVerify.AllowClose(Sender: TObject; var CanClose: Boolean);
+begin
+  CanClose := FTask = nil;
+  if not CanClose then
+  begin
+    FTask.Terminate;
+    SetStatus('Canceling OCR…');
+  end;
+end;
+
+procedure TOcrVerify.Accept(Sender: TObject);
+var
+  P: TOcrPage;
+  W: TOcrWord;
+begin
+  for P in FPages do
+    for W in P.Words do
+      if Trim(W.Value) <> '' then
+      begin
+        if not FEditable or SaveEditable then ModalResult := mrOk;
+        Exit;
+      end;
+  SetStatus('Recognize at least one word before applying');
+end;
+
+function TOcrVerify.SaveEditable: Boolean;
+var
+  Dialog: TSaveDialog;
+begin
+  Result := False;
+  Dialog := TSaveDialog.Create(Self);
+  try
+    Dialog.Filter := 'PDF files|*.pdf';
+    Dialog.DefaultExt := 'pdf';
+    Dialog.FileName := ChangeFileExt(FSession.Title, '_ocr.pdf');
+    Dialog.Options := [ofPathMustExist, ofNoChangeDir];
+    if not Dialog.Execute then Exit;
+    try
+      FCommands.ExportEditableOcr(FSession, FPages, Dialog.FileName);
+      FDestination := Dialog.FileName;
+      Result := True;
+    except
+      on E: Exception do MessageDlg('Save editable PDF', E.Message, mtError, [mbOK], 0);
+    end;
+  finally
+    Dialog.Free;
+  end;
+end;
+
+function ReviewScan(Owner: TForm; Commands: TPdfCommands; Settings: TDesktopSettings; Session: TPdfSession; const Pages: TIntArray;
+  const Options: TOcrOptions; Editable: Boolean; out Recognized: TOcrPages; out Destination: string): Boolean;
+var
+  Form: TOcrVerify;
+begin
+  if Length(Pages) > 1000 then raise EPdf.Create('OCR Verify supports at most 1000 pages per job');
+  Recognized := nil;
+  Destination := '';
+  Form := TOcrVerify.CreateVerify(Owner, Commands, Settings, Session, Pages, Options, Editable);
+  try
+    Result := Form.ShowModal = mrOk;
+    if Result then
+    begin
+      Recognized := Form.FPages;
+      Destination := Form.FDestination;
+    end;
+  finally
+    Form.Free;
+  end;
+end;
+
+constructor TBatchDialog.CreateBatch(AOwner: TForm; const Source, Destination: string;
+  const Options: TOcrOptions);
+begin
+  inherited CreateNew(AOwner);
+  Caption := 'Recognize a folder of PDFs';
+  Position := poOwnerFormCenter;
+  BorderStyle := bsDialog;
+  ClientWidth := 675;
+  ClientHeight := 370;
+  Font.Assign(AOwner.Font);
+  FStatus := TLabel.Create(Self);
+  FStatus.Parent := Self;
+  FStatus.SetBounds(15, 15, 640, 23);
+  FStatus.Caption := 'Recognizing PDFs…';
+  FText := TMemo.Create(Self);
+  FText.Parent := Self;
+  FText.SetBounds(15, 47, 645, 263);
+  FText.ReadOnly := True;
+  FText.ScrollBars := ssAutoVertical;
+  FText.AccessibleName := 'Batch OCR results';
+  FClose := AddButton(Self, Self, 'Close', 565, 324, 95, nil);
+  FClose.ModalResult := mrOk;
+  FClose.Enabled := False;
+  FTimer := TTimer.Create(Self);
+  FTimer.Interval := 100;
+  FTimer.OnTimer := @Poll;
+  OnCloseQuery := @AllowClose;
+  FTask := TFolderTask.Create(Source, Destination, Options);
+end;
+
+destructor TBatchDialog.Destroy;
+begin
+  if FTimer <> nil then FTimer.Enabled := False;
+  if FTask <> nil then
+  begin
+    FTask.WaitFor;
+    FTask.Free;
+  end;
+  inherited Destroy;
+end;
+
+procedure TBatchDialog.Poll(Sender: TObject);
+begin
+  if not FTask.Finished then Exit;
+  FTask.WaitFor;
+  FTimer.Enabled := False;
+  if FTask.Problem <> '' then FStatus.Caption := FTask.Problem
+  else
+  begin
+    FStatus.Caption := 'Batch finished. Review the result for each file.';
+    FText.Text := FTask.ResultText;
+  end;
+  FClose.Enabled := True;
+end;
+
+procedure TBatchDialog.AllowClose(Sender: TObject; var CanClose: Boolean);
+begin
+  CanClose := FTask.Finished;
+end;
+
+function RunOcrFolder(Owner: TForm; const Source, Destination: string;
+  const Options: TOcrOptions): string;
+var
+  Form: TBatchDialog;
+begin
+  Form := TBatchDialog.CreateBatch(Owner, Source, Destination, Options);
+  try
+    Form.ShowModal;
+    Result := Form.FStatus.Caption;
+  finally
+    Form.Free;
+  end;
+end;
+
+end.

@@ -1,0 +1,38 @@
+# Generated builds, dependencies, and portable user data
+/build/
+/deps/
+/dist/
+data/
+
+# Local tests, fixtures, and test output
+test/
+tests/
+__tests__/
+testdata/
+test-data/
+test-output/
+test-results/
+fixtures/
+test_*
+test-*
+*_test.*
+*_tests.*
+*-test.*
+*-tests.*
+*.test.*
+*.tests.*
+*.pdf
+
+# Local logs, credentials, and compiler output
+*.log
+*.token
+*.pem
+*.p12
+*.pfx
+*.exe
+*.dll
+*.ppu
+*.o
+*.obj
+*.lps
+/src/desktop/pdfcraft_pas.res
