@@ -56,6 +56,8 @@ type
     property Action;
     property Caption;
     property OnClick;
+    property OnDragOver;
+    property OnDragDrop;
   end;
 
   TTabIndexEvent = procedure(Sender: TObject; Index: Integer) of object;

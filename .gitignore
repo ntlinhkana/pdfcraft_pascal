@@ -3,6 +3,10 @@
 /deps/downloads/
 /dist/
 data/
+/*.jpg
+/*.jpeg
+/*.png
+/*.webp
 
 # Local tests, fixtures, and test output
 test/

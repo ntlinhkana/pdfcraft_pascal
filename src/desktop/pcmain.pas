@@ -6,7 +6,8 @@ interface
 
 uses Classes, SysUtils, Types, Controls, Graphics, Forms, StdCtrls, ExtCtrls,
   ComCtrls, Dialogs, Menus, ActnList, LCLType, LMessages, fpjson, pcbase, pcdocument, pcsession,
-  pccommands, pccontrol, pcview, pcgrid, pcdialogs, pcsettings, pcedits, pcchrome, pcbookmarktree, pcreviewpanel, pcfind;
+  pccommands, pccontrol, pcview, pcgrid, pcdialogs, pcsettings, pcedits, pcchrome, pcbookmarktree, pcreviewpanel, pcfind,
+  pctoolbaredit;
 
 type
   TDesktopAction = (daOpen, daNew, daSave, daSaveAs, daClose, daReopen, daReveal,
@@ -30,7 +31,7 @@ type
     daCommentLock, daCommentHistory, daCommentImport, daCommentExport, daCommentExportSelected,
     daCommentAuthor, daFillInitials, daFillText, daFillDate, daFillCheck, daFillCross,
     daFillDot, daFillLine, daFillLock, daFillPreferences, daFillMove, daPrintArea, daPreviousView,
-    daNextView, daEnhanceScan, daScrollSpeed, daA11yAlt, daFindReplace, daShortcuts, daSecurityInfo);
+    daNextView, daEnhanceScan, daScrollSpeed, daA11yAlt, daFindReplace, daShortcuts, daSecurityInfo, daEditToolbar);
   TChromeButtonArray = array of TChromeButton;
   TToolMode = (tmAll, tmRead, tmEdit, tmConvert, tmSign);
   TInspectorSection = (isPages, isBookmarks, isComments, isFields, isLayers, isAttachments);
@@ -85,8 +86,9 @@ type
     FLayoutMenu, FPageMenu, FArtworkMenu, FReviewMenu: TPopupMenu;
     FHeader, FBar, FFindBar, FReplaceBar, FOrganizerBar, FBody, FContentArea, FTools, FInspector: TPanel;
     FStatusBand, FInspectorRail, FInspectorPages, FInspectorHeader, FRailNavigation: TPanel;
-    FReader, FFormBand, FQuickTools, FCommandsTray, FBarSeparator, FHome, FHomeGreeting, FStartCard, FHomeCard,
+    FReader, FFormBand, FCommandsTray, FBarSeparator, FHome, FHomeGreeting, FStartCard, FHomeCard,
       FRecentPanel, FRecentHeader: TPanel;
+    FQuickTools: TQuickToolbar;
     FToolsSplit, FInspectorSplit: TSplitter;
     FPreferredTools, FPreferredInspector: Integer;
     FFindCount, FPageCount, FToolsTitle, FInspectorTitle, FRecentEmpty, FCommentCount: TLabel;
@@ -94,7 +96,7 @@ type
     FTabs: TDocumentStrip;
     FThemeButton, FHomeButton, FPaletteButton, FInfoButton, FSaveButton, FSaveAsButton, FPrintButton: TChromeButton;
     FSecurityButton, FUnlockButton, FNoticeIcon: TChromeButton;
-    FHighlightButton, FSelectButton, FHandButton, FToolsBack: TChromeButton;
+    FHighlightButton, FToolsBack: TChromeButton;
     FFindCaseButton, FFindWordButton, FReplaceOne, FReplaceAll: TChromeButton;
     FHomeCards: array[0..5] of TChromeButton;
     FStartButtons: array[0..3] of TChromeButton;
@@ -144,6 +146,9 @@ type
     procedure FitSidePanels(Sender: TObject);
     procedure RememberPanelWidth(Sender: TObject);
     procedure LayoutNotice(Sender: TObject);
+    procedure LayoutToolbar(Sender: TObject);
+    procedure LoadToolbar;
+    procedure SaveToolbar(Sender: TObject);
     procedure ShowMenu(Sender: TObject);
     procedure ShowShortcuts(Sender: TObject);
     procedure CaptionCommand(Sender: TObject);
@@ -344,7 +349,7 @@ const
     'Place initials…', 'Type form text…', 'Place date', 'Place checkmark', 'Place cross', 'Place dot',
     'Place line', 'Lock Fill & Sign items', 'Fill & Sign settings…', 'Move or resize placed item…', 'Print selected area',
     'Previous view', 'Next view', 'Enhance scanned file…', 'Scroll speed…', 'Add alternate text…', 'Find and replace',
-    'Keyboard shortcuts…', 'Security settings');
+    'Keyboard shortcuts…', 'Security settings', 'Edit toolbar');
 
   HomeTools: array[0..18] of TDesktopAction = (
     daExportText, daTypedSignature, daEditContent, daNew, daCombine, daOrganize,
@@ -408,7 +413,7 @@ const
     'comment.author', 'sign.fill.initials', 'sign.fill.text', 'sign.fill.date', 'sign.fill.check',
     'sign.fill.cross', 'sign.fill.dot', 'sign.fill.line', 'sign.fill.lock', 'sign.fill.preferences', 'sign.fill.move',
     'doc.print-area', 'view.previous_view', 'view.next_view', 'ocr.enhance', 'view.scroll_speed', 'a11y.alt_text',
-    'edit.replace', 'help.shortcuts', 'doc.security-settings');
+    'edit.replace', 'help.shortcuts', 'doc.security-settings', 'ui.edit-toolbar');
   LayoutNames: array[TViewLayout] of string = ('continuous', 'single', 'two-up', 'two-up-continuous',
     'two-up-cover', 'two-up-continuous-cover');
   ScrollSpeedNames: array[TScrollSpeed] of string = ('Slow', 'Normal', 'Fast');
@@ -494,6 +499,7 @@ end;
 function ToolLabel(Action: TDesktopAction; Mode: TToolMode): string; forward;
 function ToolGlyph(Action: TDesktopAction): Word; forward;
 function ToolTone(Action: TDesktopAction; Dark: Boolean): TColor; forward;
+function PaletteSection(CommandAction: TDesktopAction): string; forward;
 
 constructor TMainWindow.Create(TheOwner: TComponent);
 begin
@@ -535,6 +541,7 @@ begin
   FSnapshotVersion := -1;
   BuildActions;
   BuildLayout;
+  LoadToolbar;
   FPreferredTools := ScaleFormTo96(FTools.Width);
   FPreferredInspector := ScaleFormTo96(FInspector.Width);
   FBody.OnResize := @FitSidePanels;
@@ -671,7 +678,7 @@ begin
   Put(Group, [daContinuous, daSingle, daTwoUp, daTwoUpContinuous, daTwoUpCover, daTwoUpContinuousCover,
     daFitPage, daFitWidth, daFitHeight, daZoomIn, daZoomOut,
     daViewRotate, daPrevious, daNext, daPreviousView, daNextView, daRead, daAccessibleText, daFull, daDark,
-    daScrollSpeed, daTools, daInspector]);
+    daScrollSpeed, daTools, daInspector, daEditToolbar]);
   Sub := MakeMenuItem(FMenu, EditGroup, '&Pages');
   Put(Sub, [daOrganize, daRotatePages, daDeletePages, daMoveEarlier, daMoveLater,
     daDuplicatePages, daReversePages, daReplacePages, daInsertBlank, daInsertPdf,
@@ -810,16 +817,6 @@ var
     Button.Height := 28;
   end;
 
-  procedure QuickAction(A: TDesktopAction; Y: Integer; Glyph: Word);
-  begin
-    X := 6;
-    Button := ActionButton(FQuickTools, A, 35, '', Glyph, True);
-    Button.Top := Y;
-    Button.Height := 35;
-    if A = daSelect then FSelectButton := Button;
-    if A = daHand then FHandButton := Button;
-  end;
-
 begin
   DisableAlign;
   try
@@ -877,7 +874,7 @@ begin
       FModeButtons[Mode].Style := cbMode;
       FModeButtons[Mode].Tag := Ord(Mode);
     end;
-    FCommandsTray := AddPanel(Self, FBar, alRight, 368);
+    FCommandsTray := AddPanel(Self, FBar, alNone, 0);
     X := 0;
     FPaletteButton := ActionButton(FCommandsTray, daPalette, 295, 'Find tools and commands', IconSearch);
     FPaletteButton.Style := cbOutline;
@@ -1167,14 +1164,10 @@ begin
     FArtworkMenu := TPopupMenu.Create(Self);
     FViewer.OnError := @ViewerError;
 
-    FQuickTools := AddPanel(Self, FReader, alNone, 47, True);
-    FQuickTools.SetBounds(17, 22, 47, 235);
-    QuickAction(daSelect, 5, IconCursor);
-    QuickAction(daHand, 43, IconHand);
-    QuickAction(daNote, 81, IconComment);
-    QuickAction(daHighlight, 119, IconHighlight);
-    QuickAction(daInk, 157, IconPen);
-    QuickAction(daTypedSignature, 195, IconSignature);
+    FQuickTools := TQuickToolbar.Create(Self);
+    FQuickTools.Parent := FReader;
+    FQuickTools.OnChanged := @SaveToolbar;
+    FReader.OnResize := @LayoutToolbar;
 
     FGrid := TPageGrid.Create(Self);
     FGrid.Parent := FReader;
@@ -1330,12 +1323,12 @@ begin
       Inc(X, B.Width + Gap);
     end;
   FFormBand.Height := Max(Scale96ToForm(72), Y + RowHeight + Gap);
-  if FQuickTools.Visible then FQuickTools.Top := FFormBand.Height + Scale96ToForm(22);
+  LayoutToolbar(Self);
 end;
 
 procedure TMainWindow.ResizeCommands(Sender: TObject);
 var
-  I, X, Tray, SearchWidth, MenuWidth: Integer;
+  I, X, Tray, TrayStart, SearchWidth, MenuWidth: Integer;
   Mode: TToolMode;
   Wide: Boolean;
 begin
@@ -1370,6 +1363,12 @@ begin
     Inc(X, FModeButtons[Mode].Width);
   end;
   Tray := FBar.ClientWidth - X - Scale96ToForm(12);
+  TrayStart := X + Scale96ToForm(12);
+  if Tray >= Scale96ToForm(510) then
+  begin
+    Inc(TrayStart, Scale96ToForm(24));
+    Dec(Tray, Scale96ToForm(24));
+  end;
   FSaveAsButton.Visible := Tray >= Scale96ToForm(300);
   SearchWidth := Tray - Scale96ToForm(130);
   if FSaveAsButton.Visible then Dec(SearchWidth, Scale96ToForm(90));
@@ -1382,7 +1381,8 @@ begin
   else
   begin
     FPaletteButton.Style := cbOutline;
-    SearchWidth := Min(Scale96ToForm(255), SearchWidth);
+    SearchWidth := Min(Canvas.TextWidth(FPaletteButton.Caption) + Canvas.TextWidth(FPaletteButton.ShortcutText) +
+      Scale96ToForm(56), SearchWidth);
   end;
   X := 0;
   FPaletteButton.SetBounds(X, Scale96ToForm(4), SearchWidth, Scale96ToForm(34));
@@ -1396,7 +1396,83 @@ begin
     Inc(X, FSaveAsButton.Width + Scale96ToForm(4));
   end;
   FPrintButton.Left := X;
-  FCommandsTray.Width := X + FPrintButton.Width + Scale96ToForm(8);
+  FCommandsTray.SetBounds(TrayStart, 0, X + FPrintButton.Width, FBar.ClientHeight);
+end;
+
+procedure TMainWindow.LayoutToolbar(Sender: TObject);
+var
+  X, Y: Integer;
+begin
+  if (FQuickTools = nil) or not FQuickTools.Visible then Exit;
+  X := Scale96ToForm(11);
+  Y := Scale96ToForm(10);
+  if FFormBand.Visible then Inc(Y, FFormBand.Height);
+  FQuickTools.PositionAt(X, Y, Max(0, FReader.ClientHeight - Y - Scale96ToForm(6)),
+    FReader.ClientWidth - X);
+end;
+
+procedure TMainWindow.LoadToolbar;
+var
+  Commands: TToolbarCommands;
+  Fixed, Pinned: TIntArray;
+  A: TDesktopAction;
+  Seen: array[TDesktopAction] of Boolean;
+  Entry, Saved: TJSONData;
+  I, Id: Integer;
+begin
+  SetLength(Commands, Ord(High(TDesktopAction)) + 1);
+  for A := Low(TDesktopAction) to High(TDesktopAction) do
+  begin
+    if A = daEditToolbar then Continue;
+    Id := Ord(A);
+    Commands[Id].Action := FActions[A];
+    Commands[Id].Id := ActionIds[A];
+    Commands[Id].LabelText := ActionLabels[A];
+    Commands[Id].Section := PaletteSection(A);
+    if FActions[A].ShortCut <> 0 then Commands[Id].Shortcut := ShortCutToText(FActions[A].ShortCut);
+    Commands[Id].Glyph := ToolGlyph(A);
+  end;
+  Fixed := TIntArray.Create(Ord(daSelect), Ord(daHand), Ord(daCrop), Ord(daNote),
+    Ord(daHighlight), Ord(daInk), Ord(daTypedSignature));
+  Commands[Ord(daNote)].Alternatives := TIntArray.Create(Ord(daNote), Ord(daTextBox));
+  Commands[Ord(daHighlight)].Alternatives := TIntArray.Create(Ord(daHighlight), Ord(daUnderline), Ord(daStrikeout));
+  Commands[Ord(daInk)].Alternatives := TIntArray.Create(Ord(daInk), Ord(daLine), Ord(daSquare), Ord(daCircle));
+  Commands[Ord(daTypedSignature)].Alternatives := TIntArray.Create(Ord(daTypedSignature), Ord(daFillInitials),
+    Ord(daFillText), Ord(daFillDate), Ord(daFillCheck), Ord(daFillCross), Ord(daFillDot), Ord(daFillLine));
+  FillChar(Seen, SizeOf(Seen), 0);
+  for Id in Fixed do Seen[TDesktopAction(Id)] := Length(Commands[Id].Alternatives) = 0;
+  Pinned := nil;
+  Saved := FSettings.Data.Find('toolbar_tools');
+  if (Saved <> nil) and (Saved.JSONType = jtArray) then
+    for I := 0 to Saved.Count - 1 do
+    begin
+      Entry := Saved.Items[I];
+      if Entry.JSONType <> jtString then Continue;
+      for Id := 0 to High(Commands) do
+        if (Commands[Id].Action <> nil) and (Commands[Id].Id = Entry.AsString) then
+        begin
+          if Seen[TDesktopAction(Id)] then Break;
+          Seen[TDesktopAction(Id)] := True;
+          Insert(Id, Pinned, Length(Pinned));
+          Break;
+        end;
+    end;
+  FQuickTools.Initialize(Commands, Fixed, Pinned);
+end;
+
+procedure TMainWindow.SaveToolbar(Sender: TObject);
+var
+  Id: Integer;
+  Tools: TJSONArray;
+begin
+  Tools := TJSONArray.Create;
+  for Id in FQuickTools.Pinned do Tools.Add(ActionIds[TDesktopAction(Id)]);
+  FSettings.Data.Arrays['toolbar_tools'] := Tools;
+  try
+    FSettings.Save;
+  except
+    on E: Exception do ViewerError(Self, E.Message);
+  end;
 end;
 
 procedure TMainWindow.SetTheme;
@@ -1466,7 +1542,7 @@ begin
   if FDark then FThemeButton.Glyph := IconSun else FThemeButton.Glyph := IconMoon;
   SetNativeTheme(FViewer, FDark);
   SetTitleTheme(Self, FDark);
-  TChromeFrame(FQuickTools).UseFrame(FTheme.Workspace, FTheme.Border);
+  FQuickTools.ApplyTheme(FTheme);
   TChromeFrame(FHomeCard).UseFrame(FTheme.Workspace, FTheme.Border);
   TChromeFrame(FStartCard).UseFrame(FTheme.Workspace, FTheme.Border);
   Invalidate;
@@ -1501,13 +1577,13 @@ begin
     FFormBand.Visible := HasDocument and not FOrganizing and not FReading and (FView <> nil) and
       ((FView.FormCount > 0) or FSecurityButton.Visible) and not FView.FormNoticeDismissed;
     FHome.Visible := not HasDocument;
-    FQuickTools.Visible := HasDocument and not FOrganizing and not FReading;
+    FQuickTools.Visible := HasDocument and not FOrganizing and not FReading and not FFull;
     if FQuickTools.Visible then
     begin
-      FQuickTools.Top := Scale96ToForm(22);
-      if FFormBand.Visible then FQuickTools.Top := FQuickTools.Top + FFormBand.Height;
+      LayoutToolbar(Self);
       FQuickTools.BringToFront;
-    end;
+    end
+    else FQuickTools.CloseEditor(nil);
     FHomeButton.Selected := not HasDocument;
     FitSidePanels(Self);
   finally
@@ -1709,7 +1785,7 @@ begin
     daExportText, daExportPng: Result := IconExport;
     daTypedSignature, daFillInitials, daFillText, daFillDate, daFillCheck, daFillCross,
     daFillDot, daFillLine, daFillMove, daFillLock: Result := IconSignature;
-    daFillPreferences: Result := IconSettings;
+    daFillPreferences, daEditToolbar: Result := IconSettings;
     daInk: Result := IconPen;
     daAddText, daEditText, daEditContent, daDecorate: Result := IconEdit;
     daFromImage, daCombine, daSplit, daExtract: Result := IconPages;
@@ -2159,6 +2235,7 @@ begin
   if ChangedDocument then
   begin
     RememberView;
+    FQuickTools.CloseEditor(nil);
     if (FViewer.Mode = 'fill-sign') or (FViewer.Mode = 'print area') then FViewer.Mode := 'select';
     FreeAndNil(FFillDraft);
     FView := NewView;
@@ -2267,6 +2344,7 @@ var
 begin
   S := ActiveSession;
   case CommandAction of
+    daEditToolbar: Exit((S <> nil) and not (FOrganizing or FReading or FFull));
     daOpen, daNew, daShortcuts, daPalette, daTools, daInspector, daRead, daFull, daDark, daCombine,
     daOcrFolder, daFromText, daFromImage, daFromClipboard, daFillPreferences, daScrollSpeed, daQuit:
       Exit(True);
@@ -2344,8 +2422,14 @@ begin
   FActions[daFull].Checked := FFull;
   FPageBox.Enabled := S <> nil;
   FHighlightButton.Selected := (FView <> nil) and FView.HighlightFields;
-  FSelectButton.Selected := FViewer.Mode = 'select';
-  FHandButton.Selected := FViewer.Mode = 'hand';
+  case FViewer.Mode of
+    'select': FQuickTools.SelectTool(Ord(daSelect));
+    'hand': FQuickTools.SelectTool(Ord(daHand));
+    'note': FQuickTools.SelectTool(Ord(daNote));
+    'ink': FQuickTools.SelectTool(Ord(daInk));
+    'edit content': FQuickTools.SelectTool(Ord(daEditContent));
+    else FQuickTools.SelectTool(-1);
+  end;
   for Section := Low(TInspectorSection) to High(TInspectorSection) do
     FInspectorButtons[Section].Selected := FInspectorShown and
       (FInspectorTitle.Caption = SectionLabels[Section]);
@@ -4267,6 +4351,7 @@ begin
     daNext: ViewerNavigate(Self, FViewer.Page + 1);
     daPreviousView: StepViewHistory(False);
     daNextView: StepViewHistory(True);
+    daEditToolbar: FQuickTools.ShowEditor;
     daOrganize:
       begin
         FOrganizing := not FOrganizing;
@@ -4433,6 +4518,12 @@ var
   Binding: TShortCut;
   I: Integer;
 begin
+  if (Key = VK_ESCAPE) and (FQuickTools <> nil) and FQuickTools.Editing then
+  begin
+    Key := 0;
+    FQuickTools.CloseEditor(Self);
+    Exit;
+  end;
   if FBar.Visible and (((Key = VK_F10) and (Shift = [])) or (Shift = [ssAlt])) then
     for I := 0 to High(FMenuButtons) do
       if ((Key = VK_F10) and (I = 0)) or

@@ -20,6 +20,8 @@ Open the desktop command palette with `Ctrl+K`. Use `F4` for the Tools panel, `S
 
 Use **View → Scroll speed** to choose Slow, Normal, or Fast for the mouse wheel and arrow keys. Wheel animation follows the Windows animation setting and the display refresh rate.
 
+Use the gear at the bottom of **Quick tools** to open **Edit Toolbar**. Search for a command and drag it onto the toolbar or select **Pin tool**. Drag pinned commands to reorder them or drop them back in the list to remove them. The move buttons and **Remove tool** work from the keyboard. **Restore Defaults** clears your pins.
+
 Save validates the temporary PDF in a separate process with the MuPDF bridge before replacing the destination. During a longer check, **Cancel save** keeps the previous file and the pending edits. Saving in place reserves the original file against other writers while validation runs.
 
 Open **Combine files** from Home or the command palette. Browse for files from one or more folders or paste a file path. Use **Move earlier** and **Move later** to set their order. **Combine** opens the result in a new tab, where **Save** gives it a filename.
