@@ -411,7 +411,11 @@ static void insert_page(pcmo_doc *doc, pcmo_doc *source, pdf_obj *object, int in
         fz_rethrow(ctx);
 }
 
-enum { VALIDATION_WORKERS = 8, VALIDATION_RANGE = 16 };
+enum {
+    VALIDATION_WORKERS = 16,
+    VALIDATION_BASE_WORKERS = 8,
+    VALIDATION_RANGE = 16
+};
 
 typedef struct pcmo_stream_checks {
     volatile LONG cursor;
@@ -515,6 +519,7 @@ static unsigned __stdcall run_stream_worker(void *argument)
 {
     pcmo_stream_worker *worker = argument;
     pcmo_doc *doc = NULL;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     if (pcmo_open(worker->bytes, worker->length, NULL, &doc, &worker->error) == PCM_OK) {
         check_stream_ranges(doc, worker->checks, &worker->error);
         pcmo_close(doc);
@@ -524,13 +529,14 @@ static unsigned __stdcall run_stream_worker(void *argument)
     return 0;
 }
 
-static int use_stream_workers(pcmo_doc *doc, int len)
+static unsigned stream_worker_ceiling(pcmo_doc *doc, int len)
 {
     fz_context *ctx = doc->ctx;
     if (doc->source_length < PCMO_PARALLEL_MIN_BYTES || doc->pdf->crypt ||
         pdf_has_unsaved_changes(ctx, doc->pdf) || len <= VALIDATION_RANGE + 1)
         return 0;
 
+    unsigned ceiling = VALIDATION_WORKERS;
     /* Keep memory-intensive and parametrized filters on the serial path. */
     for (int i = 1; i < len; ++i) {
         if (!pdf_obj_num_is_stream(ctx, doc->pdf, i))
@@ -546,10 +552,14 @@ static int use_stream_workers(pcmo_doc *doc, int len)
             return 0;
         int w = pdf_dict_get_int(ctx, stream, PDF_NAME(Width));
         int h = pdf_dict_get_int(ctx, stream, PDF_NAME(Height));
-        if (w < 1 || h < 1 || (int64_t)w * h > 16000000)
+        int64_t pixels = (int64_t)w * h;
+        if (w < 1 || h < 1 || pixels > 16000000)
             return 0;
+        /* Keep the existing worker limit for larger JPEG allocations. */
+        if (pixels > 8000000)
+            ceiling = VALIDATION_BASE_WORKERS;
     }
-    return 1;
+    return ceiling;
 }
 
 static int validate_streams(pcmo_doc *doc)
@@ -562,12 +572,19 @@ static int validate_streams(pcmo_doc *doc)
     int children = 0;
 
     /* Each worker owns a context and reads the same immutable source bytes. */
-    if (use_stream_workers(doc, checks.objects)) {
+    unsigned ceiling = stream_worker_ceiling(doc, checks.objects);
+    if (ceiling > 0) {
         SYSTEM_INFO system;
+        MEMORYSTATUSEX memory = { .dwLength = sizeof(memory) };
         GetSystemInfo(&system);
         unsigned limit = system.dwNumberOfProcessors / 2;
+        if (ceiling == VALIDATION_WORKERS && GlobalMemoryStatusEx(&memory) &&
+            memory.ullAvailPhys >= (1ull << 30))
+            limit = system.dwNumberOfProcessors;
+        else
+            ceiling = VALIDATION_BASE_WORKERS;
         unsigned ranges = ((unsigned)checks.objects - 1 + VALIDATION_RANGE - 1) / VALIDATION_RANGE;
-        for (unsigned i = 1; i < VALIDATION_WORKERS && i < limit && i < ranges; ++i) {
+        for (unsigned i = 1; i < ceiling && i < limit && i < ranges; ++i) {
             pcmo_stream_worker *worker = &workers[children];
             worker->bytes = doc->source_bytes;
             worker->length = doc->source_length;
