@@ -35,6 +35,7 @@ type
     function Review(const Tool: string; Args: TJSONObject): TJSONData;
     function Redact(const Tool: string; Args: TJSONObject): TJSONData;
     function Ocr(const Tool: string; Args: TJSONObject): TJSONData;
+    function EnhanceScan(Args: TJSONObject): TJSONData;
     function Content(const Tool: string; Args: TJSONObject): TJSONData;
     function Artwork(const Tool: string; Args: TJSONObject): TJSONData;
     function Structure(const Tool: string; Args: TJSONObject): TJSONData;
@@ -62,7 +63,7 @@ implementation
 uses Math, Types, StrUtils, JSONParser, JSONScanner, Base64, pcpages, pcedits, pccontent, pcraster,
   pcstructure, pcprinting, pcsign, pcforms, pcrevisions, pcgeometry, pcartwork, pcformdata,
   pcredact, pcinitialview, pcoffice, pcfieldedit, pcqpdf, pcqpdfapi, pcannotdata, pcxfa, pcsource,
-  pcredactsearch, pcfillmarks;
+  pcredactsearch, pcfillmarks, pcscanclean;
 
 const
   ToolSpecs: array[0..37] of TToolSpec = (
@@ -169,7 +170,7 @@ const
       Description:'Rebuild the PDF from the covered page pixels. With path writes a new PDF, otherwise replaces the open revision. Choose raster:true explicitly.';
       Arguments:'doc:i path:s raster:b! dpi:i'; ReadOnly:False; Compact:False)
   );
-  OcrSpecs: array[0..2] of TToolSpec = (
+  OcrSpecs: array[0..3] of TToolSpec = (
     (Name:'ocr_languages'; Title:'OCR languages'; Description:'List installed recognition language models.';
       Arguments:''; ReadOnly:True; Compact:False),
     (Name:'ocr_recognize'; Title:'Recognize text'; Description:'Recognize scans, add a searchable text layer, or write a separate editable PDF.';
@@ -178,7 +179,10 @@ const
     (Name:'ocr_recognize_files'; Title:'Recognize a folder of PDFs';
       Description:'Write searchable copies of PDFs in a selected folder and report the result for each file.';
       Arguments:'folder:s! out_dir:s! language:s dpi:i auto_rotate:b deskew:b denoise:b binarize:b';
-      ReadOnly:False; Compact:False)
+      ReadOnly:False; Compact:False),
+    (Name:'page_enhance_scan'; Title:'Enhance scanned file';
+      Description:'Clean the scanned images on selected pages in place while preserving recognized text, comments and links.';
+      Arguments:'doc:i pages:p level:i edge_shadows:b despeckle:b'; ReadOnly:False; Compact:False)
   );
   ContentSpecs: array[0..19] of TToolSpec = (
     (Name:'content_list'; Title:'Page text objects'; Description:'List editable PDF text objects on a page.';
@@ -340,22 +344,92 @@ const
 function ParseJson(const Data: RawByteString): TJSONData;
 var
   Parser: TJSONParser;
-  S: UTF8String;
+  S, Value: UTF8String;
   Ch: Char;
-  Depth: Integer;
-  InString, Escaped: Boolean;
+  Depth, At, Count, First, Used: Integer;
+  HighUnit, LowUnit: Word;
+  Decoded: UnicodeString;
+  InString: Boolean;
+
+  function CodeUnit(Start: Integer): Word;
+  var
+    I: Integer;
+    Digit: AnsiChar;
+  begin
+    if Start > Count - 3 then raise EPdf.Create('Incomplete JSON Unicode escape');
+    Result := 0;
+    for I := Start to Start + 3 do
+    begin
+      Digit := UpCase(Data[I]);
+      Result := Result shl 4;
+      case Digit of
+        '0'..'9': Inc(Result, Ord(Digit) - Ord('0'));
+        'A'..'F': Inc(Result, Ord(Digit) - Ord('A') + 10);
+        else raise EPdf.Create('Invalid JSON Unicode escape');
+      end;
+    end;
+  end;
+
+  procedure CopyUntil(Stop: Integer);
+  var
+    Bytes: Integer;
+  begin
+    Bytes := Stop - First;
+    if Bytes > 0 then Move(Data[First], S[Used + 1], Bytes);
+    Inc(Used, Bytes);
+  end;
+
 begin
   if Length(Data) > MaxProtocolBytes then raise EPdf.Create('JSON exceeds the 4 MiB input limit');
   Depth := 0;
   InString := False;
-  Escaped := False;
-  for Ch in Data do
+  S := '';
+  Used := 0;
+  Count := Length(Data);
+  First := 1;
+  At := 1;
+  while At <= Count do
   begin
+    Ch := Data[At];
     if InString then
     begin
-      if Escaped then Escaped := False
-      else if Ch = '\' then Escaped := True
-      else if Ch = '"' then InString := False;
+      if (Ch = '\') and (At < Count) then
+      begin
+        if Data[At + 1] <> 'u' then Inc(At, 2)
+        else
+        begin
+          HighUnit := CodeUnit(At + 2);
+          if HighUnit <= 127 then Inc(At, 6)
+          else
+          begin
+            // FPC 3.2.2 can truncate adjacent escaped multibyte characters.
+            if S = '' then SetLength(S, Count);
+            CopyUntil(At);
+            Inc(At, 6);
+            if (HighUnit >= $DC00) and (HighUnit <= $DFFF) then
+              raise EPdf.Create('Unexpected low surrogate in JSON Unicode escape');
+            SetLength(Decoded, 1);
+            Decoded[1] := WideChar(HighUnit);
+            if (HighUnit >= $D800) and (HighUnit <= $DBFF) then
+            begin
+              if (At > Count - 5) or (Data[At] <> '\') or (Data[At + 1] <> 'u') then
+                raise EPdf.Create('Missing low surrogate in JSON Unicode escape');
+              LowUnit := CodeUnit(At + 2);
+              if (LowUnit < $DC00) or (LowUnit > $DFFF) then
+                raise EPdf.Create('Invalid low surrogate in JSON Unicode escape');
+              SetLength(Decoded, 2);
+              Decoded[2] := WideChar(LowUnit);
+              Inc(At, 6);
+            end;
+            Value := UTF8Encode(Decoded);
+            Move(Value[1], S[Used + 1], Length(Value));
+            Inc(Used, Length(Value));
+            First := At;
+          end;
+        end;
+        Continue;
+      end;
+      if Ch = '"' then InString := False;
     end
     else
       case Ch of
@@ -371,8 +445,14 @@ begin
             if Depth < 0 then raise EPdf.Create('Unexpected JSON closing delimiter');
           end;
       end;
+    Inc(At);
   end;
-  S := Data;
+  if First = 1 then S := Data
+  else
+  begin
+    CopyUntil(Count + 1);
+    SetLength(S, Used);
+  end;
   if Copy(S, 1, 3) = #$EF#$BB#$BF then Delete(S, 1, 3);
   Parser := TJSONParser.Create(S, [joUTF8, joStrict]);
   try
@@ -2799,6 +2879,53 @@ begin
   end;
 end;
 
+function TPdfCommands.EnhanceScan(Args: TJSONObject): TJSONData;
+var
+  Session: TPdfSession;
+  Report: TScanCleanReport;
+  Options: TScanCleanOptions;
+  Skipped: TScanSkipped;
+  Info: TJSONObject;
+  Rows: TJSONArray;
+  Value: TJSONData;
+  Pages: TIntArray;
+  Data: TBytes;
+
+  function Numbered(const Items: TIntArray): TJSONArray;
+  var
+    Page: Integer;
+  begin
+    Result := TJSONArray.Create;
+    for Page in Items do Result.Add(Page);
+  end;
+
+begin
+  Session := Document(Args);
+  Options.Level := IntArg(Args, 'level', 50, 0, 100);
+  Options.EdgeShadows := Args.Get('edge_shadows', Options.Level > 0);
+  Options.Despeckle := Args.Get('despeckle', Options.Level >= 60);
+  Value := Args.Find('pages');
+  Pages := nil;
+  if Value <> nil then Pages := JobPages(Value, Session.Doc.PageCount);
+  Data := CleanScannedPages(Session.Doc, Pages, Options, FCancelled, Report);
+  if Length(Data) > 0 then Session.Change('Enhance scanned file', Data);
+  Info := SessionSummary(Session);
+  try
+    Info.Add('pages_cleaned', Numbered(Report.Pages));
+    Info.Add('images', Report.Images);
+    Info.Add('not_scanned', Numbered(Report.NotScanned));
+    Rows := TJSONArray.Create;
+    Info.Add('skipped', Rows);
+    for Skipped in Report.Skipped do
+      Rows.Add(TJSONObject.Create(['pages', Numbered(Skipped.Pages), 'name', Skipped.Name,
+        'reason', Skipped.Reason]));
+    Result := Info;
+    Info := nil;
+  finally
+    Info.Free;
+  end;
+end;
+
 function TPdfCommands.RunInternal(const Tool: string; Args: TJSONObject): TJSONData;
 var
   Session: TPdfSession;
@@ -2867,6 +2994,7 @@ begin
       Exit(Review(Tool, Args));
     'ocr_languages', 'ocr_recognize', 'ocr_recognize_files':
       Exit(Ocr(Tool, Args));
+    'page_enhance_scan': Exit(EnhanceScan(Args));
     'doc_print', 'doc_print_preview': Exit(Printing(Tool, Args));
     'bookmark_add', 'bookmark_edit', 'bookmark_delete', 'attachment_add', 'attachment_delete',
     'doc_set_language', 'doc_initial_view', 'doc_sanitize', 'doc_compare', 'accessibility_check',

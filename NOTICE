@@ -1,6 +1,7 @@
-PdfCraft-Pas uses PDFium, qpdf, Tesseract, Leptonica, Tesseract OCR language
-models, Inter fonts, and Lucide icons. See ATTRIBUTION.md for their sources
-and licences. The upstream notices accompany the files under deps/ and
-src/desktop/art/ and are copied into the portable package.
+PdfCraft-Pas uses Artifex Software MuPDF 1.28.7 under AGPL-3.0-or-later.
+The native bridge is built from src/native/ by scripts/build_mupdf.ps1.
+The upstream source URL, hash, and notices are under licenses/mupdf/
+in the portable package. See ATTRIBUTION.md for the sources and licences
+for Tesseract, Leptonica, OCR models, CPython, Pillow, Inter, and Lucide.
 
 This software is based in part on the work of the Independent JPEG Group.

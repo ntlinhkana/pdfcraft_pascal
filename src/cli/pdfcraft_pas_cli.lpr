@@ -258,6 +258,14 @@ var
   I, P, Port: Integer;
 begin
   Tokens := Arguments;
+
+  if (Length(Tokens) = 2) and (Tokens[0] = ValidationWorkerArgument) then
+  begin
+    InitWorker;
+    RunValidationWorker(Tokens[1]);
+    Exit;
+  end;
+
   if (Length(Tokens) = 1) and (Tokens[0] = RenderWorkerArgument) then
   begin
     RunRenderWorker;

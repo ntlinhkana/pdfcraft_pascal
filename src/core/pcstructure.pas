@@ -13,11 +13,12 @@ function RemoveAttachment(Doc: TPdfDocument; const Name: string): TBytes;
 function SetDocumentLanguage(Doc: TPdfDocument; const Language: string): TBytes;
 function AccessibilityChecks(Doc: TPdfDocument): TJSONObject;
 function SanitizePdf(Doc: TPdfDocument; Metadata, Attachments, Actions: Boolean): TBytes;
-function ComparePdf(Left, Right: TPdfDocument; Raster, Text: Boolean; MaxPagePairs: Integer): TJSONObject;
+function ComparePdf(Left, Right: TPdfDocument; Raster, Text: Boolean; MaxPagePairs: Integer;
+  CancelEvent: THandle = 0): TJSONObject;
 
 implementation
 
-uses Classes, Types, Math, FGL, pcpages, pcedits, pcqpdf, pcqpdfapi;
+uses Classes, Types, Windows, Math, FGL, pcpages, pcedits, pcqpdf, pcqpdfapi;
 
 type
   TSeenObjects = specialize TFPGMap<Int64, Boolean>;
@@ -404,15 +405,109 @@ begin
   end;
 end;
 
-function ComparePdf(Left, Right: TPdfDocument; Raster, Text: Boolean; MaxPagePairs: Integer): TJSONObject;
+procedure CheckComparison(CancelEvent: THandle);
+begin
+  if (CancelEvent <> 0) and (WaitForSingleObject(CancelEvent, 0) = WAIT_OBJECT_0) then
+    raise EPdfRenderCancelled.Create('Comparison cancelled');
+end;
+
+function CompareRaster(Doc: TPdfDocument; Page: Integer; CancelEvent: THandle): TPixels;
 var
-  Pages: TJSONArray;
+  Size: TPageSize;
+  Scale: Double;
+begin
+  Result := Default(TPixels);
+  Size := Doc.PageSize(Page);
+  Scale := Min(1.0, 1100 / Max(Size.Width, Size.Height));
+  Result.Width := Max(1, Round(Size.Width * Scale));
+  Result.Height := Max(1, Round(Size.Height * Scale));
+  SetLength(Result.BGRA, Result.Width * Result.Height * 4);
+  Doc.RenderInto(Page, Result.Width, Result.Height, 0, Types.Rect(0, 0, Result.Width, Result.Height),
+    Pointer(Result.BGRA), Length(Result.BGRA), True, False, False, CancelEvent);
+end;
+
+procedure PixelDifferences(const Old, New: TPixels; Doc: TPdfDocument; Page: Integer;
+  Regions: TJSONArray; CancelEvent: THandle; out Changed: Integer);
+const
+  BlockSize = 8;
+  Difference = 24;
+var
+  Dirty: array of Boolean;
+  Pending: TIntArray;
+  X, Y, I, J, CX, CY, DX, DY, Offset, Count, W, H: Integer;
+  MinX, MaxX, MinY, MaxY: Integer;
+  X1, Y1, X2, Y2: Double;
+begin
+  W := (New.Width + BlockSize - 1) div BlockSize;
+  H := (New.Height + BlockSize - 1) div BlockSize;
+  SetLength(Dirty, W * H);
+  SetLength(Pending, Length(Dirty));
+  Changed := 0;
+  for Y := 0 to New.Height - 1 do
+  begin
+    if Y mod 32 = 0 then CheckComparison(CancelEvent);
+    Offset := (Y * Old.Height div New.Height) * Old.Width;
+    for X := 0 to New.Width - 1 do
+    begin
+      I := (Offset + X * Old.Width div New.Width) * 4;
+      J := (Y * New.Width + X) * 4;
+      if (Abs(Integer(Old.BGRA[I]) - New.BGRA[J]) > Difference) or
+        (Abs(Integer(Old.BGRA[I + 1]) - New.BGRA[J + 1]) > Difference) or
+        (Abs(Integer(Old.BGRA[I + 2]) - New.BGRA[J + 2]) > Difference) then
+      begin
+        Dirty[(Y div BlockSize) * W + X div BlockSize] := True;
+        Inc(Changed);
+      end;
+    end;
+  end;
+  for I := 0 to High(Dirty) do
+  begin
+    if not Dirty[I] then Continue;
+    MinX := I mod W;
+    MaxX := MinX;
+    MinY := I div W;
+    MaxY := MinY;
+    Pending[0] := I;
+    Count := 1;
+    Dirty[I] := False;
+    while Count > 0 do
+    begin
+      Dec(Count);
+      J := Pending[Count];
+      CX := J mod W;
+      CY := J div W;
+      MinX := Min(MinX, CX);
+      MaxX := Max(MaxX, CX);
+      MinY := Min(MinY, CY);
+      MaxY := Max(MaxY, CY);
+      for DY := Max(0, CY - 2) to Min(H - 1, CY + 2) do
+        for DX := Max(0, CX - 2) to Min(W - 1, CX + 2) do
+        begin
+          J := DY * W + DX;
+          if Dirty[J] then
+          begin
+            Dirty[J] := False;
+            Pending[Count] := J;
+            Inc(Count);
+          end;
+        end;
+    end;
+    Doc.PixelToPage(Page, New.Width, New.Height, 0, MinX * BlockSize, MinY * BlockSize, X1, Y1);
+    Doc.PixelToPage(Page, New.Width, New.Height, 0, Min(New.Width, (MaxX + 1) * BlockSize),
+      Min(New.Height, (MaxY + 1) * BlockSize), X2, Y2);
+    Regions.Add(TJSONArray.Create([Min(X1, X2), Min(Y1, Y2), Max(X1, X2), Max(Y1, Y2)]));
+  end;
+end;
+
+function ComparePdf(Left, Right: TPdfDocument; Raster, Text: Boolean; MaxPagePairs: Integer;
+  CancelEvent: THandle): TJSONObject;
+var
+  Pages, Regions: TJSONArray;
   Item: TJSONObject;
-  P, N, W, H, X, Changed, Pairs: Integer;
+  P, N, Changed, Pairs: Integer;
   LS, RS: TPageSize;
   A, B: TPixels;
-  Factor: Double;
-  Same, TextSame, VisualSame: Boolean;
+  SameDimensions, Identical, Same, TextSame, VisualSame: Boolean;
 begin
   if not (Raster or Text) then raise EPdf.Create('Choose text comparison, visual comparison, or both');
   Left.Require(pcCopy);
@@ -420,12 +515,14 @@ begin
   N := Max(Left.PageCount, Right.PageCount);
   if (MaxPagePairs < 1) or (MaxPagePairs > 5000) then raise EPdf.Create('Invalid page comparison limit');
   Pairs := Min(N, MaxPagePairs);
+  Identical := BytesEqual(Left.Bytes, Right.Bytes);
   Pages := TJSONArray.Create;
   Result := TJSONObject.Create(['left_pages', Left.PageCount, 'right_pages', Right.PageCount,
     'complete', Pairs = N, 'pages', Pages]);
   try
     for P := 1 to Pairs do
     begin
+      CheckComparison(CancelEvent);
       Item := TJSONObject.Create(['page', P]);
       Pages.Add(Item);
       if (P > Left.PageCount) or (P > Right.PageCount) then
@@ -438,33 +535,28 @@ begin
       VisualSame := True;
       if Text then
       begin
-        TextSame := Left.Text(P) = Right.Text(P);
+        TextSame := Identical or (Left.Text(P) = Right.Text(P));
         Item.Add('text_same', TextSame);
       end;
       if Raster then
       begin
         LS := Left.PageSize(P);
         RS := Right.PageSize(P);
-        if (Abs(LS.Width - RS.Width) > 0.01) or (Abs(LS.Height - RS.Height) > 0.01) then
+        SameDimensions := (Abs(LS.Width - RS.Width) <= 0.01) and (Abs(LS.Height - RS.Height) <= 0.01);
+        Item.Add('same_dimensions', SameDimensions);
+        Regions := TJSONArray.Create;
+        Item.Add('visual_regions', Regions);
+        if not Identical then
         begin
-          Item.Add('same_dimensions', False);
-          VisualSame := False;
+          A := CompareRaster(Left, P, CancelEvent);
+          B := CompareRaster(Right, P, CancelEvent);
+          if not BytesEqual(A.BGRA, B.BGRA) or not SameDimensions then
+            PixelDifferences(A, B, Right, P, Regions, CancelEvent, Changed)
+          else Changed := 0;
+          VisualSame := (Changed = 0) and SameDimensions;
+          Item.Add('changed_pixels_ratio', Changed / (B.Width * B.Height));
         end
-        else
-        begin
-          Factor := Min(1.0, 1100 / Max(LS.Width, LS.Height));
-          W := Max(1, Round(LS.Width * Factor));
-          H := Max(1, Round(LS.Height * Factor));
-          A := Left.Render(P, W, H, 0, Types.Rect(0, 0, W, H));
-          B := Right.Render(P, W, H, 0, Types.Rect(0, 0, W, H));
-          Changed := 0;
-          for X := 0 to W * H - 1 do
-            if (A.BGRA[X * 4] <> B.BGRA[X * 4]) or (A.BGRA[X * 4 + 1] <> B.BGRA[X * 4 + 1]) or
-              (A.BGRA[X * 4 + 2] <> B.BGRA[X * 4 + 2]) then Inc(Changed);
-          VisualSame := Changed = 0;
-          Item.Add('same_dimensions', True);
-          Item.Add('changed_pixels_ratio', Changed / (W * H));
-        end;
+        else Item.Add('changed_pixels_ratio', 0.0);
         Item.Add('visual_same', VisualSame);
       end;
       Same := TextSame and VisualSame;

@@ -85,6 +85,10 @@ type
   end;
 
 procedure VerifyPdf(const Data: TBytes; const Password: UTF8String; Strict: Boolean = True);
+
+procedure RunValidationWorker(const Path: string);
+const ValidationWorkerArgument = '--validate-pdf-worker';
+
 function HasPdfPrefix(const Prefix, Data: TBytes): Boolean;
 
 implementation
@@ -111,20 +115,17 @@ var
 begin
   Job := TProcess.Create(nil);
   try
-    Job.Executable := AppFolder + 'qpdf.exe';
-    if not FileExists(Job.Executable) then
-      raise EPdf.Create('Put qpdf.exe beside PdfCraft-Pas so the PDF can be checked before saving.');
     Job.CurrentDirectory := AppFolder;
     Job.Options := [poNoConsole, poUsePipes, poStderrToOutput];
-    if Password <> '' then
-    begin
-      Job.Parameters.Add('--password-mode=hex-bytes');
-      Job.Parameters.Add('--password-file=-');
-    end;
-    Job.Parameters.Add('--check');
+
+    Job.Executable := AppFolder + 'pdfcraft-pas-cli.exe';
+    if not FileExists(Job.Executable) then
+      raise EPdf.Create('Put pdfcraft-pas-cli.exe beside PdfCraft-Pas so the PDF can be checked before saving.');
+    Job.Parameters.Add(ValidationWorkerArgument);
     Job.Parameters.Add(Path);
+
     Job.Execute;
-    if Password <> '' then
+
     begin
       SetLength(Secret, Length(Password) * 2 + 1);
       for I := 1 to Length(Password) do
@@ -145,7 +146,6 @@ begin
     begin
       if GetTickCount64 >= Deadline then
         raise EPdf.Create('Checking the PDF before saving took too long. Try again.');
-      // qpdf may include password information in its output.
       Count := Min(SizeOf(PipeData), Job.Output.NumBytesAvailable);
       if Count > 0 then Job.Output.Read(PipeData[0], Count)
       else Job.WaitOnExit(20);
@@ -153,7 +153,9 @@ begin
     case Job.ExitStatus of
       0: HasWarnings := False;
       3: HasWarnings := True;
-      else raise EPdf.Create('qpdf could not validate the PDF content. The file was not saved.');
+
+      else raise EPdf.Create('MuPDF could not validate the PDF content. The file was not saved.');
+
     end;
   finally
     if Job.Running then
@@ -162,6 +164,36 @@ begin
       Job.WaitOnExit(1000);
     end;
     Job.Free;
+  end;
+end;
+
+procedure RunValidationWorker(const Path: string);
+var
+  Line: RawByteString;
+  Password: UTF8String;
+  I, HighNibble, LowNibble: Integer;
+  PDF: TQPdf;
+begin
+  if not ReadProtocolLine(Line) or Odd(Length(Line)) or (Length(Line) > 16384) then
+    raise EPdf.Create('Invalid PDF validation request');
+  SetLength(Password, Length(Line) div 2);
+  try
+    for I := 1 to Length(Password) do
+    begin
+      HighNibble := Pos(Line[I * 2 - 1], '0123456789abcdef');
+      LowNibble := Pos(Line[I * 2], '0123456789abcdef');
+      if (HighNibble = 0) or (LowNibble = 0) then raise EPdf.Create('Invalid PDF validation password');
+      Password[I] := AnsiChar((HighNibble - 1) * 16 + LowNibble - 1);
+    end;
+    PDF := TQPdf.Create(ReadBytes(Path), Password);
+    try
+      PDF.VerifyContent;
+    finally
+      PDF.Free;
+    end;
+  finally
+    if Length(Line) > 0 then FillChar(Pointer(Line)^, Length(Line), 0);
+    if Length(Password) > 0 then FillChar(Pointer(Password)^, Length(Password), 0);
   end;
 end;
 

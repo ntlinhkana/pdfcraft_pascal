@@ -602,11 +602,17 @@ begin
     RangeData := Suffix;
     SignatureStart := Pos(#10 + IntToStr(Q.ObjId(Sig)) + ' ' + IntToStr(Q.ObjGen(Sig)) + ' obj'#10, Suffix);
     if SignatureStart = 0 then raise EPdf.Create('Could not locate the new signature object');
-    I := PosEx('/ByteRange [', Suffix, SignatureStart);
+    I := PosEx('/ByteRange', Suffix, SignatureStart);
     if I = 0 then raise EPdf.Create('Could not locate the signature byte range');
-    StartToken := PosEx('/Contents <', Suffix, I);
+    Inc(I, Length('/ByteRange'));
+    while (I <= Length(Suffix)) and (Suffix[I] in [#0, #9, #10, #12, #13, ' ']) do Inc(I);
+    if (I > Length(Suffix)) or (Suffix[I] <> '[') then
+      raise EPdf.Create('Invalid PDF signature byte range');
+    StartToken := PosEx('/Contents', Suffix, I);
     if StartToken = 0 then raise EPdf.Create('Could not locate the signature placeholder');
-    A := BaseSize + StartToken + Length('/Contents ') - 1;
+    Inc(StartToken, Length('/Contents'));
+    while (StartToken <= Length(Suffix)) and (Suffix[StartToken] in [#0, #9, #10, #12, #13, ' ']) do Inc(StartToken);
+    A := BaseSize + StartToken - 1;
     GapEnd := A + SignatureReserve * 2 + 2;
     if (GapEnd > Length(Result)) or (Result[A] <> Ord('<')) or (Result[GapEnd - 1] <> Ord('>')) then
       raise EPdf.Create('Invalid PDF signature placeholder');

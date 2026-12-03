@@ -6,7 +6,7 @@ interface
 
 uses Classes, SysUtils, Types, Controls, Graphics, Forms, StdCtrls, ExtCtrls,
   ComCtrls, Dialogs, Menus, ActnList, LCLType, fpjson, pcbase, pcdocument, pcsession,
-  pccommands, pccontrol, pcview, pcgrid, pcdialogs, pcsettings, pcedits, pcchrome, pcreviewpanel;
+  pccommands, pccontrol, pcview, pcgrid, pcdialogs, pcsettings, pcedits, pcchrome, pcreviewpanel, pcfind;
 
 type
   TDesktopAction = (daOpen, daNew, daSave, daSaveAs, daClose, daReopen, daReveal,
@@ -29,7 +29,8 @@ type
     daFormProperties, daFormDelete, daFormTabOrder, daCommentStatus, daCommentCheck,
     daCommentLock, daCommentHistory, daCommentImport, daCommentExport, daCommentExportSelected,
     daCommentAuthor, daFillInitials, daFillText, daFillDate, daFillCheck, daFillCross,
-    daFillDot, daFillLine, daFillLock, daFillPreferences, daFillMove, daPrintArea, daPreviousView, daNextView);
+    daFillDot, daFillLine, daFillLock, daFillPreferences, daFillMove, daPrintArea, daPreviousView,
+    daNextView, daEnhanceScan);
   TToolMode = (tmAll, tmRead, tmEdit, tmConvert, tmSign);
   TInspectorSection = (isPages, isBookmarks, isComments, isFields, isLayers, isAttachments);
 
@@ -98,6 +99,7 @@ type
     FRecentFiles: TStringList;
     FPageBox, FZoomBox, FFind, FOutlineFind, FCommentFind: TEdit;
     FFindTimer, FUpdateTimer, FAutoSave, FWatchTimer: TTimer;
+    FFindWorker: TPdfFindWorker;
     FMatches: TTextMatches;
     FBookmarks: TBookmarks;
     FFormItems: TFormFields;
@@ -105,9 +107,9 @@ type
     FAttachmentItems: TStringArray;
     FQuery, FClosed, FLastError, FStatusMessage: string;
     FStatusUntil: QWord;
-    FFindAt, FSearchPage, FSnapshotVersion, FPopupIndex: Integer;
-    FSearchFailures: Integer;
+    FFindAt, FSnapshotVersion, FPopupIndex: Integer;
     FFindInputAt, FFindStartedAt, FFindFirstAt: QWord;
+    FFindFollowing: Boolean;
     FInitialized, FChanging, FNeedsInspector, FDark, FOrganizing, FReading, FFull: Boolean;
     FToolsShown, FInspectorShown, FFindShown: Boolean;
     FNormalBounds: TRect;
@@ -222,6 +224,7 @@ type
     procedure AddSelectionMarkup(const Mode: string);
     procedure SaveAttachment(OpenAfter: Boolean);
     procedure RecognizeScan(Folder: Boolean);
+    procedure EnhanceScan;
     procedure EditContent(CommandAction: TDesktopAction);
     procedure EditStructure(CommandAction: TDesktopAction);
     procedure PrintActive(Page: Integer; const Area: TPdfRect);
@@ -267,7 +270,7 @@ implementation
 
 uses Windows, Math, StrUtils, Clipbrd, ShellApi, LCLIntf, Base64, pcpages, pcocr, pcocrview,
   pcprinting, pcextradialogs, pcforms, pcicons, pcgeometry, pcredactview, pcinitialview, pcprintview, pcsource,
-  pcfillmarks, pcfilldialog;
+  pcfillmarks, pcfilldialog, pcscanclean, pcscancleanview;
 
 type
   TArtworkMenuAction = (amMove, amRotate, amRotateAngle, amFlipHorizontal, amFlipVertical,
@@ -304,7 +307,7 @@ const
     'Import comments…', 'Export comments…', 'Export selected comments…', 'Comment author…',
     'Place initials…', 'Type form text…', 'Place date', 'Place checkmark', 'Place cross', 'Place dot',
     'Place line', 'Lock Fill & Sign items', 'Fill & Sign settings…', 'Move or resize placed item…', 'Print selected area',
-    'Previous view', 'Next view');
+    'Previous view', 'Next view', 'Enhance scanned file…');
 
   HomeTools: array[0..18] of TDesktopAction = (
     daExportText, daTypedSignature, daEditContent, daNew, daCombine, daOrganize,
@@ -318,9 +321,9 @@ const
     daEditContent, daChooseArtwork, daEditText, daAddText, daAddImage, daAddLink, daDecorate, daOrganize, daCrop,
     daRotatePages, daDeletePages, daInsertBlank, daInsertPdf, daNote, daHighlight,
     daUnderline, daStrikeout, daLine, daSquare, daCircle, daInk, daTextBox, daLayer, daSanitize);
-  ConvertTools: array[0..11] of TDesktopAction = (
+  ConvertTools: array[0..12] of TDesktopAction = (
     daNew, daFromImage, daFromText, daFromClipboard, daCombine, daExtract,
-    daSplit, daOcr, daOcrFolder, daExportPng, daExportText, daReduce);
+    daSplit, daOcr, daOcrFolder, daEnhanceScan, daExportPng, daExportText, daReduce);
   SignTools: array[0..16] of TDesktopAction = (
     daTypedSignature, daFillInitials, daFillText, daFillDate, daFillCheck, daFillCross, daFillDot, daFillLine,
     daFillMove, daFillLock, daFillPreferences, daSignCertificate, daVerifySignatures, daEditForm,
@@ -367,7 +370,7 @@ const
     'comment.lock', 'comment.history', 'comment.import', 'comment.export', 'comment.export-selected',
     'comment.author', 'sign.fill.initials', 'sign.fill.text', 'sign.fill.date', 'sign.fill.check',
     'sign.fill.cross', 'sign.fill.dot', 'sign.fill.line', 'sign.fill.lock', 'sign.fill.preferences', 'sign.fill.move',
-    'doc.print-area', 'view.previous_view', 'view.next_view');
+    'doc.print-area', 'view.previous_view', 'view.next_view', 'ocr.enhance');
   LayoutNames: array[TViewLayout] of string = ('continuous', 'single', 'two-up', 'two-up-continuous',
     'two-up-cover', 'two-up-continuous-cover');
 
@@ -491,6 +494,7 @@ begin
   if FWatchTimer <> nil then FWatchTimer.Enabled := False;
   if FUpdateTimer <> nil then FUpdateTimer.Enabled := False;
   if FControlTimer <> nil then FControlTimer.Enabled := False;
+  FreeAndNil(FFindWorker);
   FControl.Free;
   FCommentScan.Free;
   FFillDraft.Free;
@@ -581,7 +585,7 @@ begin
     daFormCreate, daFormImport, daFormExport, daLayer,
     daAttachment, daOpenAttachment, daAddAttachment, daDeleteAttachment,
     daLanguage, daA11y, daSanitize, daReduce, daCompare, daExportPng, daExportText]);
-  Put('&Scan', [daOcr, daOcrFolder]);
+  Put('&Scan', [daOcr, daOcrFolder, daEnhanceScan]);
   FTabPopup := TPopupMenu.Create(Self);
   MakeMenuItem(FTabPopup, FTabPopup.Items, 'Close tab').OnClick := @ClosePopup;
   MakeMenuItem(FTabPopup, FTabPopup.Items, '').Action := FActions[daReopen];
@@ -1046,7 +1050,7 @@ begin
 
     FFindTimer := TTimer.Create(Self);
     FFindTimer.Enabled := False;
-    FFindTimer.Interval := 160;
+    FFindTimer.Interval := 15;
     FFindTimer.OnTimer := @FindTick;
     FUpdateTimer := TTimer.Create(Self);
     FUpdateTimer.Interval := 90;
@@ -1393,7 +1397,7 @@ begin
     daFromImage, daCombine, daSplit, daExtract: Result := IconPages;
     daOrganize, daCrop: Result := IconGrid;
     daNote, daTextBox: Result := IconComment;
-    daOcr, daOcrFolder: Result := IconScan;
+    daOcr, daOcrFolder, daEnhanceScan: Result := IconScan;
     daProtect, daUnlock, daSanitize: Result := IconLock;
     daRedactArea, daRedactSearch, daRedactClear, daRedactExport: Result := IconStamp;
     daReduce: Result := IconCompress;
@@ -1426,7 +1430,7 @@ begin
       if Dark then Result := RGBToColor(245, 118, 182) else Result := RGBToColor(203, 32, 128);
     daNew, daReduce, daFromImage:
       if Dark then Result := RGBToColor(250, 119, 119) else Result := RGBToColor(218, 48, 54);
-    daOrganize, daOcr, daOcrFolder:
+    daOrganize, daOcr, daOcrFolder, daEnhanceScan:
       if Dark then Result := RGBToColor(87, 202, 127) else Result := RGBToColor(26, 137, 78);
     daNote, daHighlight, daTextBox:
       if Dark then Result := RGBToColor(255, 175, 78) else Result := RGBToColor(183, 100, 16);
@@ -1497,7 +1501,7 @@ begin
           daExtract, daSplit, daPageLabel, daCrop]);
         daNote: Add([daNote, daHighlight, daUnderline, daStrikeout, daTextBox, daInk, daLine,
           daSquare, daCircle, daReply, daEditComment, daDeleteComment, daFlatten]);
-        daOcr: Add([daOcr, daOcrFolder]);
+        daOcr: Add([daOcr, daOcrFolder, daEnhanceScan]);
         daProtect: Add([daProtect, daUnlock, daUnprotect, daSanitize]);
         daRedactArea: Add([daRedactArea, daRedactSearch, daRedactClear, daRedactExport]);
         daReduce: Add([daReduce, daSanitize]);
@@ -1898,7 +1902,7 @@ begin
     daUnprotect: Result := S.Doc.Access.Encrypted and S.Doc.Access.Owner;
     daOcr: Result := [pcCopy, pcModify] <= S.Doc.Access.Allowed;
     daAddText, daAddImage, daAddLink, daDecorate, daAddAttachment, daDeleteAttachment, daLanguage,
-    daSanitize, daReduce, daEditContent, daChooseArtwork, daFillLock:
+    daSanitize, daReduce, daEditContent, daChooseArtwork, daFillLock, daEnhanceScan:
       Result := pcModify in S.Doc.Access.Allowed;
     daEditText: Result := [pcCopy, pcModify] <= S.Doc.Access.Allowed;
     daFlatten: Result := [pcModify, pcForm, pcComment] <= S.Doc.Access.Allowed;
@@ -2307,6 +2311,7 @@ end;
 
 procedure TMainWindow.PageChanged(Sender: TObject; Page: Integer);
 begin
+  if FFindAt < 0 then FFindFollowing := False;
   if FChanging then Exit;
   if Sender = FThumbs then ViewerNavigate(Sender, Page)
   else if Sender <> FViewer then FViewer.Page := Page;
@@ -2423,6 +2428,9 @@ begin
 end;
 
 procedure TMainWindow.FindChanged(Sender: TObject);
+var
+  Request: TFindRequest;
+  Session: TPdfSession;
 begin
   FFindInputAt := GetTickCount64;
   FFindStartedAt := 0;
@@ -2432,12 +2440,24 @@ begin
   FMatches := nil;
   FViewer.MatchOverlay(FMatches, -1);
   FFindAt := -1;
-  FSearchPage := 1;
-  FSearchFailures := 0;
+  FFindFollowing := True;
   FFindCount.Caption := '';
-  if (FQuery = '') or not FFindShown or (ActiveSession = nil) then Exit;
+  Session := ActiveSession;
+  if (FQuery = '') or not FFindShown or (Session = nil) then
+  begin
+    if FFindWorker <> nil then FFindWorker.Cancel;
+    Exit;
+  end;
   FFindCount.Caption := 'Searching…';
-  FFindTimer.Interval := 160;
+  if FFindWorker = nil then FFindWorker := TPdfFindWorker.Create;
+  Request := Default(TFindRequest);
+  Request.Bytes := Session.Doc.Bytes;
+  Request.Password := Session.Doc.Password;
+  Request.Query := FQuery;
+  Request.FromPage := Max(1, FViewer.Page);
+  Request.MatchCase := FFindCaseButton.Selected;
+  Request.WholeWords := FFindWordButton.Selected;
+  FFindWorker.Submit(Request);
   FFindTimer.Enabled := True;
 end;
 
@@ -2453,58 +2473,46 @@ end;
 
 procedure TMainWindow.FindTick(Sender: TObject);
 var
-  Session: TPdfSession;
-  Batch: TTextMatches;
+  Progress: TFindUpdate;
   Match: TTextMatch;
-  I, M: Integer;
-  Started: QWord;
+  I, At: Integer;
 begin
-  Session := ActiveSession;
-  if Session = nil then
+  if (FFindWorker = nil) or not FFindWorker.Take(Progress) then Exit;
+  FFindStartedAt := Progress.StartedAt;
+  FFindFirstAt := Progress.FirstMatchAt;
+  FFindTimer.Enabled := not Progress.Complete;
+  if Progress.Error <> '' then FLastError := Progress.Error;
+  for Match in Progress.Matches do
   begin
-    FFindTimer.Enabled := False;
-    Exit;
-  end;
-  Started := GetTickCount64;
-  if FFindStartedAt = 0 then FFindStartedAt := Started;
-  repeat
-    try
-      Batch := Session.Doc.SearchPage(FSearchPage, FQuery, 3000 - Length(FMatches),
-        FFindCaseButton.Selected, FFindWordButton.Selected);
-      if (FFindFirstAt = 0) and (Length(Batch) > 0) then FFindFirstAt := GetTickCount64;
-      M := Length(FMatches);
-      SetLength(FMatches, M + Length(Batch));
-      for I := 0 to High(Batch) do FMatches[M + I] := Batch[I];
-    except
-      on E: Exception do
-      begin
-        Inc(FSearchFailures);
-        FLastError := E.Message;
-      end;
-    end;
-    Inc(FSearchPage);
-  until (FSearchPage > Session.Doc.PageCount) or (Length(FMatches) >= 3000)
-    or (GetTickCount64 - Started >= 15);
-  FFindTimer.Enabled := (FSearchPage <= Session.Doc.PageCount) and (Length(FMatches) < 3000);
-  if FFindTimer.Enabled then FFindTimer.Interval := 30;
-  if (FFindAt < 0) and (Length(FMatches) > 0) then
-  begin
-    FFindAt := 0;
-    Match := FMatches[0];
-    try
-      RecordNavigation(Match.Page);
-      FViewer.FocusMatch(Match);
-    except
-      on E: Exception do ViewerError(Self, E.Message);
+    At := Length(FMatches);
+    while (At > 0) and (FMatches[At - 1].Page > Match.Page) do Dec(At);
+    SetLength(FMatches, Length(FMatches) + 1);
+    for I := High(FMatches) downto At + 1 do FMatches[I] := FMatches[I - 1];
+    FMatches[At] := Match;
+    if FFindAt > -1 then
+    begin
+      if At <= FFindAt then Inc(FFindAt);
+    end
+    else
+    begin
+      FFindAt := At;
+      if FFindFollowing then
+        try
+          FViewer.FocusMatch(Match);
+        except
+          on E: Exception do ViewerError(Self, E.Message);
+        end;
     end;
   end;
   FViewer.MatchOverlay(FMatches, FFindAt);
   if FFindAt >= 0 then FFindCount.Caption := Format('%d of %d', [FFindAt + 1, Length(FMatches)])
-  else FFindCount.Caption := 'No matches';
+  else if Progress.Complete then FFindCount.Caption := 'No matches'
+  else FFindCount.Caption := '';
   if FFindTimer.Enabled then FFindCount.Caption := FFindCount.Caption + UTF8String('  ·  Searching…')
-  else if Length(FMatches) >= 3000 then FFindCount.Caption := FFindCount.Caption + UTF8String('  ·  Result limit');
-  if FSearchFailures <> 0 then FFindCount.Caption := FFindCount.Caption +
-    Format('  ·  %d unreadable', [FSearchFailures]);
+  else if Length(FMatches) >= FindResultLimit then
+    FFindCount.Caption := FFindCount.Caption + UTF8String('  ·  Result limit');
+  if Progress.Unreadable <> 0 then FFindCount.Caption := FFindCount.Caption +
+    Format('  ·  %d unreadable', [Progress.Unreadable]);
 end;
 
 procedure TMainWindow.StepMatch(Delta: Integer);
@@ -3840,6 +3848,7 @@ begin
       end;
     daOcr: RecognizeScan(False);
     daOcrFolder: RecognizeScan(True);
+    daEnhanceScan: EnhanceScan;
     daEditContent:
       begin
         FOrganizing := False;

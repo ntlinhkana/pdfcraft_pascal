@@ -4,7 +4,7 @@ PdfCraft-Pas is a native Windows x64 build of PdfCraft using Lazarus and Free Pa
 
 ## Run
 
-Extract the portable archive into a writable folder. Start `pdfcraft-pas.exe` or run `pdfcraft-pas-cli.exe help` in PowerShell. Keep `qpdf.exe`, the DLLs and the `tessdata` directory beside the programs. `portable.txt` keeps preferences and recovery data in the local `data` folder. Without that marker the desktop uses the Windows user data folder. Rendering, PDF editing and OCR run locally.
+Extract the portable archive into a writable folder and start `pdfcraft-pas.exe`. Keep `pdfcraft_mupdf.dll`, the OCR DLLs, `tessdata`, and `scan-runtime` beside the programs. `portable.txt` keeps preferences and recovery data in the local `data` folder. Without that marker the desktop uses the Windows user data folder. Rendering, PDF editing, and OCR run offline.
 
 ~~~powershell
 .\pdfcraft-pas.exe --two-paged .\manual.pdf
@@ -18,11 +18,13 @@ Extract the portable archive into a writable folder. Start `pdfcraft-pas.exe` or
 
 Open the desktop command palette with `Ctrl+K`. Use `F4` for the Tools panel, `Shift+F4` for the Inspector and `Ctrl+G` for the next search match.
 
-Save checks the candidate with the bundled qpdf before replacing the destination. A validation failure keeps the pending edits in the editor.
+Save validates the temporary PDF in a separate process with the MuPDF bridge before replacing the destination. A validation failure keeps the pending edits in the editor.
 
 Open **Combine files** from Home or the command palette. Browse for files from one or more folders or paste a file path. Use **Move earlier** and **Move later** to set their order. **Combine** opens the result in a new tab, where **Save** gives it a filename.
 
-Open **Compare files** with a PDF active and choose a second PDF. The dialog lists changed page pairs and shows both versions side by side. **Report** shows the text and visual comparison results for each page pair.
+Open **Compare files** with a PDF active and choose a second PDF. Select a changed page pair to see both versions and the changed regions. **Report** shows the text and visual results for each page pair.
+
+Use **Scan & OCR → Enhance scanned file** to reduce shadows or speckles in full-page scans without clearing their searchable text, links, or comments. Choose the pages and apply the cleanup. Undo restores the source scans.
 
 **Recognize text** supports Arabic, Chinese (Simplified), English, French, German, Hebrew, Japanese, vertical Japanese, Spanish and Vietnamese. Hold Ctrl when choosing languages for a multilingual scan. In automation, pass a language such as `eng+vie` to `ocr_recognize`.
 
@@ -65,15 +67,15 @@ The MCP server uses standard input and output. The two automation roots must alr
 
 ## Build and verify
 
-Use Windows x64 with Lazarus 4.8 and the bundled Free Pascal 3.2.2 Win64 compiler. Pass `-LazarusDir` if the installation is outside `C:\lazarus`. A checkout includes the pinned PDFium, qpdf and OCR libraries, OCR models and UI fonts under `deps/`.
+Use Windows x64 with Lazarus 4.8, Free Pascal 3.2.2 for Win64, and 7-Zip. Pass `-LazarusDir` if Lazarus is outside `C:\lazarus`. The first build fetches and verifies the pinned MuPDF source, Windows C toolchain, scan worker runtime, and the Microsoft runtime files used by Tesseract. Later builds can use the local caches.
 
 ~~~powershell
 .\scripts\build.ps1 -Zip
 .\scripts\build.ps1 -HeapTrace
 ~~~
 
-The executables use the Microsoft Visual C++ x64 runtime. For a package that carries the runtime beside the executables, run `scripts/fetch_dlls.ps1` before building. It restores the files from the pinned qpdf distribution and verifies the SHA-256 of every download.
+The standalone bridge can be rebuilt with `.\scripts\build_mupdf.ps1`. The script records the exact MuPDF source URL and SHA-256 under `licenses/mupdf`. MuPDF 1.28.7 is used under the AGPL-3.0-or-later option. Keep the matching corresponding source, build scripts, and notices available when conveying a MuPDF-linked build.
 
-The release build writes `dist/` and the archive is `build/pdfcraft-pas-win-x64.zip`. The checked build is in `build/heap-dist/`. Open `src/desktop/pdfcraft_pas.lpi` in Lazarus after building the resources once through the build script. Integration tests and fixtures stay in the local development workspace. Use `-Tests` there to run the core suite.
+The release build writes `dist/` and the archive is `build/pdfcraft-pas-win-x64.zip`. The checked build is in `build/heap-dist/`. Open `src/desktop/pdfcraft_pas.lpi` in Lazarus after building the resources once through the build script. Use `-Tests` inside the workspace with the local tests, original PdfCraft fixtures, and the independent qpdf verifier.
 
 See [PARITY.md](PARITY.md) for the implementation status and [ATTRIBUTION.md](ATTRIBUTION.md) for the dependency sources. The portable package carries notices under `licenses/` and the OCR model licence under `tessdata/`.

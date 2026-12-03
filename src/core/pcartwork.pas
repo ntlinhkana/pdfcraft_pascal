@@ -4,14 +4,25 @@ unit pcartwork;
 
 interface
 
-uses SysUtils, pcbase, pcdocument;
+uses SysUtils, pcbase, pcdocument, pcqpdf, pcqpdfapi;
+
+type
+  TPageArtworkSource = record
+    ObjectRef: TQObj;
+    Name: string;
+    Bounds, UnclippedBounds: TPdfRect;
+    PixelWidth, PixelHeight: Integer;
+    IsForm, Cropped: Boolean;
+  end;
+  TPageArtworkSources = array of TPageArtworkSource;
 
 function EditPageArtwork(Doc: TPdfDocument; Page, Number: Integer; const Edit: TArtworkEdit): TBytes;
 function ArtworkResourceNames(Doc: TPdfDocument; Page, Expected: Integer): TStringArray;
+function PageArtworkSources(Q: TQPdf; Page: TQObj): TPageArtworkSources;
 
 implementation
 
-uses Classes, Math, pcgeometry, pcpdfsyntax, pcqpdf, pcqpdfapi, pccontent;
+uses Classes, Math, pcgeometry, pcpdfsyntax, pccontent;
 
 type
   TPlacement = record
@@ -21,6 +32,7 @@ type
     ObjectRef: TQObj;
     Crop: TPdfRect;
     HasCrop, IsForm: Boolean;
+    Graphics, Marked: Integer;
   end;
   TPlacements = array of TPlacement;
 
@@ -37,6 +49,50 @@ function MatrixIsIdentity(const M: TPdfAffine): Boolean;
 begin
   Result := SameValue(M.A, 1) and SameValue(M.D, 1) and SameValue(M.B, 0) and
     SameValue(M.C, 0) and SameValue(M.E, 0) and SameValue(M.F, 0);
+end;
+
+procedure ReorderArtwork(Q: TQPdf; Page: TQObj; ProgramData: TPdfPageProgram;
+  const Items: TPlacements; Number: Integer; const Action: string);
+var
+  Source, Target: TPlacement;
+  Other, I: Integer;
+  Data, Moved, Between: RawByteString;
+  Contents, Stream: TQObj;
+begin
+  case Action of
+    'bring_to_front': Other := High(Items);
+    'send_to_back': Other := 0;
+    'bring_forward': Other := Number + 1;
+    'send_backward': Other := Number - 1;
+    else raise EPdf.Create('Unsupported artwork stacking action');
+  end;
+  if (Other < 0) or (Other > High(Items)) or (Other = Number) then
+    raise EPdf.Create('The artwork is already at that stacking limit');
+  Source := Items[Number];
+  Target := Items[Other];
+  if (Source.Graphics <> Target.Graphics) or (Source.Marked <> Target.Marked) or
+    not MatrixIsIdentity(Compose(Invert(Source.Matrix), Target.Matrix)) then
+    raise EPdf.Create('These artwork objects use different placement scopes. Reorder artwork in the same scope.');
+  Contents := Q.Key(Page, '/Contents');
+  if Q.IsArray(Contents) then
+    for I := 0 to Q.Count(Contents) - 1 do
+    begin
+      Stream := Q.Item(Contents, I);
+      if Q.IsStream(Stream) and Q.Has(qpdf_oh_get_dict(Q.Handle, Stream), '/PCDecoration') then
+        raise EPdf.Create('Remove the page decorations before reordering artwork across content streams');
+    end;
+  Data := ProgramData.Data;
+  Moved := Copy(Data, Source.First, Source.After - Source.First);
+  if Other < Number then
+  begin
+    Between := Copy(Data, Target.First, Source.First - Target.First);
+    ProgramData.Replace(Target.First, Source.After, ' ' + Moved + ' ' + Between + ' ');
+  end
+  else
+  begin
+    Between := Copy(Data, Source.After, Target.After - Source.After);
+    ProgramData.Replace(Source.First, Target.After, ' ' + Between + ' ' + Moved + ' ');
+  end;
 end;
 
 procedure CheckEditMatrix(const M: TPdfAffine);
@@ -73,6 +129,7 @@ type
     PaintCount, CropIndex: Integer;
     Step: Integer;
     Crop: TPdfRect;
+    Graphics, Marked: Integer;
   end;
 var
   M: TPdfAffine;
@@ -80,12 +137,17 @@ var
   Op: TPdfOperation;
   XObjects, Obj: TQObj;
   Stack: array of TState;
-  Depth, Used, I: Integer;
+  Depth, Used, I, Graphics, Marked, Sequence: Integer;
+  MarkStack: TIntArray;
   Kind: string;
   CustomMark: Boolean;
 begin
   Result := nil;
   SetLength(Stack, 512);
+  MarkStack := nil;
+  Graphics := 0;
+  Marked := 0;
+  Sequence := 0;
   Used := 0;
   Depth := -1;
   M := Identity;
@@ -105,6 +167,8 @@ begin
         Stack[Depth].Local := Identity;
         Stack[Depth].First := Op.First;
         Stack[Depth].CropIndex := -1;
+        Stack[Depth].Graphics := Graphics;
+        Stack[Depth].Marked := Marked;
         Continue;
       end;
       if Op.Name = 'Q' then
@@ -117,6 +181,8 @@ begin
           Result[I].After := Op.After;
           Result[I].Matrix := Stack[Depth].Outer;
           Result[I].BodyMatrix := Stack[Depth].Local;
+          Result[I].Graphics := Stack[Depth].Graphics;
+          Result[I].Marked := Stack[Depth].Marked;
           if Stack[Depth].Step = 9 then
           begin
             Result[I].DrawMatrix := Stack[Depth].DrawMatrix;
@@ -125,10 +191,32 @@ begin
           end;
         end;
         M := Stack[Depth].Outer;
+        Graphics := Stack[Depth].Graphics;
         Dec(Depth);
         Continue;
       end;
       if Op.Name = 'cm' then M := Compose(M, ReadMatrix(Op));
+      if (Op.Name = 'gs') or (Op.Name = 'W') or (Op.Name = 'W*') or
+        (Op.Name = 'g') or (Op.Name = 'rg') or (Op.Name = 'k') or (Op.Name = 'cs') or
+        (Op.Name = 'sc') or (Op.Name = 'scn') then
+      begin
+        Inc(Sequence);
+        Graphics := Sequence;
+      end;
+      if (Op.Name = 'BMC') or (Op.Name = 'BDC') then
+      begin
+        if Length(MarkStack) >= 512 then raise EPdf.Create('Marked content exceeds the editing limit');
+        SetLength(MarkStack, Length(MarkStack) + 1);
+        MarkStack[High(MarkStack)] := Marked;
+        Inc(Sequence);
+        Marked := Sequence;
+      end
+      else if Op.Name = 'EMC' then
+      begin
+        if Length(MarkStack) = 0 then raise EPdf.Create('Page content ends a missing marked section');
+        Marked := MarkStack[High(MarkStack)];
+        SetLength(MarkStack, Length(MarkStack) - 1);
+      end;
       if Depth >= 0 then
         with Stack[Depth] do
         begin
@@ -188,6 +276,8 @@ begin
       Result[Used].Resource := Op.Args[0].Value;
       Result[Used].ObjectRef := Obj;
       Result[Used].IsForm := Kind = '/Form';
+      Result[Used].Graphics := Graphics;
+      Result[Used].Marked := Marked;
       if Depth >= 0 then
       begin
         Inc(Stack[Depth].PaintCount);
@@ -242,6 +332,67 @@ begin
   Result := Q.NumberValue(Obj);
   if IsNan(Result) or IsInfinite(Result) or (Abs(Result) > 100000000) then
     raise EPdf.Create('The grouped artwork has out-of-range geometry');
+end;
+
+function ArtworkSource(Q: TQPdf; const Placement: TPlacement): TPageArtworkSource;
+var
+  Bounds: TPdfRect;
+  M, Local: TPdfAffine;
+  Dict, Box, Matrix: TQObj;
+  W, H: Int64;
+begin
+  Result := Default(TPageArtworkSource);
+  Result.ObjectRef := Placement.ObjectRef;
+  Result.Name := Copy(Placement.Resource, 2);
+  Result.IsForm := Placement.IsForm;
+  Result.Cropped := Placement.HasCrop;
+  Local := Compose(Placement.Matrix, Placement.BodyMatrix);
+  M := Compose(Local, Placement.DrawMatrix);
+  Bounds := Default(TPdfRect);
+  Bounds.Right := 1;
+  Bounds.Top := 1;
+  Dict := qpdf_oh_get_dict(Q.Handle, Placement.ObjectRef);
+  if Placement.IsForm then
+  begin
+    Box := Q.Key(Dict, '/BBox');
+    if Q.Count(Box) <> 4 then Exit;
+    Bounds.Left := ReadArrayNumber(Q, Box, 0);
+    Bounds.Bottom := ReadArrayNumber(Q, Box, 1);
+    Bounds.Right := ReadArrayNumber(Q, Box, 2);
+    Bounds.Top := ReadArrayNumber(Q, Box, 3);
+    Matrix := Q.Key(Dict, '/Matrix');
+    if Q.Count(Matrix) = 6 then
+      M := Compose(M, Affine(ReadArrayNumber(Q, Matrix, 0), ReadArrayNumber(Q, Matrix, 1),
+        ReadArrayNumber(Q, Matrix, 2), ReadArrayNumber(Q, Matrix, 3),
+        ReadArrayNumber(Q, Matrix, 4), ReadArrayNumber(Q, Matrix, 5)));
+  end
+  else
+  begin
+    W := Q.IntegerValue(Q.Key(Dict, '/Width'));
+    H := Q.IntegerValue(Q.Key(Dict, '/Height'));
+    if (W > 0) and (W <= High(Integer)) and (H > 0) and (H <= High(Integer)) then
+    begin
+      Result.PixelWidth := W;
+      Result.PixelHeight := H;
+    end;
+  end;
+  if not HasArea(Bounds) then Exit;
+  Bounds := MapBox(M, Bounds);
+  Result.UnclippedBounds := Bounds;
+  if Placement.HasCrop then Bounds := IntersectBox(Bounds, MapBox(Local, Placement.Crop));
+  Result.Bounds := Bounds;
+end;
+
+function PageArtworkSources(Q: TQPdf; Page: TQObj): TPageArtworkSources;
+var
+  Items: TPlacements;
+  I: Integer;
+begin
+  Items := EnumerateArtwork(Q, Page, Q.PageProgram(Page));
+  Result := nil;
+  SetLength(Result, Length(Items));
+  for I := 0 to High(Items) do
+    Result[I] := ArtworkSource(Q, Items[I]);
 end;
 
 function BoxOperands(const Box: TPdfRect): RawByteString;
@@ -383,39 +534,34 @@ var
   PageObject: TQObj;
   ProgramData: TPdfPageProgram;
   Items: TPlacements;
-  View: TArtworkList;
   P: TPlacement;
   M, Local, Delta: TPdfAffine;
   Bounds, Crop: TPdfRect;
   SX, SY: Double;
   Draw, Replacement, Prefix: RawByteString;
+  Reorder: Boolean;
 begin
   Doc.Require(pcModify);
-  if (Edit.Action <> 'crop') and (Edit.Action <> 'remove_crop') and (Edit.Action <> 'ungroup') and
-    (Edit.Action <> 'move') and (Edit.Action <> 'transform') and (Edit.Action <> 'replace') and
-    (Edit.Action <> 'delete') then Exit(Doc.EditArtwork(Page, Number, Edit));
-  View := Doc.Artwork(Page);
-  if (Number < 1) or (Number > Length(View)) then raise EPdf.Create('That image or grouped figure was not found');
+  Reorder := (Edit.Action = 'bring_to_front') or (Edit.Action = 'send_to_back') or
+    (Edit.Action = 'bring_forward') or (Edit.Action = 'send_backward');
+  if not Reorder and (Edit.Action <> 'crop') and (Edit.Action <> 'remove_crop') and
+    (Edit.Action <> 'ungroup') and (Edit.Action <> 'move') and (Edit.Action <> 'transform') and
+    (Edit.Action <> 'replace') and (Edit.Action <> 'delete') then
+    raise EPdf.Create('Unsupported artwork edit ' + Edit.Action);
   Q := Doc.OpenObjects;
   try
     PageObject := Q.Page(Page);
     ProgramData := TPdfPageProgram.Create(Q, PageObject);
     try
-      try
-        Items := EnumerateArtwork(Q, PageObject, ProgramData.Data);
-      except
-        on E: EPdf do
-        begin
-          if not View[Number - 1].Cropped and ((Edit.Action = 'move') or (Edit.Action = 'transform') or
-            (Edit.Action = 'delete')) then Exit(Doc.EditArtwork(Page, Number, Edit));
-          raise;
-        end;
+      Items := EnumerateArtwork(Q, PageObject, ProgramData.Data);
+      if (Number < 1) or (Number > Length(Items)) then
+        raise EPdf.Create('That image or grouped figure was not found');
+      if Reorder then
+      begin
+        ReorderArtwork(Q, PageObject, ProgramData, Items, Number - 1, Edit.Action);
+        Exit(Q.Edited);
       end;
-      if (Length(Items) <> Length(View)) or (Items[Number - 1].IsForm <> View[Number - 1].IsForm) then
-        raise EPdf.Create('The source artwork order differs from the rendered page');
       P := Items[Number - 1];
-      if View[Number - 1].Cropped and not P.HasCrop then
-        raise EPdf.Create('The artwork crop cannot be isolated safely');
       Draw := Copy(ProgramData.Data, P.DrawFirst, P.DrawAfter - P.DrawFirst);
       Replacement := '';
       case Edit.Action of
@@ -427,7 +573,7 @@ begin
           end;
         else
           begin
-            Bounds := View[Number - 1].Bounds;
+            Bounds := ArtworkSource(Q, P).UnclippedBounds;
             Local := P.BodyMatrix;
             Crop := P.Crop;
             case Edit.Action of

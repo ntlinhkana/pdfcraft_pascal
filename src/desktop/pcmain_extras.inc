@@ -115,6 +115,29 @@ begin
   UpdateStatus(Format('Artwork %d selected. Shift+F10 opens the menu.', [I]));
 end;
 
+procedure TMainWindow.EnhanceScan;
+var
+  Session: TPdfSession;
+  Number, Version: Integer;
+  Data: TBytes;
+  Report: TScanCleanReport;
+begin
+  Session := ActiveSession;
+  if Session = nil then Exit;
+  Number := Session.Number;
+  Version := Session.Version;
+  if not RunScanCleanDialog(Self, FTheme, FDark, Session.Doc, FViewer.Page, Data, Report) then Exit;
+  Session := FWorkspace.Find(IntToStr(Number));
+  if Session.Version <> Version then
+    raise EPdf.Create('The PDF changed during scan cleanup. Start the enhancement again.');
+  if Length(Data) > 0 then
+  begin
+    Session.Change('Enhance scanned file', Data);
+    SyncView;
+  end;
+  UpdateStatus(ScanCleanSummary(Report));
+end;
+
 procedure TMainWindow.ViewerEditText(Sender: TObject; Page, Number: Integer);
 var
   Item: TTextObject;

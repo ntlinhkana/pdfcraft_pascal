@@ -21,6 +21,7 @@ type
     destructor Destroy; override;
     procedure Check(const Operation: string; Status: Integer = 0; Strict: Boolean = False);
     procedure Verify(Strict: Boolean = True);
+    procedure VerifyContent;
     function ReadWarnings: TStringArray;
     procedure BeginWrite;
     function EndWrite: TBytes;
@@ -82,8 +83,7 @@ procedure TQPdf.Initialize;
 begin
   LoadQpdf;
   FHandle := qpdf_init();
-  if FHandle = nil then raise EPdf.Create('qpdf initialization failed');
-  qpdf_set_suppress_warnings(FHandle, 1);
+  if FHandle = nil then raise EPdf.Create('PDF object store initialization failed');
 end;
 
 constructor TQPdf.Create(const Data: TBytes; const Password: UTF8String);
@@ -115,15 +115,7 @@ var
   Problem: Pointer;
   Detail: string;
 begin
-  if ((Status and 2) <> 0) or (qpdf_has_error(FHandle) <> 0) then
-  begin
-    Problem := qpdf_get_error(FHandle);
-    if Problem = nil then raise EPdf.Create(Operation + ' failed');
-    if qpdf_get_error_code(FHandle, Problem) = 4 then
-      raise EPdfPassword.Create('The PDF requires a correct user or owner password');
-    Detail := string(qpdf_get_error_full_text(FHandle, Problem));
-    raise EPdf.Create(Operation + ' failed. ' + Detail);
-  end;
+  if Status <> 0 then raise EPdf.Create(Operation + ' failed');
   if Strict and (qpdf_more_warnings(FHandle) <> 0) then
   begin
     Problem := qpdf_next_warning(FHandle);
@@ -136,6 +128,13 @@ end;
 procedure TQPdf.Verify(Strict: Boolean);
 begin
   Check('PDF validation', qpdf_check_pdf(FHandle), Strict);
+end;
+
+procedure TQPdf.VerifyContent;
+begin
+
+  ValidatePdfContent(FHandle);
+
 end;
 
 function TQPdf.ReadWarnings: TStringArray;
@@ -357,140 +356,100 @@ begin
   Result := True;
 end;
 
-function CollectJson(Buffer: Pointer; Size: SizeUInt; State: Pointer): LongInt; cdecl;
-var
-  Stream: TMemoryStream;
-begin
-  Result := 1;
-  Stream := TMemoryStream(State);
-  if (Size > 32 * 1024 * 1024) or (Stream.Size + Size > 32 * 1024 * 1024) then Exit;
-  try
-    if Size > 0 then Stream.WriteBuffer(Buffer^, Size);
-    Result := 0;
-  except
-    Result := 1;
-  end;
-end;
-
-function ObjectIndex(Q: TQPdf): TJSONObject;
-var
-  Stream: TMemoryStream;
-  Bytes: UTF8String;
-  Value: TJSONData;
-  Objects: TJSONArray;
-  UnusedPrefix: AnsiChar;
-begin
-  Result := nil;
-  Stream := TMemoryStream.Create;
-  try
-    UnusedPrefix := #0;
-    if (qpdf_write_json(Q.Handle, 2, @CollectJson, Stream, 0, 0, @UnusedPrefix, nil) and 2) <> 0 then Exit;
-    if (Stream.Size < 1) or (Stream.Size > 32 * 1024 * 1024) then Exit;
-    SetString(Bytes, PAnsiChar(Stream.Memory), Stream.Size);
-    Value := GetJSON(Bytes, True);
-    try
-      if Value.JSONType <> jtObject then Exit;
-      Objects := TJSONObject(Value).Arrays['qpdf'];
-      if (Objects = nil) or (Objects.Count <> 2) or (Objects[1].JSONType <> jtObject) then Exit;
-      Result := TJSONObject(Objects[1].Clone);
-    finally
-      Value.Free;
-    end;
-  finally
-    Stream.Free;
-  end;
-end;
-
 function TQPdf.TryDifference(const BaseBytes: TBytes; out Data: TBytes): Boolean;
 var
-  Base, CheckPdf: TQPdf;
-  Before, After: TJSONObject;
-  Indices: TStringList;
-  Changed: TQObjects;
-  Id, Gen, I, P, N: Integer;
-  Name, Tail: string;
-  Obj, BaseObj: TQObj;
-  RawNow, RawBefore: RawByteString;
+  Base, Candidate: TQPdf;
+  Obj, Before, RootBefore, RootAfter: TQObj;
+  Changes: TQObjects;
+  BaseCount, CurrentCount, I, N, Gen: Integer;
+  CurrentObject, PreviousObject: RawByteString;
 begin
   Result := False;
   Data := nil;
-  if (Length(BaseBytes) = 0) or (Length(BaseBytes) > 128 * 1024 * 1024) then Exit;
+  if Encrypted or (Length(BaseBytes) = 0) or (Length(BaseBytes) > 128 * 1024 * 1024) then Exit;
   Base := nil;
-  Before := nil;
-  After := nil;
-  Indices := nil;
   try
     try
       Base := TQPdf.Create(BaseBytes, FPassword);
-      if (Base.Encrypted <> Encrypted) or (qpdf_is_linearized(Base.Handle) <> 0) then Exit;
-      Before := ObjectIndex(Base);
-      After := ObjectIndex(Self);
-      if (Before = nil) or (After = nil) or (After.Count > 200000) then Exit;
-      if (qpdf_more_warnings(Base.Handle) <> 0) or (qpdf_more_warnings(FHandle) <> 0) then Exit;
-      Indices := TStringList.Create;
-      Indices.Sorted := True;
-      Indices.CaseSensitive := True;
-      for I := 0 to Before.Count - 1 do
-        Indices.AddObject(Before.Names[I], TObject(Before.Items[I]));
-      SetLength(Changed, Min(4096, After.Count));
+      if Base.Encrypted or (qpdf_is_linearized(Base.Handle) <> 0) or
+        (qpdf_more_warnings(Base.Handle) <> 0) or (qpdf_more_warnings(FHandle) <> 0) then Exit;
+      BaseCount := PdfXrefLength(Base.Handle);
+      CurrentCount := PdfXrefLength(FHandle);
+      if (BaseCount > 200000) or (CurrentCount > 200000) then Exit;
+      SetLength(Changes, Min(4096, CurrentCount));
       N := 0;
-      for I := 0 to After.Count - 1 do
+      for I := 1 to CurrentCount - 1 do
       begin
-        Name := After.Names[I];
-        if Copy(Name, 1, 4) <> 'obj:' then Continue;
-        P := Indices.IndexOf(Name);
-        if (P >= 0) and (TJSONData(Indices.Objects[P]).AsJSON = After.Items[I].AsJSON) then
+        Obj := qpdf_get_object_by_id(FHandle, I, -1);
+        if IsNull(Obj) or (NameValue(Key(Obj, '/Type')) = '/XRef') then Continue;
+        Gen := ObjGen(Obj);
+        Before := 0;
+        if I < BaseCount then Before := qpdf_get_object_by_id(Base.Handle, I, Gen);
+        if Before <> 0 then
         begin
-          // Streams in the same in-memory file have immutable data except for new stream handles.
-          if (Pointer(BaseBytes) = Pointer(FBytes)) or
-            (TJSONObject(After.Items[I]).Find('stream') = nil) then Continue;
+          CurrentObject := qpdf_oh_unparse_resolved(FHandle, Obj);
+          PreviousObject := qpdf_oh_unparse_resolved(Base.Handle, Before);
+          if (CurrentObject = PreviousObject) and (IsStream(Obj) = Base.IsStream(Before)) and
+            (not IsStream(Obj) or (RawStream(Obj) = Base.RawStream(Before))) then Continue;
         end;
-        Tail := Copy(Name, 5, MaxInt);
-        if not TryStrToInt(Copy(Tail, 1, Pos(' ', Tail) - 1), Id) then Exit;
-        Tail := Copy(Tail, Pos(' ', Tail) + 1, MaxInt);
-        if not TryStrToInt(Copy(Tail, 1, Pos(' ', Tail) - 1), Gen) then Exit;
-        Obj := qpdf_get_object_by_id(FHandle, Id, Gen);
-        if (P >= 0) and (Pointer(BaseBytes) <> Pointer(FBytes)) and IsStream(Obj) and
-          (TJSONData(Indices.Objects[P]).AsJSON = After.Items[I].AsJSON) then
-        begin
-          BaseObj := qpdf_get_object_by_id(Base.Handle, Id, Gen);
-          RawNow := RawStream(Obj);
-          RawBefore := Base.RawStream(BaseObj);
-          if RawNow = RawBefore then Continue;
-        end;
-        if N >= Length(Changed) then Exit;
-        Changed[N] := Obj;
+        if N >= Length(Changes) then Exit;
+        Changes[N] := Obj;
         Inc(N);
       end;
-      SetLength(Changed, N);
-      if (N = 0) and (Before.Find('trailer').AsJSON = After.Find('trailer').AsJSON) then
+      SetLength(Changes, N);
+      RootBefore := Base.Trailer;
+      RootAfter := Trailer;
+      if (N = 0) and (string(qpdf_oh_unparse_resolved(Base.Handle, RootBefore)) =
+        string(qpdf_oh_unparse_resolved(FHandle, RootAfter))) then
       begin
         Data := BaseBytes;
         Exit(True);
       end;
-      if not AppendTo(Base, Changed, Data) then Exit;
-      CheckPdf := TQPdf.Create(Data, FPassword);
+      if not AppendTo(Base, Changes, Data) then Exit;
+      Candidate := TQPdf.Create(Data, FPassword);
       try
-        CheckPdf.Verify;
-        if CheckPdf.Encrypted <> Encrypted then Exit;
+        Candidate.Verify;
+        if Candidate.PageCount <> PageCount then
+          raise EPdf.Create('An incremental rebase changed the page count');
       finally
-        CheckPdf.Free;
+        Candidate.Free;
       end;
       Result := True;
     except
-      on E: Exception do Data := nil;
+      on E: EPdf do Data := nil;
     end;
   finally
-    Indices.Free;
-    After.Free;
-    Before.Free;
     Base.Free;
   end;
 end;
 
 function TQPdf.Edited: TBytes;
+
+var
+  Size: SizeUInt;
+  Buffer: PByte;
+
 begin
-  if not TryDifference(FBytes, Result) then Result := Rewrite;
+
+  Result := nil;
+  if Length(FBytes) > 0 then
+    try
+      BeginWrite;
+      WriteIncrementalObjects(FHandle);
+      Size := qpdf_get_buffer_length(FHandle);
+      Buffer := qpdf_get_buffer(FHandle);
+      if (Size >= SizeUInt(Length(FBytes))) and (Size <= MaxPdfBytes) and
+        (Buffer <> nil) and CompareMem(Buffer, Pointer(FBytes), Length(FBytes)) then
+      begin
+        SetLength(Result, Size);
+        Move(Buffer^, Result[0], Size);
+        Exit;
+      end;
+    except
+      on E: EPdf do Result := nil;
+    end;
+  Result := Rewrite;
+
 end;
 
 function TQPdf.Root: TQObj;
@@ -723,7 +682,7 @@ end;
 function TQPdf.Foreign(Source: TQPdf; Obj: TQObj): TQObj;
 begin
   if Source = Self then Exit(Obj);
-  Obj := Source.Indirect(Obj);
+
   Result := qpdf_oh_copy_foreign_object(FHandle, Source.Handle, Obj);
   Check('Import PDF object');
 end;

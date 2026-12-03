@@ -22,13 +22,16 @@ type
     FLeft, FRight: TBytes;
     FLeftPass, FRightPass: UTF8String;
     FText, FRaster: Boolean;
+    FCancel: THandle;
   protected
     procedure Execute; override;
   public
     Output: TJSONObject;
     Problem: string;
+    Cancelled: Boolean;
     constructor Create(First, Second: TPdfSession; Text, Raster: Boolean);
     destructor Destroy; override;
+    procedure Cancel;
   end;
 
   TPrintTask = class(TThread)
@@ -61,11 +64,12 @@ type
     FStatus: TLabel;
     FRows: TListBox;
     FRaster, FText: TCheckBox;
-    FReport, FCompare: TButton;
+    FReport, FCompare, FCancelCompare: TButton;
     FTask: TCompareTask;
     FOutput: TJSONObject;
     FTimer: TTimer;
     procedure BeginCompare(Sender: TObject);
+    procedure CancelCompare(Sender: TObject);
     procedure Poll(Sender: TObject);
     procedure PagePicked(Sender: TObject);
     procedure ShowExport(Sender: TObject);
@@ -109,13 +113,26 @@ begin
   FRightPass := Second.Doc.Password;
   FText := Text;
   FRaster := Raster;
+  FCancel := CreateEventW(nil, True, False, nil);
+  if FCancel = 0 then RaiseLastOSError;
   Start;
 end;
 
 destructor TCompareTask.Destroy;
 begin
+  if FCancel <> 0 then
+  begin
+    Cancel;
+    WaitFor;
+    CloseHandle(FCancel);
+  end;
   Output.Free;
   inherited Destroy;
+end;
+
+procedure TCompareTask.Cancel;
+begin
+  SetEvent(FCancel);
 end;
 
 procedure TCompareTask.Execute;
@@ -129,8 +146,9 @@ begin
     try
       Left := TPdfDocument.Create(FLeft, FLeftPass);
       Right := TPdfDocument.Create(FRight, FRightPass);
-      Output := ComparePdf(Left, Right, FRaster, FText, 500);
+      Output := ComparePdf(Left, Right, FRaster, FText, 500, FCancel);
     except
+      on E: EPdfRenderCancelled do Cancelled := True;
       on E: Exception do Problem := E.Message;
     end;
   finally
@@ -305,6 +323,8 @@ begin
   FCompare := Button(Self, Header, 'Compare', 166, 7, 91, @BeginCompare);
   FReport := Button(Self, Header, 'Report…', 266, 7, 93, @ShowExport);
   FReport.Enabled := False;
+  FCancelCompare := Button(Self, Header, 'Cancel comparison', 266, 7, 140, @CancelCompare);
+  FCancelCompare.Visible := False;
   FStatus := TLabel.Create(Self);
   FStatus.Parent := Header;
   FStatus.SetBounds(373, 15, 350, 19);
@@ -367,7 +387,7 @@ begin
   if FTimer <> nil then FTimer.Enabled := False;
   if FTask <> nil then
   begin
-    FTask.WaitFor;
+    FTask.Cancel;
     FTask.Free;
   end;
   FOutput.Free;
@@ -382,6 +402,15 @@ end;
 procedure TCompareForm.CanFinish(Sender: TObject; var CanClose: Boolean);
 begin
   CanClose := FTask = nil;
+  if not CanClose then CancelCompare(Sender);
+end;
+
+procedure TCompareForm.CancelCompare(Sender: TObject);
+begin
+  if FTask = nil then Exit;
+  FTask.Cancel;
+  FCancelCompare.Enabled := False;
+  FStatus.Caption := 'Cancelling…';
 end;
 
 procedure TCompareForm.BeginCompare(Sender: TObject);
@@ -396,13 +425,17 @@ begin
   FStatus.Caption := 'Comparing…';
   FCompare.Enabled := False;
   FReport.Enabled := False;
+  FReport.Visible := False;
+  FCancelCompare.Visible := True;
+  FCancelCompare.Enabled := True;
+  FStatus.Left := FCancelCompare.Left + FCancelCompare.Width + 12;
   FTask := TCompareTask.Create(FLeft, FRight, FText.Checked, FRaster.Checked);
   FTimer.Enabled := True;
 end;
 
 procedure TCompareForm.Poll(Sender: TObject);
 var
-  I, Changes: Integer;
+  I, Changes, FirstChanged: Integer;
   Rows: TJSONArray;
   Item: TJSONObject;
   Entry: string;
@@ -416,11 +449,17 @@ begin
       FStatus.Caption := FTask.Problem;
       Exit;
     end;
+    if FTask.Cancelled then
+    begin
+      FStatus.Caption := 'Comparison cancelled';
+      Exit;
+    end;
     FOutput.Free;
     FOutput := FTask.Output;
     FTask.Output := nil;
     Rows := FOutput.Arrays['pages'];
     Changes := 0;
+    FirstChanged := -1;
     FRows.Items.BeginUpdate;
     try
       FRows.Clear;
@@ -428,27 +467,39 @@ begin
       begin
         Item := Rows.Objects[I];
         Entry := Item.Get('status', '');
-        if Entry <> 'unchanged' then Inc(Changes);
+        if Entry <> 'unchanged' then
+        begin
+          if FirstChanged < 0 then FirstChanged := I;
+          Inc(Changes);
+        end;
         FRows.Items.Add(IntToStr(Item.Get('page', 0)) + '  ' + Entry);
       end;
-      if FRows.Count > 0 then FRows.ItemIndex := 0;
+      if FRows.Count > 0 then FRows.ItemIndex := Max(0, FirstChanged);
     finally
       FRows.Items.EndUpdate;
     end;
     FStatus.Caption := Format('%d of %d page pairs changed', [Changes, Rows.Count]);
     if not FOutput.Get('complete', False) then FStatus.Caption := FStatus.Caption + ' (500-page limit)';
     FReport.Enabled := True;
+    PagePicked(FRows);
   finally
     FreeAndNil(FTask);
     FCompare.Enabled := True;
+    FReport.Visible := True;
+    FReport.Enabled := FOutput <> nil;
+    FCancelCompare.Visible := False;
+    FStatus.Left := FReport.Left + FReport.Width + 14;
   end;
 end;
 
 procedure TCompareForm.PagePicked(Sender: TObject);
 var
-  P: Integer;
+  P, I: Integer;
+  Regions, Coordinates: TJSONArray;
+  Item: TJSONObject;
+  Marks: TTextMatches;
 begin
-  if FRows.ItemIndex < 0 then Exit;
+  if (FRows.ItemIndex < 0) or (FOutput = nil) then Exit;
   P := FRows.ItemIndex + 1;
   if P <= FLeft.Doc.PageCount then
   begin
@@ -460,6 +511,26 @@ begin
   begin
     FRightView.Attach(FRight);
     FRightView.Page := P;
+    Item := FOutput.Arrays['pages'].Objects[FRows.ItemIndex];
+    Regions := Item.Arrays['visual_regions'];
+    Marks := nil;
+    if (Regions <> nil) and (Regions.Count > 0) then
+    begin
+      SetLength(Marks, 1);
+      Marks[0].Page := P;
+      SetLength(Marks[0].Rects, Regions.Count);
+      for I := 0 to Regions.Count - 1 do
+      begin
+        Coordinates := Regions.Arrays[I];
+        Marks[0].Rects[I].Left := Coordinates.Floats[0];
+        Marks[0].Rects[I].Bottom := Coordinates.Floats[1];
+        Marks[0].Rects[I].Right := Coordinates.Floats[2];
+        Marks[0].Rects[I].Top := Coordinates.Floats[3];
+      end;
+      FRightView.FocusMatch(Marks[0]);
+      FRightView.MatchOverlay(Marks, 0);
+    end
+    else FRightView.MatchOverlay(nil, -1);
   end
   else FRightView.Attach(nil);
 end;

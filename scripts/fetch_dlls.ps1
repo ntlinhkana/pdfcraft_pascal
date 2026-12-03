@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param()
+param([switch] $LegacyQa, [switch] $RedistributableOnly)
 
 $ErrorActionPreference = 'Stop'
 $port = Split-Path -Parent $PSScriptRoot
@@ -20,8 +20,21 @@ function Get-PinnedFile([string] $Url, [string] $Name, [string] $Sha256) {
     return $file
 }
 
-$pdfium = Get-PinnedFile 'https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8193/pdfium-win-x64.tgz' 'pdfium-8193-win-x64.tgz' '7af887b8d1644395b5b2f536c67e58c8901e6cd5d3ae78b6d1aa94e6cb92017f'
 $qpdf = Get-PinnedFile 'https://github.com/qpdf/qpdf/releases/download/v12.4.2/qpdf-12.4.2-msvc64.zip' 'qpdf-12.4.2-msvc64.zip' 'db87077e683630c1217e0e8f9a20a9749d952ab676e881c3689187763a5de25d'
+$qpdfDir = Join-Path $port 'deps/qpdf'
+$vc = Join-Path $port 'deps/vcrt'
+New-Item -ItemType Directory -Force -Path $vc | Out-Null
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$runtimeArchive = [IO.Compression.ZipFile]::OpenRead($qpdf)
+try {
+    foreach ($name in 'msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll') {
+        $entry = $runtimeArchive.GetEntry("qpdf-12.4.2-msvc64/bin/$name")
+        if ($null -eq $entry) { throw "Could not locate $name in the pinned runtime distribution" }
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $vc $name), $true)
+    }
+} finally { $runtimeArchive.Dispose() }
+if ($RedistributableOnly) { return }
+
 $tesseract = Get-PinnedFile 'https://api.nuget.org/v3-flatcontainer/tesseract/5.2.0/tesseract.5.2.0.nupkg' 'tesseract-5.2.0.zip' '202d82fc7c7d8384df7da57206d5e1f456ccdabd648c46e67cdfaa3a911d4795'
 $ocrModels = [ordered]@{
     ara = 'e3206d3dc87fd50c24a0fb9f01838615911d25168f4e64415244b67d2bb3e729'
@@ -37,8 +50,6 @@ $ocrModels = [ordered]@{
     vie = '79df64caf7bcfb2a27df5042ecb6121e196eada34da774956995747636d5bfa1'
 }
 $tessNotice = Get-PinnedFile 'https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/LICENSE' 'tessdata-fast-4.1.0-LICENSE' 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30'
-$qpdfLicense = Get-PinnedFile 'https://raw.githubusercontent.com/qpdf/qpdf/v12.4.2/LICENSE.txt' 'qpdf-12.4.2-LICENSE' 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30'
-$qpdfNotice = Get-PinnedFile 'https://raw.githubusercontent.com/qpdf/qpdf/v12.4.2/NOTICE.md' 'qpdf-12.4.2-NOTICE' 'b207f65a9e5491195ded63b2941199b19a4d30148871f2742c88eae7bfc513a6'
 $tessLicense = Get-PinnedFile 'https://raw.githubusercontent.com/tesseract-ocr/tesseract/5.2.0/LICENSE' 'tesseract-5.2.0-LICENSE' 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30'
 $leptLicense = Get-PinnedFile 'https://raw.githubusercontent.com/DanBloomberg/leptonica/1.82.0/leptonica-license.txt' 'leptonica-1.82.0-LICENSE' '87829abb5bbb00b55a107365da89e9a33f86c4250169e5a1e5588505be7d5806'
 $interSource = 'https://raw.githubusercontent.com/storytold/pdfcraft/7e5dc9b62657248b8ee39702f518f5aee5da2673/assets/fonts'
@@ -49,20 +60,23 @@ $interAssets = [ordered]@{
     'OFL-Inter.txt' = '262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a'
 }
 
-$pdfiumDir = Join-Path $port 'deps/pdfium'
-$qpdfDir = Join-Path $port 'deps/qpdf'
 $tessDir = Join-Path $port 'deps/tesseract'
 $tessData = Join-Path $port 'deps/tessdata'
 $notices = Join-Path $port 'deps/notices'
 $fonts = Join-Path $port 'deps/fonts'
-New-Item -ItemType Directory -Force -Path $pdfiumDir,$qpdfDir,$tessDir,$tessData,$notices,$fonts | Out-Null
+New-Item -ItemType Directory -Force -Path $tessDir,$tessData,$notices,$fonts | Out-Null
 foreach ($asset in $interAssets.Keys) {
     $fontFile = Get-PinnedFile "$interSource/$asset" $asset $interAssets[$asset]
     Copy-Item -LiteralPath $fontFile -Destination (Join-Path $fonts $asset)
 }
-& tar.exe -xf $pdfium -C $pdfiumDir
-if ($LASTEXITCODE -ne 0) { throw 'Could not unpack PDFium' }
-Expand-Archive -LiteralPath $qpdf -DestinationPath $qpdfDir -Force
+if ($LegacyQa) {
+    $pdfium = Get-PinnedFile 'https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8193/pdfium-win-x64.tgz' 'pdfium-8193-win-x64.tgz' '7af887b8d1644395b5b2f536c67e58c8901e6cd5d3ae78b6d1aa94e6cb92017f'
+    $pdfiumDir = Join-Path $port 'deps/pdfium'
+    New-Item -ItemType Directory -Force -Path $pdfiumDir,$qpdfDir | Out-Null
+    & tar.exe -xf $pdfium -C $pdfiumDir
+    if ($LASTEXITCODE -ne 0) { throw 'Could not unpack PDFium' }
+    Expand-Archive -LiteralPath $qpdf -DestinationPath $qpdfDir -Force
+}
 Expand-Archive -LiteralPath $tesseract -DestinationPath $tessDir -Force
 foreach ($language in $ocrModels.Keys) {
     $model = Get-PinnedFile "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/$language.traineddata" `
@@ -70,10 +84,8 @@ foreach ($language in $ocrModels.Keys) {
     Copy-Item -LiteralPath $model -Destination (Join-Path $tessData "$language.traineddata")
 }
 Copy-Item -LiteralPath $tessNotice -Destination (Join-Path $tessData 'LICENSE')
-Copy-Item -LiteralPath $qpdfLicense -Destination (Join-Path $notices 'qpdf-LICENSE.txt')
-Copy-Item -LiteralPath $qpdfNotice -Destination (Join-Path $notices 'qpdf-NOTICE.md')
 Copy-Item -LiteralPath $tessLicense -Destination (Join-Path $notices 'tesseract-LICENSE.txt')
 Copy-Item -LiteralPath $leptLicense -Destination (Join-Path $notices 'leptonica-LICENSE.txt')
 
-Get-ChildItem -LiteralPath $pdfiumDir,$qpdfDir,(Join-Path $tessDir 'x64') -Recurse -Include pdfium.dll,qpdf.exe,*qpdf*.dll,*tesseract*.dll,*leptonica*.dll |
+Get-ChildItem -LiteralPath $vc,(Join-Path $tessDir 'x64') -File -Filter '*.dll' |
     Select-Object FullName,Length
