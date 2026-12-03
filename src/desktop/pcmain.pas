@@ -2827,18 +2827,23 @@ begin
   begin
     S := ActiveSession;
     if S = nil then Exit;
-    if TryStrToInt(FPageBox.Text, N) and (N >= 1) and (N <= S.Doc.PageCount) then ViewerNavigate(Sender, N)
-    else
+    if FPageBox.Text = S.Doc.PageLabel(FViewer.Page) then Exit;
+    Typed := Trim(FPageBox.Text);
+    N := 0;
+    for I := 1 to S.Doc.PageCount do
+      if SameText(S.Doc.PageLabel(I), Typed) then
+      begin
+        N := I;
+        Break;
+      end;
+    if N = 0 then
     begin
-      N := 0;
-      for I := 1 to S.Doc.PageCount do
-        if SameText(S.Doc.PageLabel(I), FPageBox.Text) then
-        begin
-          N := I;
-          Break;
-        end;
-      if N > 0 then ViewerNavigate(Sender, N) else UpdateStatus('Page number or label was not found');
+      if (Length(Typed) > 2) and (Typed[1] = '(') and (Typed[Length(Typed)] = ')') then
+        Typed := Copy(Typed, 2, Length(Typed) - 2);
+      if not TryStrToInt(Typed, N) then N := 0;
     end;
+    if (N >= 1) and (N <= S.Doc.PageCount) then ViewerNavigate(Sender, N)
+    else UpdateStatus('Page number or label was not found');
     FPageBox.Text := S.Doc.PageLabel(FViewer.Page);
   end;
 end;
