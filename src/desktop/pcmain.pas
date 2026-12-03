@@ -2606,7 +2606,7 @@ begin
   Dialog := TOpenDialog.Create(Self);
   try
     Dialog.Filter := SourceFileFilter;
-    Dialog.Options := [ofFileMustExist, ofPathMustExist, ofEnableSizing];
+    Dialog.Options := [ofFileMustExist, ofPathMustExist, ofEnableSizing, ofNoChangeDir];
     if Multi then Dialog.Options := Dialog.Options + [ofAllowMultiSelect];
     Result := Dialog.Execute;
     if Result then
@@ -3045,8 +3045,7 @@ var
   Paths, Passwords: TJSONArray;
   Doc: TPdfDocument;
 begin
-  if not PickFile(True, Files) then Exit;
-  if Length(Files) < 2 then raise EPdf.Create('Select at least two files');
+  if not CombineFilesDialog(Self, FTheme, @PickFile, Files) then Exit;
   Paths := TJSONArray.Create;
   Passwords := TJSONArray.Create;
   try

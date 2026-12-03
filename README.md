@@ -20,6 +20,10 @@ Open the desktop command palette with `Ctrl+K`. Use `F4` for the Tools panel, `S
 
 Save checks the candidate with the bundled qpdf before replacing the destination. A validation failure keeps the pending edits in the editor.
 
+Open **Combine files** from Home or the command palette. Add files from one or more folders, then use **Move earlier** and **Move later** to set their order. **Combine** opens the result in a new tab, where **Save** gives it a filename.
+
+Open **Compare files** with a PDF active and choose a second PDF. The dialog lists changed page pairs and shows both versions side by side. **Report** shows the text and visual comparison results for each page pair.
+
 **Recognize text** supports Arabic, Chinese (Simplified), English, French, German, Hebrew, Japanese, vertical Japanese, Spanish and Vietnamese. Hold Ctrl when choosing languages for a multilingual scan. In automation, pass a language such as `eng+vie` to `ocr_recognize`.
 
 Choose **Editable text PDF** in OCR to save verified words as editable page text in a separate PDF. This mode currently supports Windows-1252 characters. Use **Searchable PDF** for other scripts and to retain the original page appearance. **Dictionary** in OCR Verify saves accepted words for the selected language and skips them when navigating uncertain words. In automation, pass `output: "editable"` with `out` pointing to a new PDF, or pass `verify_only: true` with a `dictionary` array to see which words need review.
