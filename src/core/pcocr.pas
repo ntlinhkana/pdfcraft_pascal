@@ -25,6 +25,7 @@ type
   TOcrPage = record
     Page: Integer;
     Words: TOcrWords;
+    SkipReason: string;
   end;
   TOcrPages = array of TOcrPage;
 
@@ -345,7 +346,10 @@ begin
   CheckCancelled;
   Doc.Require(pcCopy);
   if not HasRegion and not FOptions.AllowExistingText and (Trim(Doc.Text(Page)) <> '') then
-    raise EPdf.CreateFmt('Page %d already contains text', [Page]);
+  begin
+    Result.SkipReason := 'Page already contains text';
+    Exit;
+  end;
   Size := Doc.PageSize(Page);
   Scale := Min(FOptions.DPI / 72, Sqrt(MaxScanPixels / (Size.Width * Size.Height)));
   Width := Max(1, Round(Size.Width * Scale));

@@ -3061,7 +3061,9 @@ begin
         for PageEntry in Pages do
         begin
           Words := TJSONArray.Create;
-          Results.Add(TJSONObject.Create(['page', PageEntry.Page, 'words', Words]));
+          Row := TJSONObject.Create(['page', PageEntry.Page, 'words', Words]);
+          Results.Add(Row);
+          if PageEntry.SkipReason <> '' then Row.Add('skipped', PageEntry.SkipReason);
           for WordEntry in PageEntry.Words do Words.Add(TJSONObject.Create([
             'text', WordEntry.Value, 'confidence', WordEntry.Confidence,
             'rect', JsonRect(WordEntry.Box), 'line_start', WordEntry.LineStart,

@@ -607,15 +607,26 @@ begin
 end;
 
 procedure TOcrVerify.SetBusy(Value: Boolean);
+var
+  P: TOcrPage;
+  HasWords: Boolean;
 begin
+  HasWords := False;
+  if not Value then
+    for P in FPages do
+      if Length(P.Words) > 0 then
+      begin
+        HasWords := True;
+        Break;
+      end;
   FPageList.Enabled := not Value;
-  FNext.Enabled := not Value and (Length(FPages) > 0);
-  FRegion.Enabled := FNext.Enabled;
+  FNext.Enabled := HasWords;
+  FRegion.Enabled := not Value and (Length(FPages) > 0);
   FWords.Enabled := not Value;
   FEdit.Enabled := not Value and (FWordIndex >= 0);
   FUpdate.Enabled := FEdit.Enabled;
   FDictionaryButton.Enabled := not Value;
-  FApply.Enabled := FNext.Enabled;
+  FApply.Enabled := HasWords;
 end;
 
 procedure TOcrVerify.Poll(Sender: TObject);
@@ -626,6 +637,7 @@ var
   Region: TPdfRect;
   X, Y: Double;
   I, N: Integer;
+  LabelText: string;
 begin
   if FTask = nil then Exit;
   if not FTask.Finished then
@@ -673,6 +685,9 @@ begin
       end;
       SetLength(RevisedWords, N);
       FPages[FPageIndex].Words := RevisedWords;
+      if FPages[FPageIndex].SkipReason <> '' then
+        FPageList.Items[FPageIndex] := FSession.Doc.PageLabel(FPages[FPageIndex].Page);
+      FPages[FPageIndex].SkipReason := '';
     end
     else
     begin
@@ -680,8 +695,16 @@ begin
       FPageList.Items.BeginUpdate;
       try
         FPageList.Clear;
-        for I := 0 to High(FPages) do FPageList.Items.Add(FSession.Doc.PageLabel(FPages[I].Page));
-        FPageList.ItemIndex := 0;
+        FPageIndex := 0;
+        for I := 0 to High(FPages) do
+        begin
+          LabelText := FSession.Doc.PageLabel(FPages[I].Page);
+          if FPages[I].SkipReason <> '' then LabelText := LabelText + ' (skipped)';
+          FPageList.Items.Add(LabelText);
+          if (Length(FPages[FPageIndex].Words) = 0) and (Length(FPages[I].Words) > 0) then
+            FPageIndex := I;
+        end;
+        FPageList.ItemIndex := FPageIndex;
       finally
         FPageList.Items.EndUpdate;
       end;
@@ -724,7 +747,8 @@ begin
   end;
   FPreview.SetPage(FSession.Doc, FPages[FPageIndex].Page, FPages[FPageIndex].Words);
   Count := Length(FPages[FPageIndex].Words);
-  if Count = 0 then SetStatus('This page has no recognized words')
+  if FPages[FPageIndex].SkipReason <> '' then SetStatus(FPages[FPageIndex].SkipReason + '. OCR skipped it.')
+  else if Count = 0 then SetStatus('This page has no recognized words')
   else SetStatus(Format('%d words  |  %.0f%% average  |  %d to review', [Count, Sum / Count, Suspects]));
 end;
 
