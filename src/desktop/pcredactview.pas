@@ -7,7 +7,7 @@ interface
 uses SysUtils, Forms, fpjson, pcsession, pcchrome;
 
 function ExportRedactedCopy(Owner: TForm; Session: TPdfSession; const Path: string;
-  DPI: Integer; const Theme: TChromeTheme): Boolean;
+  Raster: Boolean; DPI: Integer; const Theme: TChromeTheme): Boolean;
 function ExportWithProgress(Owner: TForm; Session: TPdfSession; const Title, Notice, Tool: string;
   Args: TJSONObject; const Theme: TChromeTheme): TJSONData;
 function OpenWithProgress(Owner: TForm; const Title, Notice, Tool: string; Args: TJSONObject;
@@ -238,12 +238,15 @@ begin
 end;
 
 function ExportRedactedCopy(Owner: TForm; Session: TPdfSession; const Path: string;
-  DPI: Integer; const Theme: TChromeTheme): Boolean;
+  Raster: Boolean; DPI: Integer; const Theme: TChromeTheme): Boolean;
 var
   Data: TJSONData;
+  Args: TJSONObject;
 begin
-  Data := ExportWithProgress(Owner, Session, 'Export redacted copy', 'Rendering and redacting pages…', 'redact_apply',
-    TJSONObject.Create(['path', Path, 'raster', True, 'dpi', DPI]), Theme);
+  Args := TJSONObject.Create(['path', Path, 'raster', Raster]);
+  if Raster then Args.Add('dpi', DPI);
+  Data := ExportWithProgress(Owner, Session, 'Export redacted copy', 'Applying redactions…',
+    'redact_apply', Args, Theme);
   Result := Data <> nil;
   Data.Free;
 end;

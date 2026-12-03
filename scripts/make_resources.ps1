@@ -83,10 +83,16 @@ $rc = Join-Path $target 'pdfcraft-pas.rc'
 [IO.File]::WriteAllLines($rc, @('1 24 "pdfcraft-pas.manifest"', '1 ICON "pdfcraft-pas.ico"',
     'PDFCRAFT_ICON_ATLAS RCDATA "workbench-icons.png"', 'INTER_REGULAR RCDATA "Inter-Regular.ttf"',
     'INTER_MEDIUM RCDATA "Inter-Medium.ttf"', 'INTER_SEMIBOLD RCDATA "Inter-SemiBold.ttf"'))
+$cli = Join-Path $target 'pdfcraft-cli-manifest.rc'
+[IO.File]::WriteAllLines($cli, @('1 24 "pdfcraft-pas.manifest"'))
 $fpcres = Join-Path (Split-Path -Parent $Compiler) 'fpcres.exe'
 Push-Location -LiteralPath $target
 try {
     & $fpcres -of res -o 'pdfcraft-pas.res' 'pdfcraft-pas.rc'
     if ($LASTEXITCODE -ne 0) { throw 'Could not build the Windows application resources' }
+    & $fpcres -of res -o 'pdfcraft-cli-manifest.res' 'pdfcraft-cli-manifest.rc'
+    if ($LASTEXITCODE -ne 0) { throw 'Could not compile the Windows CLI manifest' }
+    & $fpcres -a x86_64 -of coff -o 'pdfcraft-cli-manifest.obj' 'pdfcraft-cli-manifest.res'
+    if ($LASTEXITCODE -ne 0) { throw 'Could not build the Windows CLI manifest' }
 }
 finally { Pop-Location }

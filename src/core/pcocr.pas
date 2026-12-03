@@ -34,9 +34,11 @@ type
     FOptions: TOcrOptions;
     FCancel: TTessCancel;
     FCancelState: Pointer;
+    FRenderCancel: THandle;
+    procedure CheckCancelled;
   public
     constructor Create(const Options: TOcrOptions; Cancel: TTessCancel = nil;
-      CancelState: Pointer = nil);
+      CancelState: Pointer = nil; RenderCancel: THandle = 0);
     destructor Destroy; override;
     function Recognize(Doc: TPdfDocument; Page: Integer; const Region: TPdfRect;
       HasRegion: Boolean = False): TOcrPage;
@@ -104,7 +106,7 @@ begin
 end;
 
 constructor TOcrEngine.Create(const Options: TOcrOptions; Cancel: TTessCancel;
-  CancelState: Pointer);
+  CancelState: Pointer; RenderCancel: THandle);
 var
   Lang, DataPath: UTF8String;
   C: Char;
@@ -113,6 +115,7 @@ begin
   FOptions := Options;
   FCancel := Cancel;
   FCancelState := CancelState;
+  FRenderCancel := RenderCancel;
   if (Options.DPI < 72) or (Options.DPI > 600) then raise EPdf.Create('OCR DPI must be from 72 to 600');
   if (Options.Language = '') or (Length(Options.Language) > 64) then raise EPdf.Create('An OCR language is required');
   for C in Options.Language do
@@ -133,6 +136,11 @@ begin
     if (FOrientation = nil) or (TessBaseAPIInit3(FOrientation, PAnsiChar(DataPath), 'osd') <> 0) then
       raise EPdf.Create('OCR orientation data is unavailable');
   end;
+end;
+
+procedure TOcrEngine.CheckCancelled;
+begin
+  if Assigned(FCancel) and FCancel(FCancelState, 0) then raise EPdf.Create('OCR canceled');
 end;
 
 destructor TOcrEngine.Destroy;
@@ -311,10 +319,11 @@ var
   Tile: TRect;
   A, C: TPoint;
   Orig, Clean, Upright: TGrayImage;
+  Raster: TPixels;
   X0, Y0, XW, YW, XH, YH: Double;
   RotationConfidence, ScriptConfidence: Single;
   Iterator, PageIter, Monitor: Pointer;
-  Value, Script: PAnsiChar;
+  Value: PAnsiChar;
   WordEntry: TOcrWord;
   UpperRight: TPdfPoint;
 
@@ -333,6 +342,7 @@ var
 begin
   Result := Default(TOcrPage);
   Result.Page := Page;
+  CheckCancelled;
   Doc.Require(pcCopy);
   if not HasRegion and not FOptions.AllowExistingText and (Trim(Doc.Text(Page)) <> '') then
     raise EPdf.CreateFmt('Page %d already contains text', [Page]);
@@ -352,31 +362,42 @@ begin
     if (Tile.Width < 8) or (Tile.Height < 8) then raise EPdf.Create('OCR region is too small');
     Mode := 6; // One uniform block of text in a selected region.
   end;
-  Orig := Grayscale(Doc.Render(Page, Width, Height, 0, Tile, False));
-  if Assigned(FCancel) and FCancel(FCancelState, 0) then raise EPdf.Create('OCR canceled');
+  Raster.Width := Tile.Width;
+  Raster.Height := Tile.Height;
+  SetLength(Raster.BGRA, SizeInt(Tile.Width) * Tile.Height * 4);
+  Doc.RenderInto(Page, Width, Height, 0, Tile, Pointer(Raster.BGRA), Length(Raster.BGRA),
+    False, False, False, FRenderCancel);
+  CheckCancelled;
+  Orig := Grayscale(Raster);
+  Raster.BGRA := nil;
   if FOptions.Denoise then Despeckle(Orig);
+  CheckCancelled;
   if FOptions.Binarize then Binarize(Orig);
+  CheckCancelled;
   Angle := 0;
   if (FOrientation <> nil) and not HasRegion then
   begin
     RotationConfidence := 0;
     ScriptConfidence := 0;
     Detected := 0;
-    Script := nil;
     TessBaseAPISetImage(FOrientation, Pointer(Orig.Samples), Orig.Width, Orig.Height, 1, Orig.Width);
     TessBaseAPISetSourceResolution(FOrientation, Round(Scale * 72));
+    // Tesseract 5.2 returns a borrowed script name. Only the orientation is needed.
     if (TessBaseAPIDetectOrientationScript(FOrientation, @Detected, @RotationConfidence,
-      @Script, @ScriptConfidence) <> 0) and (RotationConfidence >= 4) and
+      nil, @ScriptConfidence) <> 0) and (RotationConfidence >= 4) and
       ((Detected = 90) or (Detected = 180) or (Detected = 270)) then
       Angle := -Detected * Pi / 180;
   end;
   Upright := Rotated(Orig, Angle);
+  CheckCancelled;
   Deskew := 0;
   if FOptions.Deskew then Deskew := SkewAngle(Upright);
+  CheckCancelled;
   Angle := Angle + Deskew;
   if Abs(Deskew) > 0 then Clean := Rotated(Orig, Angle)
   else Clean := Upright;
   Upright.Samples := nil;
+  CheckCancelled;
   CA := Cos(Angle);
   SA := Sin(Angle);
   Doc.PixelToPage(Page, Width, Height, 0, 0, 0, X0, Y0);

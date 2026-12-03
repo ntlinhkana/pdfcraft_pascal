@@ -81,7 +81,7 @@ function Build-Program([string] $Source, [string] $Name, [string[]] $Extra = @()
 $cli = 'src/cli/pdfcraft_pas_cli.lpr'
 $gui = 'src/desktop/pdfcraft_pas.lpr'
 & (Join-Path $PSScriptRoot 'make_resources.ps1') -Compiler $compiler
-Build-Program $cli 'pdfcraft-pas-cli'
+Build-Program $cli 'pdfcraft-pas-cli' @('-dPAS_PORT_RESOURCES')
 Build-Program $gui 'pdfcraft-pas' ($lcl + @('-WG', '-dPAS_PORT_RESOURCES'))
 if ($Tests) {
     if (-not (Test-Path -LiteralPath (Join-Path $port 'tests/core_tests.lpr') -PathType Leaf) -or

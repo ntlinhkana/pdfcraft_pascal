@@ -12,11 +12,14 @@ type
     ReadOnly, Compact: Boolean;
   end;
 
+  TOcrBatchStopRequested = function(FileIndex, FileCount: Integer): Boolean of object;
+
   TPdfCommands = class
   private
     FWorkspace: TPdfWorkspace;
     FRenderer: TPdfRenderClient;
     FCancelled: TRenderCancelled;
+    FOcrBatchStopRequested: TOcrBatchStopRequested;
     FBaseRoot, FReadRoot, FWriteRoot: string;
     FFillDateFormat, FFillDateLanguage: string;
     function ResolvePath(const Path: string; Writing, Directory: Boolean;
@@ -50,6 +53,9 @@ type
     procedure ExportEditableOcr(Session: TPdfSession; const Pages: TOcrPages; const Destination: string);
     property Workspace: TPdfWorkspace read FWorkspace;
     property Cancelled: TRenderCancelled read FCancelled write FCancelled;
+    // Use zero-based file indices. Once a file starts, it is recognized and saved as a unit.
+    property OcrBatchStopRequested: TOcrBatchStopRequested
+      read FOcrBatchStopRequested write FOcrBatchStopRequested;
   end;
 
 function ToolList(Compact: Boolean; const Query: string = ''): TJSONArray;
@@ -166,9 +172,9 @@ const
       Arguments:'doc:i'; ReadOnly:True; Compact:False),
     (Name:'redact_clear'; Title:'Remove redaction marks'; Description:'Remove redaction marks before applying them.';
       Arguments:'doc:i'; ReadOnly:False; Compact:False),
-    (Name:'redact_apply'; Title:'Apply redactions to image-only copy';
-      Description:'Rebuild the PDF from the covered page pixels. With path writes a new PDF, otherwise replaces the open revision. Choose raster:true explicitly.';
-      Arguments:'doc:i path:s raster:b! dpi:i'; ReadOnly:False; Compact:False)
+    (Name:'redact_apply'; Title:'Apply redactions';
+      Description:'Write a new redacted PDF. Set raster:false with a new path to remove marked PDF content and preserve unmarked text. Set raster:true to rebuild the PDF from covered page pixels.';
+      Arguments:'doc:i path:s pages:p raster:b! dpi:i'; ReadOnly:False; Compact:False)
   );
   OcrSpecs: array[0..3] of TToolSpec = (
     (Name:'ocr_languages'; Title:'OCR languages'; Description:'List installed recognition language models.';
@@ -457,6 +463,7 @@ begin
   Parser := TJSONParser.Create(S, [joUTF8, joStrict]);
   try
     Result := Parser.Parse;
+    if Result = nil then raise EPdf.Create('Expected a JSON value');
   finally
     Parser.Free;
   end;
@@ -2543,6 +2550,7 @@ var
   ArgsWords: TJSONData;
   Pages: TIntArray;
   Page, Count, Sources, I, PageNo: Integer;
+  Raster: Boolean;
   Phrase, Path, Pattern, Expression: string;
   Fill: LongWord;
   Match: TTextMatch;
@@ -2586,17 +2594,28 @@ begin
   end;
   if Tool = 'redact_apply' then
   begin
-    if not Args.Booleans['raster'] then raise EPdf.Create('Choose raster:true to make the image-only redacted PDF');
-    if FRenderer = nil then FRenderer := TPdfRenderClient.Create(FCancelled);
-    Buffer := RedactedRasterCopy(Doc, FRenderer, IntArg(Args, 'dpi', 150, 72, 300));
-    if Assigned(FCancelled) and FCancelled() then raise EPdf.Create('Redaction export cancelled');
     Path := Args.Get('path', '');
+    Raster := Args.Booleans['raster'];
+    if Raster then
+    begin
+      if Args.Find('pages') <> nil then raise EPdf.Create('Image-only export applies the marks on every page');
+      if FRenderer = nil then FRenderer := TPdfRenderClient.Create(FCancelled);
+      Buffer := RedactedRasterCopy(Doc, FRenderer, IntArg(Args, 'dpi', 150, 72, 300));
+    end
+    else
+    begin
+      if Path = '' then raise EPdf.Create('Choose a new output path for the redacted copy');
+      if Args.Find('dpi') <> nil then raise EPdf.Create('Resolution applies to image-only export');
+      Pages := JobPages(Args.Find('pages'), Doc.PageCount);
+      Buffer := RedactedDocumentCopy(Doc, Pages, FCancelled);
+    end;
+    if Assigned(FCancelled) and FCancelled() then raise EPdf.Create('Redaction export cancelled');
     if Path = '' then Session.Change('Apply redactions to image-only PDF', Buffer)
-    else SaveData(Path, Buffer);
+    else SaveData(Path, Buffer, Raster);
     Info := SessionSummary(Session);
-    Info.Add('raster', True);
+    Info.Add('raster', Raster);
     Info.Add('bytes', Length(Buffer));
-    if Path <> '' then Info.Add('path', Path);
+    if Path <> '' then Info.Strings['path'] := Path;
     Exit(Info);
   end;
   Doc.Require(pcComment);
@@ -2702,7 +2721,7 @@ var
   PageEntry: TOcrPage;
   Doc: TPdfDocument;
   Data: TBytes;
-  I, J: Integer;
+  I, J, FileIndex: Integer;
   Lang, Folder, OutDir, Name, Target, Mode, Value: string;
   FolderLease, FolderBase, OutLease, OutBase: TPathLease;
   Search: TSearchRec;
@@ -2828,8 +2847,10 @@ begin
       end;
       if Paths.Count = 0 then raise EPdf.Create('The input folder contains no PDF files');
       Results := TJSONArray.Create;
-      for Name in Paths do
+      for FileIndex := 0 to Paths.Count - 1 do
       begin
+        if Assigned(FOcrBatchStopRequested) and FOcrBatchStopRequested(FileIndex, Paths.Count) then Break;
+        Name := Paths[FileIndex];
         Row := TJSONObject.Create(['file', Name]);
         Results.Add(Row);
         Doc := nil;
@@ -2850,7 +2871,7 @@ begin
             if I = 0 then raise EPdf.Create('No scanned pages with recognized text');
             Data := OcrPdf(Doc, Pages);
             VerifyPdf(Data, Doc.Password);
-            SaveData(Target, Data);
+            SaveData(Target, Data, False);
             Row.Add('out', Target);
             Row.Add('ok', True);
           except
@@ -3010,7 +3031,7 @@ begin
         SaveDocument(Session, Args.Get('path', ''), Args.Get('full', False), Args.Get('flatten_fill_sign', False));
         Info := SessionSummary(Session);
         Info.Add('save_method', Session.SaveMethod);
-        if Session.SaveWarning then Info.Add('warning', 'qpdf reported warnings in the saved PDF');
+        if Session.SaveWarning then Info.Add('warning', 'MuPDF reported warnings in the saved PDF');
         Exit(Info);
       end;
     'doc_rename': RenameDocument(Session, Args.Strings['name']);

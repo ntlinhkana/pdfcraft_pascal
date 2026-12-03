@@ -2,6 +2,9 @@ program pdfcraft_pas_cli;
 
 {$mode objfpc}{$H+}{$codepage utf8}
 {$apptype console}
+{$ifdef PAS_PORT_RESOURCES}
+{$L ../../build/windows/pdfcraft-cli-manifest.obj}
+{$endif}
 
 uses Classes, SysUtils, fpjson, Base64, pcbase, pcsession, pccommands, pcmcp, pccontrol,
   pcrenderpipe;

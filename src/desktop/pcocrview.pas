@@ -13,7 +13,7 @@ function RunOcrFolder(Owner: TForm; const Source, Destination: string;
 
 implementation
 
-uses Types, Math, StrUtils, Controls, Graphics, StdCtrls, ExtCtrls, ComCtrls, Dialogs,
+uses Windows, Types, Math, StrUtils, Controls, Graphics, StdCtrls, ExtCtrls, ComCtrls, Dialogs,
   LCLType, fpjson, pcdocument, pcedits, pcdialogs, pcview;
 
 type
@@ -26,6 +26,7 @@ type
     FHasRegion: Boolean;
     FRegion: TPdfRect;
     FCompleted: LongInt;
+    FCancelEvent: THandle;
   protected
     procedure Execute; override;
   public
@@ -33,6 +34,8 @@ type
     Problem: string;
     constructor Create(Doc: TPdfDocument; const Pages: TIntArray;
       const Options: TOcrOptions; HasRegion: Boolean; const Region: TPdfRect);
+    destructor Destroy; override;
+    procedure Cancel;
     function AbortRequested: Boolean;
     function Completed: Integer;
   end;
@@ -41,11 +44,15 @@ type
   private
     FSource, FDestination: string;
     FOptions: TOcrOptions;
+    FCurrent, FTotal: LongInt;
+    function StopBeforeFile(FileIndex, FileCount: Integer): Boolean;
   protected
     procedure Execute; override;
   public
     ResultText, Problem: string;
+    NotRun: Integer;
     constructor Create(const Source, Destination: string; const Options: TOcrOptions);
+    procedure Progress(out Current, Total: Integer);
   end;
 
   TOcrPreview = class(TCustomControl)
@@ -96,7 +103,7 @@ type
     FStatus: TLabel;
     FApply, FNext, FRegion, FUpdate, FCancel, FDictionaryButton: TButton;
     FPages: TOcrPages;
-    FUpdatingRegion: Boolean;
+    FUpdatingRegion, FClosing: Boolean;
     FPageIndex, FWordIndex: Integer;
     FSelectedRegion: TPdfRect;
     procedure BeginWork(Sender: TObject);
@@ -128,9 +135,11 @@ type
     FTask: TFolderTask;
     FTimer: TTimer;
     FStatus: TLabel;
-    FClose: TButton;
+    FAction: TButton;
     FText: TMemo;
     procedure Poll(Sender: TObject);
+    procedure ClickAction(Sender: TObject);
+    procedure RequestStop;
     procedure AllowClose(Sender: TObject; var CanClose: Boolean);
   public
     constructor CreateBatch(AOwner: TForm; const Source, Destination: string; const Options: TOcrOptions);
@@ -152,7 +161,22 @@ begin
   FOptions := Options;
   FHasRegion := HasRegion;
   FRegion := Region;
+  FCancelEvent := CreateEventW(nil, True, False, nil);
+  if FCancelEvent = 0 then RaiseLastOSError;
   Start;
+end;
+
+destructor TOcrTask.Destroy;
+begin
+  Cancel;
+  inherited Destroy;
+  if FCancelEvent <> 0 then CloseHandle(FCancelEvent);
+end;
+
+procedure TOcrTask.Cancel;
+begin
+  Terminate;
+  if FCancelEvent <> 0 then SetEvent(FCancelEvent);
 end;
 
 function TOcrTask.AbortRequested: Boolean;
@@ -179,7 +203,7 @@ begin
       Doc := TPdfDocument.Create(FData, FPassword);
       Doc.Require(pcCopy);
       Doc.Require(pcModify);
-      Engine := TOcrEngine.Create(FOptions, @CancelOcr, Self);
+      Engine := TOcrEngine.Create(FOptions, @CancelOcr, Self, FCancelEvent);
       SetLength(Recognized, Length(FPages));
       N := 0;
       for I := 0 to High(FPages) do
@@ -208,6 +232,24 @@ begin
   Start;
 end;
 
+function TFolderTask.StopBeforeFile(FileIndex, FileCount: Integer): Boolean;
+begin
+  Result := Terminated;
+  if Result then
+    NotRun := FileCount - FileIndex
+  else
+  begin
+    InterlockedExchange(FTotal, FileCount);
+    InterlockedExchange(FCurrent, FileIndex + 1);
+  end;
+end;
+
+procedure TFolderTask.Progress(out Current, Total: Integer);
+begin
+  Current := InterlockedCompareExchange(FCurrent, 0, 0);
+  Total := InterlockedCompareExchange(FTotal, 0, 0);
+end;
+
 procedure TFolderTask.Execute;
 var
   Workspace: TPdfWorkspace;
@@ -226,6 +268,7 @@ begin
     try
       Workspace := TPdfWorkspace.Create;
       Commands := TPdfCommands.Create(Workspace);
+      Commands.OcrBatchStopRequested := @StopBeforeFile;
       Args := TJSONObject.Create(['folder', FSource, 'out_dir', FDestination,
         'language', FOptions.Language, 'dpi', FOptions.DPI, 'auto_rotate', FOptions.AutoRotate,
         'deskew', FOptions.Deskew, 'denoise', FOptions.Denoise, 'binarize', FOptions.Binarize]);
@@ -541,7 +584,7 @@ begin
   if FTimer <> nil then FTimer.Enabled := False;
   if FTask <> nil then
   begin
-    FTask.Terminate;
+    FTask.Cancel;
     FTask.WaitFor;
     FreeAndNil(FTask);
   end;
@@ -648,6 +691,7 @@ begin
     FreeAndNil(FTask);
     SetBusy(False);
     FUpdatingRegion := False;
+    if FClosing then ModalResult := mrCancel;
   end;
 end;
 
@@ -863,7 +907,8 @@ begin
   CanClose := FTask = nil;
   if not CanClose then
   begin
-    FTask.Terminate;
+    FClosing := True;
+    FTask.Cancel;
     SetStatus('Canceling OCR…');
   end;
 end;
@@ -948,9 +993,8 @@ begin
   FText.ReadOnly := True;
   FText.ScrollBars := ssAutoVertical;
   FText.AccessibleName := 'Batch OCR results';
-  FClose := AddButton(Self, Self, 'Close', 565, 324, 95, nil);
-  FClose.ModalResult := mrOk;
-  FClose.Enabled := False;
+  FAction := AddButton(Self, Self, 'Cancel', 565, 324, 95, @ClickAction);
+  FAction.Cancel := True;
   FTimer := TTimer.Create(Self);
   FTimer.Interval := 100;
   FTimer.OnTimer := @Poll;
@@ -963,6 +1007,7 @@ begin
   if FTimer <> nil then FTimer.Enabled := False;
   if FTask <> nil then
   begin
+    FTask.Terminate;
     FTask.WaitFor;
     FTask.Free;
   end;
@@ -970,22 +1015,57 @@ begin
 end;
 
 procedure TBatchDialog.Poll(Sender: TObject);
+var
+  Current, Total: Integer;
+  MessageText: string;
 begin
-  if not FTask.Finished then Exit;
+  if not FTask.Finished then
+  begin
+    if FAction.Enabled then
+    begin
+      FTask.Progress(Current, Total);
+      if Current > 0 then
+      begin
+        MessageText := Format('Recognizing PDF %d of %d…', [Current, Total]);
+        if FStatus.Caption <> MessageText then FStatus.Caption := MessageText;
+      end;
+    end;
+    Exit;
+  end;
   FTask.WaitFor;
   FTimer.Enabled := False;
   if FTask.Problem <> '' then FStatus.Caption := FTask.Problem
   else
   begin
-    FStatus.Caption := 'Batch finished. Review the result for each file.';
+    if FTask.NotRun = 1 then FStatus.Caption := 'Batch canceled. 1 file was not run.'
+    else if FTask.NotRun > 1 then
+      FStatus.Caption := Format('Batch canceled. %d files were not run.', [FTask.NotRun])
+    else FStatus.Caption := 'Batch finished. Review the result for each file.';
     FText.Text := FTask.ResultText;
   end;
-  FClose.Enabled := True;
+  FAction.Caption := 'Close';
+  FAction.AccessibleName := FAction.Caption;
+  FAction.Enabled := True;
+end;
+
+procedure TBatchDialog.ClickAction(Sender: TObject);
+begin
+  if FTimer.Enabled then RequestStop
+  else ModalResult := mrOk;
+end;
+
+procedure TBatchDialog.RequestStop;
+begin
+  if not FAction.Enabled then Exit;
+  FTask.Terminate;
+  FAction.Enabled := False;
+  FStatus.Caption := 'Stopping after the current file…';
 end;
 
 procedure TBatchDialog.AllowClose(Sender: TObject; var CanClose: Boolean);
 begin
-  CanClose := FTask.Finished;
+  CanClose := not FTimer.Enabled;
+  if not CanClose then RequestStop;
 end;
 
 function RunOcrFolder(Owner: TForm; const Source, Destination: string;

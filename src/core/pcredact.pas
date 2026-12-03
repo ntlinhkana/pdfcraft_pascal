@@ -21,12 +21,14 @@ function MarkRedactions(Doc: TPdfDocument; const Marks: TRedactionMarks; const A
 function ClearRedactions(Doc: TPdfDocument; out Count: Integer): TBytes;
 function RedactedRasterCopy(Doc: TPdfDocument; Renderer: TPdfRenderClient; DPI: Integer;
   EncryptedOutput: Boolean = False): TBytes;
+function RedactedDocumentCopy(Doc: TPdfDocument; const Pages: TIntArray;
+  Cancelled: TRenderCancelled = nil): TBytes;
 function MakeRedactedCopySearchable(const Bytes: TBytes; DPI: Integer; const Language: string;
   Cancelled: TRenderCancelled; out Words: Integer): TBytes;
 
 implementation
 
-uses Math, Types, Windows, pcgeometry, pccontent, pcqpdf, pcqpdfapi, pcpages, pcsession, pcocr;
+uses Math, Types, Windows, pcgeometry, pccontent, pcqpdf, pcqpdfapi, pcpages, pcsession, pcocr, pcmupdfapi;
 
 const
   MaxMarks = 10000;
@@ -56,12 +58,13 @@ begin
   Result := Q.NameValue(Q.Key(Annotation, '/Subtype')) = '/Redact';
 end;
 
-function ReadMarks(Q: TQPdf): TRedactionMarks;
+function ReadMarks(Q: TQPdf; const Selected: TIntArray = nil): TRedactionMarks;
 var
-  Page, I, Used: Integer;
+  Page, I, Used, PageCount: Integer;
   Annots, Annotation, Bounds, Color, RepeatValue: TQObj;
   M: TRedactionMark;
   Box: TPdfRect;
+  Included: array of Boolean;
 
   function NumberValue(Obj: TQObj; Index: Integer): Double;
   var
@@ -119,8 +122,19 @@ var
 begin
   Result := nil;
   Used := 0;
-  for Page := 1 to Q.PageCount do
+  PageCount := Q.PageCount;
+  if Length(Selected) > 0 then
   begin
+    SetLength(Included, PageCount + 1);
+    for Page in Selected do
+    begin
+      if (Page < 1) or (Page > PageCount) then raise EPdf.Create('Page number is out of range');
+      Included[Page] := True;
+    end;
+  end;
+  for Page := 1 to PageCount do
+  begin
+    if (Length(Included) > 0) and not Included[Page] then Continue;
     Annots := Q.Key(Q.Page(Page), '/Annots');
     if Q.Count(Annots) > MaxMarks then raise EPdf.Create('A page exceeds the annotation count limit');
     for I := 0 to Q.Count(Annots) - 1 do
@@ -451,6 +465,118 @@ begin
   finally
     Q.Free;
     RenderDocument.Free;
+  end;
+end;
+
+function NativeRedactionCancelled(User: Pointer): LongInt; cdecl;
+type
+  PRenderCancelled = ^TRenderCancelled;
+begin
+  try
+    Result := Ord(Assigned(PRenderCancelled(User)^) and PRenderCancelled(User)^());
+  except
+    Result := 1;
+  end;
+end;
+
+function AddRedactionLabels(const Bytes: TBytes; const Marks: TRedactionMarks;
+  Cancelled: TRenderCancelled): TBytes;
+var
+  HasLabels: Boolean;
+  Mark: TRedactionMark;
+  LabelImage: TPixels;
+  Work: TQPdf;
+  Budget: Int64;
+begin
+  HasLabels := False;
+  for Mark in Marks do
+    if Trim(Mark.Overlay) <> '' then
+    begin
+      HasLabels := True;
+      Break;
+    end;
+  if not HasLabels then Exit(Bytes);
+  Work := TQPdf.Create(Bytes, '');
+  try
+    Budget := PixelBudget;
+    for Mark in Marks do
+    begin
+      if Trim(Mark.Overlay) = '' then Continue;
+      if Assigned(Cancelled) and Cancelled() then raise EPdf.Create('Redaction export cancelled');
+      LabelImage.Width := Max(1, Ceil(2 * (Mark.Box.Right - Mark.Box.Left)));
+      LabelImage.Height := Max(1, Ceil(2 * (Mark.Box.Top - Mark.Box.Bottom)));
+      Dec(Budget, Int64(LabelImage.Width) * LabelImage.Height);
+      if (LabelImage.Width > 8192) or (LabelImage.Height > 8192) or (Budget < 0) then
+        raise EPdf.Create('The redaction labels exceed the output size limit');
+      SetLength(LabelImage.BGRA, LabelImage.Width * LabelImage.Height * 4);
+      DrawOverlay(LabelImage, Types.Rect(0, 0, LabelImage.Width, LabelImage.Height), Mark, 22);
+      PlaceImage(Work, Work.Page(Mark.Page), LabelImage, Mark.Box);
+    end;
+    Result := Work.Rewrite;
+  finally
+    Work.Free;
+  end;
+end;
+
+function RedactedDocumentCopy(Doc: TPdfDocument; const Pages: TIntArray;
+  Cancelled: TRenderCancelled): TBytes;
+var
+  ObjectDoc: TQPdf;
+  Native: Pointer;
+  Info: TPCMDocInfo;
+  Failure: TPCMError;
+  Buffer: TPCMBuffer;
+  Marks: TRedactionMarks;
+  Areas: array of TPCMRedaction;
+  I: Integer;
+begin
+  Doc.Require(pcModify);
+  Doc.Require(pcCopy);
+  Doc.Require(pcComment);
+  if Doc.Access.Encrypted then
+    raise EPdfPermission.Create('Text-preserving redaction requires an unencrypted PDF');
+  if Length(Doc.Signatures) > 0 then
+    raise EPdfPermission.Create('Remove digital signatures before applying redactions to a copy');
+  ObjectDoc := Doc.OpenObjects;
+  try
+    Marks := ReadMarks(ObjectDoc, Pages);
+  finally
+    ObjectDoc.Free;
+  end;
+  if Length(Marks) = 0 then raise EPdf.Create('Mark at least one area on the selected pages');
+  SetLength(Areas, Length(Marks));
+  for I := 0 to High(Marks) do
+  begin
+    Areas[I].Page := Marks[I].Page - 1;
+    Areas[I].Box.Left := Marks[I].Box.Left;
+    Areas[I].Box.Bottom := Marks[I].Box.Bottom;
+    Areas[I].Box.Right := Marks[I].Box.Right;
+    Areas[I].Box.Top := Marks[I].Box.Top;
+    Areas[I].RGB := Marks[I].Fill;
+  end;
+  PCMCheck(PCMDocOpen(Pointer(Doc.Bytes), Length(Doc.Bytes), PAnsiChar(Doc.Password), Native,
+    Info, Failure), Failure, 'Open PDF for redaction');
+  try
+    PCMCheck(PCMDocRedact(Native, @Areas[0], Length(Areas), @NativeRedactionCancelled, @Cancelled,
+      Buffer, Failure), Failure, 'Apply content redactions');
+    try
+      Result := nil;
+      SetLength(Result, Buffer.Length);
+      Move(Buffer.Data^, Result[0], Buffer.Length);
+    finally
+      PCMDocBufferDrop(Native, Buffer);
+    end;
+  finally
+    PCMDocDrop(Native);
+  end;
+  Result := AddRedactionLabels(Result, Marks, Cancelled);
+  VerifyPdf(Result, '');
+  ObjectDoc := TQPdf.Create(Result, '');
+  try
+    if ObjectDoc.Has(ObjectDoc.Trailer, '/Prev') then
+      raise EPdf.Create('The redacted copy still includes a prior PDF revision');
+  finally
+    ObjectDoc.Free;
   end;
 end;
 

@@ -21,12 +21,16 @@ begin
 end;
 
 procedure TMainWindow.RedactionAction(CommandAction: TDesktopAction);
+const
+  KeepText = 'Preserve unmarked text';
+  ImageOnly = 'Image-only copy';
 var
   Session: TPdfSession;
   Response: TJSONData;
   Inputs: TDialogFields;
-  Path, Resolution, Suggestion: string;
-  Count: Integer;
+  Path, Resolution, Suggestion, Mode, Notice: string;
+  Count, Dpi: Integer;
+  Raster: Boolean;
 begin
   Session := ActiveSession;
   case CommandAction of
@@ -62,17 +66,28 @@ begin
           Response.Free;
         end;
         if Count = 0 then raise EPdf.Create('Mark at least one area to redact first');
-        if MessageDlg('The exported copy turns every page into an image and permanently covers the marked areas. ' +
-          'The copy keeps the page appearance. Searchable text, links, interactive forms, and attachments are removed.' +
-          LineEnding + LineEnding + 'Export a copy?', mtConfirmation, [mbYes, mbNo], 0) <> mrYes then Exit;
-        if not ChooseValue(Self, 'Export redacted copy', 'Output resolution (DPI)', '150',
-          TStringArray.Create('96', '150', '200', '300'), False, Resolution) then Exit;
+        if not ChooseValue(Self, 'Export redacted copy', 'Output', KeepText,
+          TStringArray.Create(KeepText, ImageOnly), False, Mode) then Exit;
+        Raster := Mode = ImageOnly;
+        Dpi := 0;
+        if Raster then
+          Notice := 'The copy turns every page into an image. Searchable text, links, editable forms, and attachments are removed.'
+        else
+          Notice := 'The copy removes the marked page content. Unrelated bookmarks, comments, and attachments can still carry sensitive information.';
+        if ConfirmPdfAction(Self, 'Export redacted copy', Notice, 'Export copy', 'Cancel',
+          False, FTheme) <> mrYes then Exit;
+        if Raster then
+        begin
+          if not ChooseValue(Self, 'Export redacted copy', 'Output resolution (DPI)', '150',
+            TStringArray.Create('96', '150', '200', '300'), False, Resolution) then Exit;
+          Dpi := RequireInt(Resolution, 'Resolution', 72, 300);
+        end;
         Suggestion := ChangeFileExt(Session.Title, '');
         if not EndsText('_Redacted', Suggestion) then Suggestion := Suggestion + '_Redacted';
         if not PickSave(Suggestion + '.pdf', 'PDF files|*.pdf', 'pdf', Path) then Exit;
         if FWorkspace.FindPath(AbsolutePath(Path)) <> nil then
           raise EPdf.Create('Choose a different name for the redacted copy');
-        if ExportRedactedCopy(Self, Session, Path, RequireInt(Resolution, 'Resolution', 72, 300), FTheme) then
+        if ExportRedactedCopy(Self, Session, Path, Raster, Dpi, FTheme) then
         begin
           FViewer.Mode := 'select';
           OpenPath(Path, FDefaultLayout, False);
