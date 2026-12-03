@@ -59,13 +59,14 @@ The MCP server uses standard input and output. The two automation roots must alr
 
 ## Build and verify
 
-Use Windows x64 with Lazarus 4.8 and the bundled Free Pascal 3.2.2 Win64 compiler. Pass `-LazarusDir` if the installation is outside `C:\lazarus`. The fetch script verifies the pinned SHA-256 for each download.
+Use Windows x64 with Lazarus 4.8 and the bundled Free Pascal 3.2.2 Win64 compiler. Pass `-LazarusDir` if the installation is outside `C:\lazarus`. A checkout includes the pinned PDFium, qpdf and OCR libraries, OCR models and UI fonts under `deps/`.
 
 ~~~powershell
-.\scripts\fetch_dlls.ps1
 .\scripts\build.ps1 -Zip
 .\scripts\build.ps1 -HeapTrace
 ~~~
+
+The executables use the Microsoft Visual C++ x64 runtime. For a package that carries the runtime beside the executables, run `scripts/fetch_dlls.ps1` before building. It restores the files from the pinned qpdf distribution and verifies the SHA-256 of every download.
 
 The release build writes `dist/` and the archive is `build/pdfcraft-pas-win-x64.zip`. The checked build is in `build/heap-dist/`. Open `src/desktop/pdfcraft_pas.lpi` in Lazarus after building the resources once through the build script. Integration tests and fixtures stay in the local development workspace. Use `-Tests` there to run the core suite.
 

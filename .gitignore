@@ -1,6 +1,6 @@
-# Generated builds, dependencies, and portable user data
+# Generated builds, download cache, and portable user data
 /build/
-/deps/
+/deps/downloads/
 /dist/
 data/
 
@@ -36,3 +36,21 @@ test-*
 *.obj
 *.lps
 /src/desktop/pdfcraft_pas.res
+
+# Keep the build inputs from the pinned archives
+/deps/pdfium/*
+!/deps/pdfium/LICENSE
+!/deps/pdfium/licenses/
+!/deps/pdfium/bin/
+/deps/pdfium/bin/*
+!/deps/pdfium/bin/pdfium.dll
+/deps/qpdf/*
+!/deps/qpdf/qpdf-12.4.2-msvc64/
+/deps/qpdf/qpdf-12.4.2-msvc64/*
+!/deps/qpdf/qpdf-12.4.2-msvc64/bin/
+!/deps/qpdf/qpdf-12.4.2-msvc64/bin/qpdf.exe
+!/deps/qpdf/qpdf-12.4.2-msvc64/bin/qpdf30.dll
+/deps/tesseract/*
+!/deps/tesseract/x64/
+!/deps/tesseract/x64/leptonica-1.82.0.dll
+!/deps/tesseract/x64/tesseract50.dll

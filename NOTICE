@@ -1,0 +1,6 @@
+PdfCraft-Pas uses PDFium, qpdf, Tesseract, Leptonica, Tesseract OCR language
+models, Inter fonts, and Lucide icons. See ATTRIBUTION.md for their sources
+and licences. The upstream notices accompany the files under deps/ and
+src/desktop/art/ and are copied into the portable package.
+
+This software is based in part on the work of the Independent JPEG Group.

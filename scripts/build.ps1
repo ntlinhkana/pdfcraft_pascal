@@ -46,7 +46,7 @@ Copy-Item -LiteralPath (Join-Path $port 'LICENSE-MIT'),(Join-Path $port 'LICENSE
 Copy-Item -LiteralPath (Join-Path $port 'deps/pdfium/LICENSE') -Destination (Join-Path $pdfiumNotices 'LICENSE-binaries.txt')
 Get-ChildItem -LiteralPath (Join-Path $port 'deps/pdfium/licenses') -File | Copy-Item -Destination $pdfiumNotices
 Get-ChildItem -LiteralPath (Join-Path $port 'deps/notices') -File | Copy-Item -Destination $licenseDir
-Copy-Item -LiteralPath (Join-Path $port 'ATTRIBUTION.md') -Destination $licenseDir
+Copy-Item -LiteralPath (Join-Path $port 'ATTRIBUTION.md'),(Join-Path $port 'NOTICE') -Destination $licenseDir
 Copy-Item -LiteralPath (Join-Path $port 'src/desktop/art/LICENSE-lucide.txt') -Destination $licenseDir
 Copy-Item -LiteralPath (Join-Path $port 'deps/fonts/OFL-Inter.txt') -Destination $licenseDir
 Copy-Item -LiteralPath (Join-Path $port 'README.md'),(Join-Path $port 'PARITY.md') -Destination $dist
