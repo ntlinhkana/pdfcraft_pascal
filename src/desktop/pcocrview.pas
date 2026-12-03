@@ -14,7 +14,7 @@ function RunOcrFolder(Owner: TForm; const Source, Destination: string;
 implementation
 
 uses Windows, Types, Math, StrUtils, Controls, Graphics, StdCtrls, ExtCtrls, ComCtrls, Dialogs,
-  LCLType, fpjson, pcdocument, pcedits, pcdialogs, pcview, pcocrjobs;
+  LCLType, fpjson, pcdocument, pcedits, pcdialogs, pcview, pcocrjobs, pcocrreview;
 
 type
   TFolderTask = class(TThread)
@@ -61,6 +61,12 @@ type
   end;
 
   TOcrVerify = class(TForm)
+  private type
+    TReviewChange = record
+      PageIndex, WordIndex, Selection: Integer;
+      PreviousWord: TOcrWord;
+      PreviousPage: TOcrPage;
+    end;
   private
     FCommands: TPdfCommands;
     FSettings: TDesktopSettings;
@@ -78,8 +84,9 @@ type
     FWords: TListView;
     FEdit: TEdit;
     FStatus: TLabel;
-    FApply, FNext, FRegion, FUpdate, FCancel, FDictionaryButton: TButton;
+    FApply, FNext, FRegion, FUpdate, FUndo, FCancel, FDictionaryButton: TButton;
     FPages: TOcrPages;
+    FReviewHistory: array of TReviewChange;
     FUpdatingRegion: Boolean;
     FPageIndex, FWordIndex: Integer;
     FSelectedRegion: TPdfRect;
@@ -93,6 +100,10 @@ type
     procedure PickPreview(Sender: TObject);
     procedure NextSuspect(Sender: TObject);
     procedure UpdateWord(Sender: TObject);
+    procedure UndoReview(Sender: TObject);
+    procedure ReviewKey(Sender: TObject; var Key: Word; Shift: TShiftState);
+    procedure Remember(const Change: TReviewChange);
+    procedure SelectWord(Index: Integer);
     procedure EditDictionary(Sender: TObject);
     function IsKnownWord(const Value: string): Boolean;
     procedure SelectRegion(Sender: TObject);
@@ -397,6 +408,8 @@ begin
   Constraints.MinWidth := 660;
   Constraints.MinHeight := 430;
   Font.Assign(AOwner.Font);
+  KeyPreview := True;
+  OnKeyDown := @ReviewKey;
   Header := TPanel.Create(Self);
   Header.Parent := Self;
   Header.Align := alTop;
@@ -448,7 +461,7 @@ begin
   EditPanel := TPanel.Create(Self);
   EditPanel.Parent := Rail;
   EditPanel.Align := alBottom;
-  EditPanel.Height := 79;
+  EditPanel.Height := 113;
   EditPanel.BevelOuter := bvNone;
   LabelText := TLabel.Create(Self);
   LabelText.Parent := EditPanel;
@@ -458,8 +471,10 @@ begin
   FEdit.Parent := EditPanel;
   FEdit.SetBounds(8, 31, 211, 29);
   FEdit.AccessibleName := 'Selected word correction';
+  FEdit.AccessibleDescription := 'Press Enter to store the correction.';
   LabelText.FocusControl := FEdit;
   FUpdate := AddButton(Self, EditPanel, 'Update word', 226, 30, 95, @UpdateWord);
+  FUndo := AddButton(Self, EditPanel, 'Undo review edit', 8, 69, 130, @UndoReview);
   FWords := TListView.Create(Self);
   FWords.Parent := Rail;
   FWords.Align := alClient;
@@ -541,6 +556,7 @@ begin
   FWords.Enabled := not Value;
   FEdit.Enabled := not Value and (FWordIndex >= 0);
   FUpdate.Enabled := FEdit.Enabled;
+  FUndo.Enabled := not Value and (Length(FReviewHistory) > 0);
   FDictionaryButton.Enabled := not Value;
   FApply.Enabled := HasWords;
 end;
@@ -552,9 +568,10 @@ var
   RevisedWords: TOcrWords;
   Region: TPdfRect;
   X, Y: Double;
-  I, N, Total: Integer;
+  I, N, Total, FirstNew: Integer;
   LabelText: string;
   Value: TOcrResult;
+  Change: TReviewChange;
 begin
   if FJob = 0 then Exit;
   if not OcrWorker.TakeResult(FJob, Value) then
@@ -565,6 +582,7 @@ begin
   end;
   FJob := 0;
   FTimer.Enabled := False;
+  FirstNew := -1;
   try
     if Value.Problem <> '' then
     begin
@@ -591,12 +609,19 @@ begin
         RevisedWords[N] := W;
         Inc(N);
       end;
+      FirstNew := N;
       for W in P.Words do
       begin
         RevisedWords[N] := W;
         Inc(N);
       end;
       SetLength(RevisedWords, N);
+      Change := Default(TReviewChange);
+      Change.PageIndex := FPageIndex;
+      Change.WordIndex := -1;
+      Change.Selection := FWordIndex;
+      Change.PreviousPage := FPages[FPageIndex];
+      Remember(Change);
       FPages[FPageIndex].Words := RevisedWords;
       if FPages[FPageIndex].SkipReason <> '' then
         FPageList.Items[FPageIndex] := FSession.Doc.PageLabel(FPages[FPageIndex].Page);
@@ -623,6 +648,7 @@ begin
       end;
     end;
     FillWords;
+    SelectWord(FirstNew);
   finally
     SetBusy(False);
     FUpdatingRegion := False;
@@ -722,14 +748,87 @@ end;
 procedure TOcrVerify.UpdateWord(Sender: TObject);
 var
   K: Integer;
+  Change: TReviewChange;
+  Value: string;
 begin
   K := FWordIndex;
-  if (K < 0) or (K > High(FPages[FPageIndex].Words)) then Exit;
-  FPages[FPageIndex].Words[K].Value := FEdit.Text;
+  if (FJob <> 0) or (K < 0) or (K > High(FPages[FPageIndex].Words)) then Exit;
+  Value := FEdit.Text;
+  if (Length(Value) > MaxOcrCorrectionWordBytes) or (Pos(#0, Value) <> 0) then
+  begin
+    SetStatus('The correction must fit in 4,096 UTF-8 bytes');
+    Exit;
+  end;
+  if Value = FPages[FPageIndex].Words[K].Value then Exit;
+  Change := Default(TReviewChange);
+  Change.PageIndex := FPageIndex;
+  Change.WordIndex := K;
+  Change.Selection := K;
+  Change.PreviousWord := FPages[FPageIndex].Words[K];
+  Remember(Change);
+  FPages[FPageIndex].Words[K].Value := Value;
   FPages[FPageIndex].Words[K].Confidence := 101;
   FillWords;
-  FWords.Selected := FWords.Items[K];
+  SelectWord(K);
+  SetBusy(False);
+end;
+
+procedure TOcrVerify.Remember(const Change: TReviewChange);
+var
+  N: Integer;
+begin
+  N := Length(FReviewHistory);
+  SetLength(FReviewHistory, N + 1);
+  FReviewHistory[N] := Change;
+end;
+
+procedure TOcrVerify.SelectWord(Index: Integer);
+begin
+  if (Index < 0) or (Index >= FWords.Items.Count) then Exit;
+  FWords.Selected := FWords.Items[Index];
   FWords.Selected.MakeVisible(False);
+end;
+
+procedure TOcrVerify.UndoReview(Sender: TObject);
+var
+  Change: TReviewChange;
+  Index: Integer;
+  PageLabel: string;
+begin
+  if (FJob <> 0) or (Length(FReviewHistory) = 0) then Exit;
+  Index := High(FReviewHistory);
+  Change := FReviewHistory[Index];
+  SetLength(FReviewHistory, Index);
+  FPageIndex := Change.PageIndex;
+  if Change.WordIndex >= 0 then
+    FPages[FPageIndex].Words[Change.WordIndex] := Change.PreviousWord
+  else
+  begin
+    FPages[FPageIndex] := Change.PreviousPage;
+    PageLabel := FSession.Doc.PageLabel(Change.PreviousPage.Page);
+    if Change.PreviousPage.SkipReason <> '' then PageLabel := PageLabel + ' (skipped)';
+    FPageList.Items[FPageIndex] := PageLabel;
+  end;
+  FPageList.ItemIndex := FPageIndex;
+  FillWords;
+  SelectWord(Change.Selection);
+  SetBusy(False);
+end;
+
+procedure TOcrVerify.ReviewKey(Sender: TObject; var Key: Word; Shift: TShiftState);
+begin
+  if (Key = VK_RETURN) and (Shift = []) and FEdit.Focused then
+  begin
+    Key := 0;
+    UpdateWord(Self);
+  end
+  else if (Key = Ord('Z')) and (Shift = [ssCtrl]) and FUndo.Enabled then
+  begin
+    if FEdit.Focused and (FWordIndex >= 0) and
+      (FEdit.Text <> FPages[FPageIndex].Words[FWordIndex].Value) then Exit;
+    Key := 0;
+    UndoReview(Self);
+  end;
 end;
 
 function TOcrVerify.IsKnownWord(const Value: string): Boolean;
