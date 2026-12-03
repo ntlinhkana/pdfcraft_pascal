@@ -4,7 +4,7 @@ unit pcprintview;
 
 interface
 
-uses Forms, fpjson, pcbase, pcsession, pcprinting, pcchrome;
+uses Windows, Forms, fpjson, pcbase, pcsession, pcprinting, pcchrome;
 
 type
   TPrintDestination = (pdCancel, pdPdf, pdPrinter);
@@ -12,13 +12,14 @@ type
 function ConfigurePrint(Owner: TForm; Session: TPdfSession; CurrentPage: Integer;
   const Selected: TIntArray; Settings: TJSONObject; const Theme: TChromeTheme;
   const Selection: TPdfRect;
-  out Config: TPrintConfig; out Paper, Orientation: string; out AsImage: Boolean): TPrintDestination;
+  out Config: TPrintConfig; out Paper, Orientation: string; out AsImage: Boolean;
+  out Device: HDC): TPrintDestination;
 function PrintArguments(const Config: TPrintConfig; const Paper, Orientation: string;
   AsImage: Boolean): TJSONObject;
 
 implementation
 
-uses Classes, SysUtils, Math, Types, Windows, Controls, StdCtrls, ExtCtrls, Graphics,
+uses Classes, SysUtils, Math, Types, Controls, StdCtrls, ExtCtrls, Graphics,
   LCLType, pcdocument, pcrenderpipe, pcgeometry;
 
 const
@@ -85,6 +86,7 @@ type
     FQueued, FUpdating, FAsImage: Boolean;
     FDue: QWord;
     FConfig: TPrintConfig;
+    FDevice: HDC;
     FPaperName, FOrientationName: string;
     FDestination: TPrintDestination;
     procedure Changed(Sender: TObject);
@@ -366,8 +368,8 @@ begin
   BorderStyle := bsSizeable;
   Position := poOwnerFormCenter;
   KeyPreview := True;
-  ClientWidth := 900;
-  ClientHeight := 610;
+  ClientWidth := 1114;
+  ClientHeight := 756;
   Constraints.MinWidth := 700;
   Constraints.MinHeight := 440;
   Footer := Panel(Self, alBottom, 0, 51);
@@ -376,7 +378,7 @@ begin
   FStatus.AccessibleName := 'Print preview status';
   FStatus.AutoSize := False;
   FStatus.WordWrap := True;
-  FStatus.Width := 280;
+  FStatus.Width := ClientWidth - FooterButtons.Width - 32;
   FStatus.Height := 37;
   FStatus.Anchors := [akLeft, akTop, akRight];
   FooterButton('Cancel', 10, 77, @Cancel).Cancel := True;
@@ -486,6 +488,7 @@ begin
     FWorker.WaitFor;
     FWorker.Free;
   end;
+  if FDevice <> 0 then DeleteDC(FDevice);
   inherited Destroy;
 end;
 
@@ -666,6 +669,8 @@ end;
 procedure TPrintForm.Confirm(Sender: TObject);
 var
   Paper: TPageSize;
+  Copies: Integer;
+  Collate: Boolean;
 begin
   if not ReadOptions(FConfig, Paper) then Exit;
   FAsImage := FImagePdf.Checked or not FImagePdf.Enabled;
@@ -678,7 +683,25 @@ begin
   FPaperName := Trim(FPaper.Text);
   if SameText(FPaperName, 'Match page') then FPaperName := 'page';
   FOrientationName := LowerCase(FOrientation.Text);
-  if Sender = FSave then FDestination := pdPdf else FDestination := pdPrinter;
+  if Sender = FSave then FDestination := pdPdf
+  else
+  begin
+    try
+      if not PickPrintDevice(Handle, FDevice, Copies, Collate) then Exit;
+    except
+      on E: EPdf do
+      begin
+        FStatus.Caption := E.Message;
+        Exit;
+      end;
+    end;
+    if Copies > 1 then
+    begin
+      FConfig.Copies := Copies;
+      FConfig.Collate := Collate;
+    end;
+    FDestination := pdPrinter;
+  end;
   ModalResult := mrOk;
 end;
 
@@ -700,11 +723,13 @@ end;
 function ConfigurePrint(Owner: TForm; Session: TPdfSession; CurrentPage: Integer;
   const Selected: TIntArray; Settings: TJSONObject; const Theme: TChromeTheme;
   const Selection: TPdfRect;
-  out Config: TPrintConfig; out Paper, Orientation: string; out AsImage: Boolean): TPrintDestination;
+  out Config: TPrintConfig; out Paper, Orientation: string; out AsImage: Boolean;
+  out Device: HDC): TPrintDestination;
 var
   Dialog: TPrintForm;
 begin
   Result := pdCancel;
+  Device := 0;
   Dialog := TPrintForm.CreatePrint(Owner, Session, CurrentPage, Selected, Settings, Theme, Selection);
   try
     if Dialog.ShowModal = mrOk then
@@ -723,7 +748,12 @@ begin
       Settings.Booleans['print_marks'] := Config.Marks;
       Settings.Booleans['print_image'] := Dialog.FImagePdf.Checked;
     end;
-    if Result <> pdCancel then Settings.Strings['print_paper'] := Dialog.FPaper.Text;
+    if Result <> pdCancel then
+    begin
+      Settings.Strings['print_paper'] := Dialog.FPaper.Text;
+      Device := Dialog.FDevice;
+      Dialog.FDevice := 0;
+    end;
   finally
     Dialog.Free;
   end;

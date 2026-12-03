@@ -888,8 +888,7 @@ var
   Config: TPrintConfig;
   Destination: TPrintDestination;
   Device, PrintDevice: HDC;
-  Copies: Integer;
-  Collate, AsImage: Boolean;
+  AsImage: Boolean;
   Path, Paper, Orientation: string;
   Params: TJSONObject;
   Report: TJSONData;
@@ -905,30 +904,23 @@ begin
     if not FOrganizing and (Length(Selection) = 1) then Selection := nil;
   end;
   Destination := ConfigurePrint(Self, S, Page, Selection, FSettings.Data, FTheme, Area,
-    Config, Paper, Orientation, AsImage);
-  SaveSettings;
-  if Destination = pdCancel then Exit;
-  if Destination = pdPdf then
-  begin
-    if not PickSave(ChangeFileExt(S.Title, '') + '_Print.pdf', 'PDF documents|*.pdf', 'pdf', Path) then Exit;
-    Params := PrintArguments(Config, Paper, Orientation, AsImage);
-    Params.Add('out', Path);
-    Report := ExportWithProgress(Self, S, 'Save print-ready PDF', 'Preparing print sheets…',
-      'doc_print', Params, FTheme);
-    try
-      if Report <> nil then UpdateStatus('Saved ' + ExtractFileName(Path));
-    finally
-      Report.Free;
-    end;
-    Exit;
-  end;
-  Device := 0;
-  if not PickPrintDevice(Handle, Device, Copies, Collate) then Exit;
+    Config, Paper, Orientation, AsImage, Device);
   try
-    if Copies > 1 then
+    SaveSettings;
+    if Destination = pdCancel then Exit;
+    if Destination = pdPdf then
     begin
-      Config.Copies := Copies;
-      Config.Collate := Collate;
+      if not PickSave(ChangeFileExt(S.Title, '') + '_Print.pdf', 'PDF documents|*.pdf', 'pdf', Path) then Exit;
+      Params := PrintArguments(Config, Paper, Orientation, AsImage);
+      Params.Add('out', Path);
+      Report := ExportWithProgress(Self, S, 'Save print-ready PDF', 'Preparing print sheets…',
+        'doc_print', Params, FTheme);
+      try
+        if Report <> nil then UpdateStatus('Saved ' + ExtractFileName(Path));
+      finally
+        Report.Free;
+      end;
+      Exit;
     end;
     PrintDevice := Device;
     Device := 0;
