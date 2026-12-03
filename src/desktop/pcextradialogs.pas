@@ -463,13 +463,12 @@ var
   View: TMemo;
   CloseButton: TButton;
 begin
-  Dialog := TForm.CreateNew(Owner);
+  Dialog := TModalLayoutForm.CreateNew(Owner);
   try
     Dialog.Caption := Title;
     Dialog.Position := poOwnerFormCenter;
     Dialog.ClientWidth := 655;
     Dialog.ClientHeight := 480;
-    Dialog.Font.Assign(Owner.Font);
     Bottom := TPanel.Create(Dialog);
     Bottom.Parent := Dialog;
     Bottom.Align := alBottom;

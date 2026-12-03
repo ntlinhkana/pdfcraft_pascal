@@ -8,6 +8,12 @@ uses Classes, SysUtils, Types, Controls, Graphics, Forms, StdCtrls, ExtCtrls,
   ComCtrls, fpjson, pcbase, pcchrome, pcdocument, pcsession;
 
 type
+  TModalLayoutForm = class(TForm)
+  public
+    constructor CreateNew(AOwner: TComponent; Num: Integer = 0); override;
+    function ShowModal: Integer; override;
+  end;
+
   TPaletteItem = record
     Id: Integer;
     LabelText, Section, Keywords: string;
@@ -69,7 +75,7 @@ type
     AltText: TMemo;
   end;
 
-  TPdfTextEditForm = class(TForm)
+  TPdfTextEditForm = class(TModalLayoutForm)
   protected
     procedure KeyDown(var Key: Word; Shift: TShiftState); override;
   end;
@@ -404,15 +410,34 @@ begin
   Result.Locked := Locked;
 end;
 
+constructor TModalLayoutForm.CreateNew(AOwner: TComponent; Num: Integer);
+begin
+  inherited CreateNew(AOwner, Num);
+  // These callers add the controls after CreateNew has returned. Let LCL
+  // scale the complete dialog once its design-coordinate layout is ready.
+  Scaled := False;
+  if AOwner is TForm then
+  begin
+    Font.Name := TForm(AOwner).Font.Name;
+    Font.Size := TForm(AOwner).Font.Size;
+    Font.Style := TForm(AOwner).Font.Style;
+  end;
+end;
+
+function TModalLayoutForm.ShowModal: Integer;
+begin
+  Scaled := True;
+  Result := inherited ShowModal;
+end;
+
 function NewDialog(Owner: TForm; const Title: string; Width, Height: Integer): TForm;
 begin
-  Result := TForm.CreateNew(Owner);
+  Result := TModalLayoutForm.CreateNew(Owner);
   Result.Caption := Title;
   Result.Position := poOwnerFormCenter;
   Result.BorderStyle := bsDialog;
   Result.ClientWidth := Width;
   Result.ClientHeight := Height;
-  Result.Font.Assign(Owner.Font);
 end;
 
 function AddButton(Owner: TForm; const Caption: string; Right, ModalCode: Integer): TButton;
@@ -809,7 +834,6 @@ begin
     Dialog.ClientHeight := 323;
     Dialog.KeyPreview := True;
     Dialog.Color := Theme.Surface;
-    Dialog.Font.Assign(Owner.Font);
     Dialog.Font.Color := Theme.Text;
     Memo := TPdfTextMemo.Create(Dialog);
     Memo.Parent := Dialog;
