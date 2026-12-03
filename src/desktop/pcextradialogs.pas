@@ -10,6 +10,8 @@ type
   TCompareOutput = (coClosed, coMarked, coPdfReport);
 
 procedure ShowReport(Owner: TForm; const Title: string; Report: TJSONData);
+function ChooseAccessibilityFix(Owner: TForm; Report: TJSONObject; CanFix: Boolean;
+  out Rule: string): Boolean;
 procedure ShowPlainText(Owner: TForm; const Title, Content: string);
 function CompareDocuments(Owner: TForm; First, Second: TPdfSession;
   out OutputPdf: TBytes; out CommentCount, FirstMarkedPage: Integer): TCompareOutput;
@@ -66,6 +68,17 @@ type
     procedure SaveClick(Sender: TObject);
   public
     constructor CreateReport(AOwner: TForm; const ReportTitle: string; Report: TJSONData);
+  end;
+
+  TAccessibilityReportForm = class(TReportForm)
+  private
+    FChecks: TListView;
+    FFix: TButton;
+    FCanFix: Boolean;
+    function SelectedRule: string;
+    procedure SelectionChanged(Sender: TObject; Item: TListItem; Selected: Boolean);
+  public
+    constructor CreateChecks(AOwner: TForm; Report: TJSONObject; CanFix: Boolean);
   end;
 
   TCompareForm = class(TForm)
@@ -286,6 +299,133 @@ begin
   Dialog := TReportForm.CreateReport(Owner, Title, Report);
   try
     Dialog.ShowModal;
+  finally
+    Dialog.Free;
+  end;
+end;
+
+constructor TAccessibilityReportForm.CreateChecks(AOwner: TForm; Report: TJSONObject; CanFix: Boolean);
+var
+  Bottom, Actions: TPanel;
+  CloseButton: TButton;
+  Row: TListItem;
+  Check: TJSONObject;
+  Checks: TJSONArray;
+  I: Integer;
+  CheckName, Status: string;
+
+  procedure AddColumn(const CaptionText: string; ColumnWidth: Integer);
+  var
+    Column: TListColumn;
+  begin
+    Column := FChecks.Columns.Add;
+    Column.Caption := CaptionText;
+    Column.Width := ColumnWidth;
+  end;
+
+begin
+  inherited CreateNew(AOwner);
+  FReport := Report;
+  FCanFix := CanFix;
+  Caption := 'Accessibility properties';
+  Position := poOwnerFormCenter;
+  ClientWidth := 710;
+  ClientHeight := 382;
+  Font.Assign(AOwner.Font);
+  Constraints.MinWidth := 600;
+  Constraints.MinHeight := 300;
+  Bottom := TPanel.Create(Self);
+  Bottom.Parent := Self;
+  Bottom.Align := alBottom;
+  Bottom.BevelOuter := bvNone;
+  Bottom.Height := 46;
+  Button(Self, Bottom, 'Save report…', 12, 8, 115, @SaveClick);
+  Actions := TPanel.Create(Self);
+  Actions.Parent := Bottom;
+  Actions.Align := alRight;
+  Actions.Width := 272;
+  Actions.BevelOuter := bvNone;
+  FFix := Button(Self, Actions, 'Fix selected check', 0, 8, 145, nil);
+  FFix.ModalResult := mrOk;
+  FFix.Default := True;
+  CloseButton := Button(Self, Actions, 'Close', 156, 8, 102, nil);
+  CloseButton.Cancel := True;
+  CloseButton.ModalResult := mrCancel;
+  FChecks := TListView.Create(Self);
+  FChecks.Parent := Self;
+  FChecks.Align := alClient;
+  FChecks.ViewStyle := vsReport;
+  FChecks.ReadOnly := True;
+  FChecks.RowSelect := True;
+  FChecks.HideSelection := False;
+  FChecks.AccessibleName := 'Accessibility checks';
+  AddColumn('Check', 186);
+  AddColumn('Result', 100);
+  AddColumn('Details', 392);
+  Checks := Report.Arrays['checks'];
+  for I := 0 to Checks.Count - 1 do
+  begin
+    Check := Checks.Objects[I];
+    CheckName := Check.Strings['check'];
+    case CheckName of
+      'document_title': CheckName := 'Document title';
+      'document_language': CheckName := 'Primary language';
+      'tag_tree': CheckName := 'Structure tags';
+      'figure_alt_text': CheckName := 'Figure alternate text';
+      'bookmark_names': CheckName := 'Bookmark names';
+      'long_document_outline': CheckName := 'Bookmarks in long documents';
+      'window_title': CheckName := 'Title bar';
+      'tab_order': CheckName := 'Tab order';
+      'reading_order': CheckName := 'Reading order';
+    end;
+    Status := Check.Strings['status'];
+    case Status of
+      'pass': Status := 'Passed';
+      'fail': Status := 'Failed';
+      'manual': Status := 'Manual review';
+      'not_applicable': Status := 'Not applicable';
+    end;
+    Row := FChecks.Items.Add;
+    Row.Caption := CheckName;
+    Row.SubItems.Add(Status);
+    Row.SubItems.Add(Check.Strings['detail']);
+  end;
+  FChecks.OnSelectItem := @SelectionChanged;
+  if FChecks.Items.Count > 0 then FChecks.Selected := FChecks.Items[0];
+  FFix.Enabled := SelectedRule <> '';
+  ActiveControl := FChecks;
+end;
+
+function TAccessibilityReportForm.SelectedRule: string;
+var
+  Check: TJSONObject;
+begin
+  Result := '';
+  if not FCanFix or (FChecks.Selected = nil) then Exit;
+  Check := TJSONObject(FReport).Arrays['checks'].Objects[FChecks.Selected.Index];
+  if Check.Strings['status'] <> 'fail' then Exit;
+  case Check.Strings['check'] of
+    'document_title', 'window_title': Result := 'title';
+    'document_language': Result := 'primary-language';
+    'tab_order': Result := 'tab-order';
+  end;
+end;
+
+procedure TAccessibilityReportForm.SelectionChanged(Sender: TObject; Item: TListItem; Selected: Boolean);
+begin
+  FFix.Enabled := SelectedRule <> '';
+end;
+
+function ChooseAccessibilityFix(Owner: TForm; Report: TJSONObject; CanFix: Boolean;
+  out Rule: string): Boolean;
+var
+  Dialog: TAccessibilityReportForm;
+begin
+  Rule := '';
+  Dialog := TAccessibilityReportForm.CreateChecks(Owner, Report, CanFix);
+  try
+    if Dialog.ShowModal = mrOk then Rule := Dialog.SelectedRule;
+    Result := Rule <> '';
   finally
     Dialog.Free;
   end;

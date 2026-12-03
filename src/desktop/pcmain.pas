@@ -42,12 +42,14 @@ type
     Zoom: Double;
     BookmarkFilter: string;
     InitialNavigation: string;
+    WindowTitle: string;
     Expanded: array of Boolean;
     BackViews, ForwardViews: TIntArray;
     HighlightFields, RightBinding, OpensFullScreen, OpensRead: Boolean;
     ReloadNoticeShown: Boolean;
     PendingFillLock, FormNoticeDismissed: Boolean;
-    RecoveryVersion: Integer;
+    RecoveryVersion, TitleVersion: Integer;
+    procedure RefreshWindowTitle(Initial: TJSONObject);
   end;
 
   TMainWindow = class(TForm)
@@ -1711,6 +1713,30 @@ begin
     if ViewAt(I).Session = Session then Exit(ViewAt(I));
 end;
 
+procedure TDocumentView.RefreshWindowTitle(Initial: TJSONObject);
+var
+  ReadOptions: TJSONObject;
+begin
+  if TitleVersion = Session.Version then Exit;
+  TitleVersion := Session.Version;
+  WindowTitle := '';
+  ReadOptions := nil;
+  try
+    try
+      if Initial = nil then
+      begin
+        ReadOptions := ReadInitialView(Session.Doc);
+        Initial := ReadOptions;
+      end;
+      if Initial.Get('display_title', False) then WindowTitle := Trim(Session.Doc.Metadata('Title'));
+    except
+      on E: EPdf do WindowTitle := '';
+    end;
+  finally
+    ReadOptions.Free;
+  end;
+end;
+
 function TMainWindow.AddView(Session: TPdfSession; Layout: TViewLayout; UseDocumentLayout: Boolean): TDocumentView;
 var
   Initial: TJSONObject;
@@ -1726,11 +1752,13 @@ begin
   Result.ThumbSize := 100;
   Result.Page := 1;
   Result.RecoveryVersion := -1;
+  Result.TitleVersion := -1;
   try
     Initial := ReadInitialView(Session.Doc);
     try
       Result.Page := Initial.Get('page', 1);
       Result.RightBinding := Initial.Get('binding', 'left') = 'right';
+      Result.RefreshWindowTitle(Initial);
       if UseDocumentLayout then
       begin
         LayoutValue := Initial.Get('layout', 'default');
@@ -1851,6 +1879,7 @@ begin
       if Session <> nil then
       begin
         FSnapshotVersion := Session.Version;
+        FView.RefreshWindowTitle(nil);
         try
           FView.FormCount := FormFieldCount(Session.Doc);
         except
@@ -2001,7 +2030,9 @@ begin
   if not FPageBox.Focused then FPageBox.Text := LabelText;
   FPageCount.Caption := IntToStr(S.Doc.PageCount);
   OverlayStatus;
-  Caption := S.Title + UTF8String(' — PdfCraft-Pas');
+  DisplayText := S.Title;
+  if (FView <> nil) and (FView.Session = S) and (FView.WindowTitle <> '') then DisplayText := FView.WindowTitle;
+  Caption := DisplayText + UTF8String(' — PdfCraft-Pas');
   DisplayText := Format('Page %d of %d', [FViewer.Page, S.Doc.PageCount]);
   if LabelText <> IntToStr(FViewer.Page) then DisplayText := DisplayText + UTF8String('  ·  ') + LabelText;
   if S.Dirty then DisplayText := DisplayText + UTF8String('  ·  Unsaved changes');

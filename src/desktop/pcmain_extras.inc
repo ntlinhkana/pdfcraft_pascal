@@ -671,7 +671,7 @@ var
   OutputPdf: TBytes;
   I, P, CommentCount, FirstMarkedPage: Integer;
   Detached, Decorative: Boolean;
-  Path, Password, BookmarkTitle, Options, Choice, Alt: string;
+  Path, Password, BookmarkTitle, Options, Choice, Alt, Rule, Value: string;
 begin
   S := ActiveSession;
   P := FViewer.Page;
@@ -732,14 +732,32 @@ begin
           Apply('doc_set_language', TJSONObject.Create(['language', Inputs[0].Value]));
       end;
     daA11y:
-      begin
-        Info := Command('accessibility_check', nil);
+      repeat
+        Info := Command('accessibility_check', TJSONObject.Create(['doc', S.Number]));
         try
-          ShowReport(Self, 'Accessibility properties', Info);
+          if not ChooseAccessibilityFix(Self, TJSONObject(Info), pcModify in S.Doc.Access.Allowed, Rule) then Exit;
+          Value := '';
+          case Rule of
+            'primary-language':
+              begin
+                Inputs := TDialogFields.Create(Field('Language tag', TJSONObject(Info).Get('language', '')));
+                if not EditFields(Self, 'Set document language', Inputs, 'Apply') then Continue;
+                Value := Inputs[0].Value;
+              end;
+            'title':
+              begin
+                Value := TJSONObject(Info).Get('title', '');
+                if Trim(Value) = '' then Value := ChangeFileExt(S.Title, '');
+                Inputs := TDialogFields.Create(Field('Document title', Value));
+                if not EditFields(Self, 'Set document title', Inputs, 'Apply') then Continue;
+                Value := Inputs[0].Value;
+              end;
+          end;
+          Apply('accessibility_fix', TJSONObject.Create(['doc', S.Number, 'rule', Rule, 'value', Value]));
         finally
           Info.Free;
         end;
-      end;
+      until False;
     daA11yAlt:
       begin
         Info := Command('accessibility_figures', nil);

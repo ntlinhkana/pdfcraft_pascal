@@ -35,7 +35,8 @@ const
 
 function RotatePdf(Doc: TPdfDocument; const Pages: TIntArray; Degrees: Integer): TBytes;
 function DeletePdf(Doc: TPdfDocument; const Pages: TIntArray): TBytes;
-function MetadataPdf(Doc: TPdfDocument; Fields: TStrings): TBytes;
+function DisplaysDocumentTitle(Q: TQPdf): Boolean;
+function MetadataPdf(Doc: TPdfDocument; Fields: TStrings; DisplayTitle: Boolean = False): TBytes;
 function SetPageLabelPdf(Doc: TPdfDocument; Page: Integer; const LabelText: string): TBytes;
 function ProtectPdf(Doc: TPdfDocument; const UserPass, OwnerPass: UTF8String;
   Allowed: TPdfCapabilities): TBytes;
@@ -137,10 +138,19 @@ begin
   Result := ReorderPdf(Doc, Keep);
 end;
 
-function MetadataPdf(Doc: TPdfDocument; Fields: TStrings): TBytes;
+function DisplaysDocumentTitle(Q: TQPdf): Boolean;
+var
+  Flag: TQObj;
+begin
+  Flag := Q.Key(Q.Key(Q.Root, '/ViewerPreferences'), '/DisplayDocTitle');
+  Result := (Flag <> 0) and (qpdf_oh_is_bool(Q.Handle, Flag) <> 0) and
+    (qpdf_oh_get_bool_value(Q.Handle, Flag) <> 0);
+end;
+
+function MetadataPdf(Doc: TPdfDocument; Fields: TStrings; DisplayTitle: Boolean): TBytes;
 var
   Q: TQPdf;
-  Info, Trailer: TQObj;
+  Info, Trailer, Prefs: TQObj;
   Key, Value: string;
   Changed: Boolean;
   I, N: Integer;
@@ -169,8 +179,20 @@ begin
       if Value = '' then Q.Remove(Info, '/' + Key)
       else Q.Put(Info, '/' + Key, Q.NewText(Value));
     end;
-    if Changed then Result := SaveObjects(Doc, Q, TQObjects.Create(Info))
-    else Result := Doc.Bytes;
+    if DisplayTitle and not DisplaysDocumentTitle(Q) then
+    begin
+      Prefs := Q.Key(Q.Root, '/ViewerPreferences');
+      if not Q.IsDict(Prefs) then
+      begin
+        Prefs := Q.NewDict;
+        Q.Put(Q.Root, '/ViewerPreferences', Prefs);
+      end;
+      Q.Put(Prefs, '/DisplayDocTitle', qpdf_oh_new_bool(Q.Handle, 1));
+      Changed := True;
+    end;
+    if not Changed then Exit(Doc.Bytes);
+    if DisplayTitle then Result := Q.Edited
+    else Result := SaveObjects(Doc, Q, TQObjects.Create(Info));
   finally
     Q.Free;
   end;

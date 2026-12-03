@@ -48,6 +48,8 @@ The **Fields** panel opens properties for the selected field. On PDFs with XFA, 
 
 Use **Add alternate text** in the command palette to choose a tagged figure and edit its description. For decorative page artwork, choose **Mark as decorative** to keep it visible and remove it from the document’s tag tree. Save the PDF to keep the change. Automation exposes both options through `accessibility_figures` and `accessibility_set_alt`.
 
+Open **Accessibility properties** to review the document checks. Select a failed language, title, or tab order check and choose **Fix selected check**. Each fix can be undone before or after saving. Automation exposes the same fixes through `accessibility_fix`.
+
 **Edit a PDF → Edit text and images** selects artwork on the page. Drag it or a corner, or press `Shift+F10` for transforms, reversible cropping, export and other actions. **Choose artwork** reaches the same menu from the keyboard. **Document properties → Initial View** controls how the saved PDF opens.
 
 **Export a PDF** writes editable DOCX text, HTML with inline images, Markdown, RTF, or a PowerPoint presentation with one page image per slide. **Redact a PDF** marks rectangles or text matches. **Export redacted copy → Preserve unmarked text** removes marked content from a new file and retains text outside those areas. Choose **Image-only copy** when the source uses shared or partly covered graphics that cannot be removed without changing surrounding content. Image-only copies contain page pixels.

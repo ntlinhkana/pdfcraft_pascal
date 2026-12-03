@@ -12,6 +12,9 @@ function AddAttachment(Doc: TPdfDocument; const Name, Description: string; const
 function RemoveAttachment(Doc: TPdfDocument; const Name: string): TBytes;
 function SetDocumentLanguage(Doc: TPdfDocument; const Language: string): TBytes;
 function AccessibilityChecks(Doc: TPdfDocument): TJSONObject;
+function FixAccessibility(Doc: TPdfDocument; const Rule, Value, FileName: string;
+  out EditName: string): TBytes;
+function AccessibilityRuleStatus(Doc: TPdfDocument; const Rule: string): string;
 function AccessibilityFigures(Doc: TPdfDocument): TJSONObject;
 function SetFigureAltText(Doc: TPdfDocument; Number: Integer; const Text: string): TBytes;
 function SanitizePdf(Doc: TPdfDocument; Metadata, Attachments, Actions: Boolean): TBytes;
@@ -20,7 +23,8 @@ function ComparePdf(Left, Right: TPdfDocument; Raster, Text: Boolean; MaxPagePai
 
 implementation
 
-uses Classes, Types, Windows, Math, FGL, pcpages, pcedits, pcqpdf, pcqpdfapi, pccomparetext, pcgeometry;
+uses Classes, Types, Windows, Math, FGL, pcpages, pcedits, pcqpdf, pcqpdfapi, pccomparetext, pcgeometry,
+  pcfieldedit;
 
 type
   TSeenObjects = specialize TFPGMap<Int64, Boolean>;
@@ -322,12 +326,90 @@ begin
   end;
 end;
 
+function PagesWithoutStructureOrder(Q: TQPdf): Integer;
+var
+  I: Integer;
+  Page: TQObj;
+begin
+  Result := 0;
+  for I := 1 to Q.PageCount do
+  begin
+    Page := Q.Page(I);
+    if (Q.Count(Q.Key(Page, '/Annots')) > 0) and (Q.NameValue(Q.Key(Page, '/Tabs')) <> '/S') then
+      Inc(Result);
+  end;
+end;
+
+function FixAccessibility(Doc: TPdfDocument; const Rule, Value, FileName: string;
+  out EditName: string): TBytes;
+var
+  Text, Extension: string;
+  Fields: TStringList;
+  Pages: TIntArray;
+  I: Integer;
+begin
+  Text := Trim(Value);
+  case Rule of
+    'primary-language':
+      begin
+        if Text = '' then raise EPdf.Create('Enter the document language, for example en-US');
+        EditName := 'Change initial view';
+        Result := SetDocumentLanguage(Doc, Text);
+      end;
+    'title':
+      begin
+        EditName := 'Set document title';
+        if Text = '' then Text := Doc.Metadata('Title');
+        if Trim(Text) = '' then
+        begin
+          Text := FileName;
+          Extension := ExtractFileExt(Text);
+          if (Extension = '.pdf') or (Extension = '.PDF') then Text := ChangeFileExt(Text, '');
+        end;
+        Fields := TStringList.Create;
+        try
+          Fields.Add('Title=' + Text);
+          Result := MetadataPdf(Doc, Fields, True);
+        finally
+          Fields.Free;
+        end;
+      end;
+    'tab-order':
+      begin
+        EditName := 'Set tab order';
+        SetLength(Pages, Doc.PageCount);
+        for I := 0 to High(Pages) do Pages[I] := I + 1;
+        Result := SetTabOrder(Doc, Pages, 'structure');
+      end;
+    else raise EPdf.Create('No automatic accessibility fix for ' + Rule);
+  end;
+end;
+
+function AccessibilityRuleStatus(Doc: TPdfDocument; const Rule: string): string;
+var
+  Q: TQPdf;
+  Passed: Boolean;
+begin
+  Q := Doc.OpenObjects;
+  try
+    case Rule of
+      'primary-language': Passed := Trim(Q.TextValue(Q.Key(Q.Root, '/Lang'))) <> '';
+      'title': Passed := (Trim(Doc.Metadata('Title')) <> '') and DisplaysDocumentTitle(Q);
+      'tab-order': Passed := PagesWithoutStructureOrder(Q) = 0;
+      else raise EPdf.Create('No automatic accessibility fix for ' + Rule);
+    end;
+    if Passed then Result := 'passed' else Result := 'failed';
+  finally
+    Q.Free;
+  end;
+end;
+
 function AccessibilityChecks(Doc: TPdfDocument): TJSONObject;
 var
   Q: TQPdf;
-  Root, Tree, Item, RoleMap: TQObj;
+  Root, Tree, RoleMap: TQObj;
   Checks: TJSONArray;
-  Budget, Figures, Missing, EmptyOutline, I: Integer;
+  Budget, Figures, Missing, EmptyOutline, BadTabOrder, I: Integer;
   Lang, TitleText: string;
   Bookmarks: TBookmarks;
 
@@ -376,6 +458,7 @@ begin
     EmptyOutline := 0;
     for I := 0 to High(Bookmarks) do
       if Trim(Bookmarks[I].Title) = '' then Inc(EmptyOutline);
+    BadTabOrder := PagesWithoutStructureOrder(Q);
     Checks := TJSONArray.Create;
     Result := TJSONObject.Create(['checks', Checks, 'language', Lang, 'title', TitleText]);
     try
@@ -387,9 +470,9 @@ begin
       CheckFlag('bookmark_names', IntToStr(EmptyOutline) + ' empty bookmark titles', EmptyOutline = 0);
       if Doc.PageCount >= 21 then CheckFlag('long_document_outline', IntToStr(Length(Bookmarks)) + ' bookmarks',
         Length(Bookmarks) > 0);
-      Item := Q.Key(Q.Key(Root, '/ViewerPreferences'), '/DisplayDocTitle');
-      CheckFlag('window_title', 'Use the document title in the title bar', (not Q.IsNull(Item)) and
-        (qpdf_oh_unparse(Q.Handle, Item) = 'true'));
+      CheckFlag('window_title', 'Use the document title in the title bar', DisplaysDocumentTitle(Q));
+      CheckFlag('tab_order', IntToStr(BadTabOrder) + ' pages with annotations lack structure-order tabbing',
+        BadTabOrder = 0);
       Entry('reading_order', 'manual', 'Review page content and tags in reading order');
     except
       Result.Free;
