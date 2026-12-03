@@ -93,11 +93,13 @@ type
     FVersion: Integer;
     FWorker, FPreviewWorker: TTileWorker;
     FScrollClock: TScrollFrameClock;
-    FScrollTime, FScrollFrequency: Int64;
+    FScrollTime, FScrollFrequency, FLastWheelTime: Int64;
     FScrollSequence: WParam;
     FScrollTarget: TPoint;
     FScrollX, FScrollY: Double;
-    FLayoutWidth, FLayoutHeight: Integer;
+    FLayoutWidth, FLayoutHeight, FDisplayPPI: Integer;
+    FWheelBurst: Integer;
+    FLastWheelDirection: TPoint;
     FScrollSpeed: TScrollSpeed;
     FWheelRemainderX, FWheelRemainderY: Integer;
     FWheelAnimating: Boolean;
@@ -112,7 +114,7 @@ type
     FRightBinding: Boolean;
     FSize, FBaseSize: TPagePlacements;
     FPage, FRotation, FOffsetX, FOffsetY, FDocW, FDocH: Integer;
-    FZoom, FFit: Double;
+    FZoom, FFit, FRasterScale: Double;
     FBackground, FPaper, FBorder, FTextColor, FAccent: TColor;
     FMatches: TTextMatches;
     FFirstMatchPaintAt: QWord;
@@ -243,7 +245,7 @@ procedure DrawPixels(DC: HDC; const Pixels: TPixels; X, Y: Integer);
 
 implementation
 
-uses LCLIntf, pcgeometry, pcfillmarks;
+uses LCLIntf, Win32Int, pcgeometry, pcfillmarks;
 
 const
   FlowLayouts = [vlContinuous, vlTwoUpContinuous, vlTwoUpContinuousCover];
@@ -259,7 +261,7 @@ const
   VisiblePriority = 1;
   NearbyPriority = 2;
   ScrollCancelDelay = 48;
-  WheelLinePixels: array[TScrollSpeed] of Integer = (50, 100, 200);
+  WheelNotchPoints: array[TScrollSpeed] of Integer = (50, 100, 200);
   KeyScrollPixels: array[TScrollSpeed] of Integer = (20, 40, 80);
 
 function SameSurface(const A, B: TTileKey): Boolean;
@@ -612,6 +614,8 @@ begin
   FVersion := -1;
   FZoom := 0;
   FFit := 1;
+  FDisplayPPI := Screen.PixelsPerInch;
+  FRasterScale := FDisplayPPI / 72;
   FMatchPage := -1;
   FSelectionPage := -1;
   FAnchor := -1;
@@ -770,6 +774,7 @@ end;
 procedure TPageView.Arrange;
 var
   I, J, W, H, Y, Group, Limit, First, Last, Row, RowEnd, RowWidth, RowViewWidth, X: Integer;
+  PixelsPerPoint: Double;
 
   function BaseWidth(Index: Integer): Integer;
   begin
@@ -794,6 +799,9 @@ begin
     Exit;
   end;
   if (ClientWidth < 1) or (ClientHeight < 1) then Exit;
+  if HandleAllocated then FDisplayPPI := Win32Int.GetDpiForWindow(Handle);
+  if FDisplayPPI < 1 then FDisplayPPI := Screen.PixelsPerInch;
+  PixelsPerPoint := FDisplayPPI / 72;
   I := EnsureRange(FPage - 1, 0, High(FBaseSize));
   Group := SpreadStart(I);
   Limit := SpreadEnd(Group);
@@ -806,12 +814,13 @@ begin
   end;
   if FZoom <= 0 then
   begin
-    FFit := Max(0.05, (ClientWidth - 3 * PageGap) / Max(1, W));
-    if FZoom = -1 then FFit := Min(FFit, Max(0.05, (ClientHeight - 2 * PageGap) / Max(1, H)))
-    else if FZoom = -2 then FFit := Max(0.05, (ClientHeight - 2 * PageGap) / Max(1, H));
+    FFit := Max(0.05, (ClientWidth - (2 + Limit - Group) * PageGap) / Max(1, W * PixelsPerPoint));
+    if FZoom = -1 then FFit := Min(FFit, Max(0.05, (ClientHeight - 2 * PageGap) / Max(1, H * PixelsPerPoint)))
+    else if FZoom = -2 then FFit := Max(0.05, (ClientHeight - 2 * PageGap) / Max(1, H * PixelsPerPoint));
     FFit := Min(FFit, 3.0);
   end
   else FFit := FZoom;
+  FRasterScale := FFit * PixelsPerPoint;
   SetLength(FSize, Length(FBaseSize));
   FDocW := ClientWidth;
   First := Group;
@@ -830,8 +839,8 @@ begin
     H := 0;
     for J := Row to RowEnd do
     begin
-      FSize[J].Width := Max(1, Round(BaseWidth(J) * FFit));
-      FSize[J].Height := Max(1, Round(BaseHeight(J) * FFit));
+      FSize[J].Width := Max(1, Round(BaseWidth(J) * FRasterScale));
+      FSize[J].Height := Max(1, Round(BaseHeight(J) * FRasterScale));
       Inc(W, FSize[J].Width);
       H := Max(H, FSize[J].Height);
     end;
@@ -876,7 +885,8 @@ var
 begin
   inherited Resize;
   if FWorker = nil then Exit;
-  if (FLayoutWidth = ClientWidth) and (FLayoutHeight = ClientHeight) then Exit;
+  if (FLayoutWidth = ClientWidth) and (FLayoutHeight = ClientHeight) and
+    (not HandleAllocated or (FDisplayPPI = Integer(Win32Int.GetDpiForWindow(Handle)))) then Exit;
   FLayoutWidth := ClientWidth;
   FLayoutHeight := ClientHeight;
   if FWheelAnimating then Inc(FScrollStatistics.Resizes);
@@ -1056,11 +1066,11 @@ begin
   if Abs(Value - FZoom) < 0.00001 then Exit;
   StopWheelScroll;
   Position := 0;
-  if (FLayout in FlowLayouts) and (FPage <= Length(FSize)) then
+  if (FLayout in FlowLayouts) and (FPage >= 1) and (FPage <= Length(FSize)) then
     Position := (FOffsetY - FSize[FPage - 1].Top) / Max(1, FSize[FPage - 1].Height);
   FZoom := Value;
   Arrange;
-  if (FLayout in FlowLayouts) and (FPage <= Length(FSize)) then
+  if (FLayout in FlowLayouts) and (FPage >= 1) and (FPage <= Length(FSize)) then
     SetOffset(FOffsetX, FSize[FPage - 1].Top + Round(Position * FSize[FPage - 1].Height), False);
 end;
 
@@ -1730,7 +1740,7 @@ begin
   if (HitPage = 0) or not (pcModify in FSession.Doc.Access.Allowed) then Exit;
   PointToPdf(HitPage, Point, X, Y);
   if (Button = mbLeft) and (pcCopy in FSession.Doc.Access.Allowed) and
-    (FSession.Doc.TextPosition(HitPage, X, Y, 1 / Max(FFit, 0.01)) >= 0) then
+    (FSession.Doc.TextPosition(HitPage, X, Y, 1 / Max(FRasterScale, 0.01)) >= 0) then
   begin
     if (ssDouble in Shift) and Assigned(FOnEditText) then
       for TextItem in FSession.Doc.TextObjects(HitPage) do
@@ -1851,7 +1861,7 @@ begin
     if (FMode = 'select') and (FDownPage > 0) and (pcCopy in FSession.Doc.Access.Allowed) then
     begin
       PointToPdf(FDownPage, FDown, PX, PY);
-      FAnchor := FSession.Doc.TextPosition(FDownPage, PX, PY, 8 / FFit);
+      FAnchor := FSession.Doc.TextPosition(FDownPage, PX, PY, 8 / FRasterScale);
     end;
   except
     on E: Exception do if Assigned(FOnError) then FOnError(Self, E.Message);
@@ -1894,7 +1904,7 @@ begin
   if FAnchor < 0 then Exit;
   try
     PointToPdf(FDownPage, FPointerPosition, PX, PY);
-    CharIndex := FSession.Doc.TextPosition(FDownPage, PX, PY, 30 / FFit);
+    CharIndex := FSession.Doc.TextPosition(FDownPage, PX, PY, 30 / FRasterScale);
     if (CharIndex < 0) or (FLastChar = CharIndex) then Exit;
     FSelectedText := FSession.Doc.SelectText(FDownPage, FAnchor, CharIndex, FSelectionRects);
     FSelectionPage := FDownPage;
@@ -1965,29 +1975,14 @@ begin
 end;
 
 function TPageView.WheelPixels(Delta: Integer; Horizontal: Boolean): Integer;
-const
-  GetWheelScrollChars = $006C;
 var
-  Units: DWORD;
   Distance, Pending: Int64;
   Remainder: PInteger;
 begin
-  Units := 3;
-  if Horizontal then
-  begin
-    SystemParametersInfoW(GetWheelScrollChars, 0, @Units, 0);
-    Remainder := @FWheelRemainderX;
-  end
-  else
-  begin
-    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, @Units, 0);
-    Remainder := @FWheelRemainderY;
-  end;
-  if Units = WHEEL_PAGESCROLL then
-  begin
-    if Horizontal then Distance := ClientWidth else Distance := ClientHeight;
-  end
-  else Distance := Int64(Min(Units, DWORD(100))) * Scale96ToScreen(WheelLinePixels[FScrollSpeed]);
+  if Horizontal then Remainder := @FWheelRemainderX else Remainder := @FWheelRemainderY;
+  // A Windows wheel detent is 120 units. The canvas preference specifies
+  // points per detent, independently of line counts in native text controls.
+  Distance := MulDiv(WheelNotchPoints[FScrollSpeed], FDisplayPPI, 96);
   Pending := Int64(Delta) * Distance + Remainder^;
   Result := Pending div WHEEL_DELTA;
   Remainder^ := Pending mod WHEEL_DELTA;
@@ -1996,20 +1991,46 @@ end;
 procedure TPageView.AnimateWheel(X, Y: Integer);
 var
   Started: Boolean;
+  Current: Int64;
+  Elapsed, Gain: Double;
+  PendingLimit: Integer;
+
+  function NewTarget(Target, Offset, Delta, Maximum: Integer): Integer;
+  var
+    Pending: Int64;
+  begin
+    Pending := Target - Offset;
+    if Sign(Pending) * Sign(Delta) < 0 then Pending := 0;
+    Pending := EnsureRange(Pending + Round(Delta * Gain), -PendingLimit, PendingLimit);
+    Result := EnsureRange(Int64(Offset) + Pending, 0, Max(0, Maximum));
+  end;
 begin
   if (X = 0) and (Y = 0) then Exit;
   Inc(FScrollStatistics.Inputs);
-  Inc(FScrollStatistics.DeltaX, X);
-  Inc(FScrollStatistics.DeltaY, Y);
   if not FWheelAnimating and ((FScrollFrequency <= 0) or not ScrollAnimationAllowed) then
   begin
+    Inc(FScrollStatistics.DeltaX, X);
+    Inc(FScrollStatistics.DeltaY, Y);
     SetOffset(FOffsetX + X, FOffsetY + Y);
     Exit;
   end;
   Started := not FWheelAnimating;
+  QueryPerformanceCounter(Current);
+  Elapsed := (Current - FLastWheelTime) / FScrollFrequency;
+  if (FLastWheelTime = 0) or (Elapsed >= 0.30) or
+    (Sign(X) * FLastWheelDirection.X < 0) or (Sign(Y) * FLastWheelDirection.Y < 0) then
+    FWheelBurst := 0
+  else if Elapsed < 0.08 then FWheelBurst := Min(17, FWheelBurst + 1)
+  else FWheelBurst := Max(0, FWheelBurst - 1);
+  FLastWheelTime := Current;
+  FLastWheelDirection := Types.Point(Sign(X), Sign(Y));
+  Gain := Min(6.0, 1.0 + 0.4 * Min(13, FWheelBurst));
+  PendingLimit := MulDiv(16384, FDisplayPPI, 96);
+  Inc(FScrollStatistics.DeltaX, Round(X * Gain));
+  Inc(FScrollStatistics.DeltaY, Round(Y * Gain));
   if Started then FScrollTarget := Types.Point(FOffsetX, FOffsetY);
-  FScrollTarget.X := EnsureRange(Int64(FScrollTarget.X) + X, 0, Max(0, FDocW - ClientWidth));
-  FScrollTarget.Y := EnsureRange(Int64(FScrollTarget.Y) + Y, 0, Max(0, FDocH - ClientHeight));
+  FScrollTarget.X := NewTarget(FScrollTarget.X, FOffsetX, X, FDocW - ClientWidth);
+  FScrollTarget.Y := NewTarget(FScrollTarget.Y, FOffsetY, Y, FDocH - ClientHeight);
   if (FScrollTarget.X = FOffsetX) and (FScrollTarget.Y = FOffsetY) then
   begin
     StopWheelScroll;
@@ -2029,7 +2050,8 @@ begin
       end;
     FScrollX := FOffsetX;
     FScrollY := FOffsetY;
-    QueryPerformanceCounter(FScrollTime);
+    // The reference pays one nominal frame of motion when the wheel starts.
+    FScrollTime := Current - FScrollFrequency div 60;
     FWheelAnimating := True;
     FScrollSequence := FScrollClock.Enable(Handle, MonitorRefreshRate(Handle));
   end;
@@ -2037,7 +2059,8 @@ end;
 
 procedure TPageView.ScrollFrame(var Message: TLMessage);
 const
-  ResponseTime = 0.015;
+  // Pay 90% of the remaining distance per 100 ms, independent of refresh rate.
+  ResponseTime = 0.1 / 2.302585092994046;
 var
   Current, Painted: Int64;
   Step: Double;
@@ -2047,7 +2070,7 @@ begin
   if not FWheelAnimating or (Message.WParam <> FScrollSequence) then Exit;
   try
     QueryPerformanceCounter(Current);
-    Step := 1 - Exp((FScrollTime - Current) / (FScrollFrequency * ResponseTime));
+    Step := 1 - Exp(-Min(0.1, (Current - FScrollTime) / FScrollFrequency) / ResponseTime);
     FScrollTime := Current;
     FScrollX := FScrollX + (FScrollTarget.X - FScrollX) * Step;
     FScrollY := FScrollY + (FScrollTarget.Y - FScrollY) * Step;
@@ -2148,7 +2171,7 @@ begin
   end;
   if FSession <> nil then
   begin
-    Distance := Scale96ToScreen(KeyScrollPixels[FScrollSpeed]);
+    Distance := MulDiv(KeyScrollPixels[FScrollSpeed], FDisplayPPI, 96);
     case Key of
       VK_PRIOR: NavigatePage(Page - 1);
       VK_NEXT: NavigatePage(Page + 1);
