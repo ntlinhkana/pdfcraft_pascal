@@ -20,19 +20,65 @@ function Get-PinnedFile([string] $Url, [string] $Name, [string] $Sha256) {
     return $file
 }
 
-$qpdf = Get-PinnedFile 'https://github.com/qpdf/qpdf/releases/download/v12.4.2/qpdf-12.4.2-msvc64.zip' 'qpdf-12.4.2-msvc64.zip' 'db87077e683630c1217e0e8f9a20a9749d952ab676e881c3689187763a5de25d'
-$qpdfDir = Join-Path $port 'deps/qpdf'
 $vc = Join-Path $port 'deps/vcrt'
-New-Item -ItemType Directory -Force -Path $vc | Out-Null
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$runtimeArchive = [IO.Compression.ZipFile]::OpenRead($qpdf)
-try {
-    foreach ($name in 'msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll') {
-        $entry = $runtimeArchive.GetEntry("qpdf-12.4.2-msvc64/bin/$name")
-        if ($null -eq $entry) { throw "Could not locate $name in the pinned runtime distribution" }
-        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $vc $name), $true)
+$vcHashes = [ordered]@{
+    'msvcp140.dll' = '59D325227321D52B9A523EA401CE6787A5D59F78229A0FF3A6F124E5D3445685'
+    'vcruntime140.dll' = 'EB1EE979BF02324712346E5BDBFC59C785388BC50D18CC2688AAE4B0734915A0'
+    'vcruntime140_1.dll' = 'A14B4A42A2C6DF04D6D53A8340816023D953406F7F3D94996C7CAB30C414FF63'
+}
+
+function Restore-VisualCppRuntime {
+    $missing = @($vcHashes.Keys | Where-Object {
+        $file = Join-Path $vc $_
+        -not (Test-Path -LiteralPath $file -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $vcHashes[$_]
+    })
+    if ($missing.Count -eq 0) { return }
+
+    $bundleHash = '9C02C9ED120F671B900E6B9471D890E3B2414117A7E53F4AE2E855466FA2B7C9'
+    $bundleUrl = 'https://download.visualstudio.microsoft.com/download/pr/78d061c5-9ef3-42ab-98ed-3309d1095dc4/' +
+        "$bundleHash/VC_redist.x64.exe"
+    $bundle = Get-PinnedFile $bundleUrl 'vc_redist-14.52.37029-x64.exe' $bundleHash
+    $work = Join-Path $downloads ('vcrt-extract-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $work | Out-Null
+    try {
+        # The signed bundle's attached CAB starts after the Burn stub and its
+        # signature. Entry a4 is the x64 minimum runtime CAB. These offsets and
+        # entry identifiers apply to the exact archive verified above.
+        $cabPath = Join-Path $work 'attached.cab'
+        $cabLength = 18223522
+        $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($bundle))
+        try {
+            $reader.BaseStream.Position = 629952
+            $cab = $reader.ReadBytes($cabLength)
+        } finally { $reader.Dispose() }
+        if ($cab.Length -ne $cabLength -or [Text.Encoding]::ASCII.GetString($cab, 0, 4) -ne 'MSCF' -or
+            [BitConverter]::ToUInt32($cab, 8) -ne $cabLength) {
+            throw 'Could not locate the CAB in the pinned Microsoft redistributable'
+        }
+        [IO.File]::WriteAllBytes($cabPath, $cab)
+        $expand = Join-Path $env:SystemRoot 'System32/expand.exe'
+        & $expand '-F:a4' $cabPath $work | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not extract the Microsoft x64 runtime CAB' }
+        foreach ($name in $vcHashes.Keys) {
+            $member = $name + '_amd64'
+            & $expand "-F:$member" (Join-Path $work 'a4') $work | Out-Null
+            if ($LASTEXITCODE -ne 0 -or
+                (Get-FileHash -LiteralPath (Join-Path $work $member) -Algorithm SHA256).Hash -ne $vcHashes[$name]) {
+                throw "Could not verify the extracted Microsoft runtime file $name"
+            }
+        }
+        New-Item -ItemType Directory -Force -Path $vc | Out-Null
+        foreach ($name in $vcHashes.Keys) {
+            Move-Item -LiteralPath (Join-Path $work ($name + '_amd64')) -Destination (Join-Path $vc $name) -Force
+        }
+    } finally {
+        Get-ChildItem -LiteralPath $work -File | Remove-Item -Force
+        Remove-Item -LiteralPath $work
     }
-} finally { $runtimeArchive.Dispose() }
+}
+
+Restore-VisualCppRuntime
 if ($RedistributableOnly) { return }
 
 $tesseract = Get-PinnedFile 'https://api.nuget.org/v3-flatcontainer/tesseract/5.2.0/tesseract.5.2.0.nupkg' 'tesseract-5.2.0.zip' '202d82fc7c7d8384df7da57206d5e1f456ccdabd648c46e67cdfaa3a911d4795'
@@ -71,7 +117,9 @@ foreach ($asset in $interAssets.Keys) {
 }
 if ($LegacyQa) {
     $pdfium = Get-PinnedFile 'https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8193/pdfium-win-x64.tgz' 'pdfium-8193-win-x64.tgz' '7af887b8d1644395b5b2f536c67e58c8901e6cd5d3ae78b6d1aa94e6cb92017f'
+    $qpdf = Get-PinnedFile 'https://github.com/qpdf/qpdf/releases/download/v12.4.2/qpdf-12.4.2-msvc64.zip' 'qpdf-12.4.2-msvc64.zip' 'db87077e683630c1217e0e8f9a20a9749d952ab676e881c3689187763a5de25d'
     $pdfiumDir = Join-Path $port 'deps/pdfium'
+    $qpdfDir = Join-Path $port 'deps/qpdf'
     New-Item -ItemType Directory -Force -Path $pdfiumDir,$qpdfDir | Out-Null
     & tar.exe -xf $pdfium -C $pdfiumDir
     if ($LASTEXITCODE -ne 0) { throw 'Could not unpack PDFium' }

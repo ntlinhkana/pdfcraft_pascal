@@ -38,9 +38,7 @@ foreach ($name in $oldFiles) {
 }
 $vcFiles = @('msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll')
 $vc = Join-Path $port 'deps/vcrt'
-if (@($vcFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $vc $_) -PathType Leaf) }).Count) {
-    & (Join-Path $PSScriptRoot 'fetch_dlls.ps1') -RedistributableOnly
-}
+& (Join-Path $PSScriptRoot 'fetch_dlls.ps1') -RedistributableOnly
 foreach ($name in $vcFiles) { Copy-Item -LiteralPath (Join-Path $vc $name) -Destination $dist }
 $ocrFiles = @('tesseract50.dll','leptonica-1.82.0.dll')
 foreach ($name in $ocrFiles) { Copy-Item -LiteralPath (Join-Path $ocr $name) -Destination $dist }
