@@ -45,6 +45,8 @@ type
   TTile = record
     Key: TTileKey;
     Pixels: TPixels;
+    Bitmap: HBITMAP;
+    ByteSize: Integer;
     Error: string;
     Recent: QWord;
   end;
@@ -102,6 +104,7 @@ type
     FScrollStatistics: TScrollStatistics;
     FStamp, FTick: QWord;
     FCache, FPreviews: TTileCache;
+    FTileDC: HDC;
     FCacheBytes: Integer;
     FPlan, FPreviewPlan: TTileJobs;
     FForward: Boolean;
@@ -153,6 +156,8 @@ type
     procedure SetMode(const Value: string);
     procedure PaintPage(Index: Integer; const Clip: TRect);
     procedure PaintTile(const Key: TTileKey; const Area: TRect; DrawX, DrawY: Integer);
+    procedure StoreBitmap(var Tile: TTile);
+    procedure DrawTile(const Tile: TTile; const Bounds, Clipped: TRect);
     function PreviewKey(Page: Integer): TTileKey;
     procedure QueueTile(const Key: TTileKey; const Area: TRect; Priority: Integer);
     procedure QueuePreview(Page, Priority: Integer);
@@ -303,25 +308,73 @@ begin
     Pointer(Pixels.BGRA), Info, DIB_RGB_COLORS);
 end;
 
-procedure DrawPreview(DC: HDC; const Pixels: TPixels; const Bounds, Clipped: TRect);
+procedure TPageView.StoreBitmap(var Tile: TTile);
 var
   Info: Windows.TBitmapInfo;
-  Source: TRect;
+  Bits: Pointer;
 begin
-  if Length(Pixels.BGRA) = 0 then Exit;
-  DibInfo(Pixels, Info);
-  if (Bounds.Width <= 16384) and (Bounds.Height <= 16384) then
+  Tile.ByteSize := Length(Tile.Pixels.BGRA);
+  if Tile.ByteSize = 0 then Exit;
+  if FTileDC = 0 then FTileDC := Windows.CreateCompatibleDC(0);
+  if FTileDC = 0 then Exit;
+  DibInfo(Tile.Pixels, Info);
+  Tile.Bitmap := Windows.CreateDIBSection(FTileDC, Info, DIB_RGB_COLORS, Bits, 0, 0);
+  if Tile.Bitmap = 0 then Exit;
+  // Upload once when the canvas receives the tile and reuse the bitmap while scrolling.
+  Move(Tile.Pixels.BGRA[0], Bits^, Tile.ByteSize);
+  Tile.Pixels.BGRA := nil;
+end;
+
+procedure TPageView.DrawTile(const Tile: TTile; const Bounds, Clipped: TRect);
+var
+  Info: Windows.TBitmapInfo;
+  Dest, Source: TRect;
+  DC: HDC;
+  Previous: HGDIOBJ;
+begin
+  DC := Canvas.Handle;
+  if (Tile.Bitmap = 0) and not Tile.Key.Preview then
   begin
-    Windows.StretchDIBits(DC, Bounds.Left, Bounds.Top, Bounds.Width, Bounds.Height,
-      0, 0, Pixels.Width, Pixels.Height, Pointer(Pixels.BGRA), Info, DIB_RGB_COLORS, SRCCOPY);
+    DrawPixels(DC, Tile.Pixels, Bounds.Left, Bounds.Top);
     Exit;
   end;
-  Source.Left := Floor((Clipped.Left - Bounds.Left) * Pixels.Width / Bounds.Width);
-  Source.Top := Floor((Clipped.Top - Bounds.Top) * Pixels.Height / Bounds.Height);
-  Source.Right := Ceil((Clipped.Right - Bounds.Left) * Pixels.Width / Bounds.Width);
-  Source.Bottom := Ceil((Clipped.Bottom - Bounds.Top) * Pixels.Height / Bounds.Height);
-  Windows.StretchDIBits(DC, Clipped.Left, Clipped.Top, Clipped.Width, Clipped.Height,
-    Source.Left, Source.Top, Source.Width, Source.Height, Pointer(Pixels.BGRA), Info, DIB_RGB_COLORS, SRCCOPY);
+  Dest := Bounds;
+  Source := Types.Rect(0, 0, Tile.Pixels.Width, Tile.Pixels.Height);
+  if Tile.Key.Preview and ((Bounds.Width > 16384) or (Bounds.Height > 16384)) then
+  begin
+    Dest := Clipped;
+    Source.Left := Floor((Clipped.Left - Bounds.Left) * Tile.Pixels.Width / Bounds.Width);
+    Source.Top := Floor((Clipped.Top - Bounds.Top) * Tile.Pixels.Height / Bounds.Height);
+    Source.Right := Ceil((Clipped.Right - Bounds.Left) * Tile.Pixels.Width / Bounds.Width);
+    Source.Bottom := Ceil((Clipped.Bottom - Bounds.Top) * Tile.Pixels.Height / Bounds.Height);
+  end;
+  if Tile.Bitmap = 0 then
+  begin
+    if Length(Tile.Pixels.BGRA) = 0 then Exit;
+    DibInfo(Tile.Pixels, Info);
+    Windows.StretchDIBits(DC, Dest.Left, Dest.Top, Dest.Width, Dest.Height, Source.Left, Source.Top,
+      Source.Width, Source.Height, Pointer(Tile.Pixels.BGRA), Info, DIB_RGB_COLORS, SRCCOPY);
+    Exit;
+  end;
+  Previous := Windows.SelectObject(FTileDC, Tile.Bitmap);
+  if Previous = 0 then Exit;
+  try
+    if Tile.Key.Preview then
+      Windows.StretchBlt(DC, Dest.Left, Dest.Top, Dest.Width, Dest.Height, FTileDC,
+        Source.Left, Source.Top, Source.Width, Source.Height, SRCCOPY)
+    else Windows.BitBlt(DC, Dest.Left, Dest.Top, Dest.Width, Dest.Height, FTileDC, 0, 0, SRCCOPY);
+  finally
+    Windows.SelectObject(FTileDC, Previous);
+  end;
+end;
+
+procedure FreeCachedTiles(var Cache: TTileCache);
+var
+  Tile: TTile;
+begin
+  for Tile in Cache do
+    if Tile.Bitmap <> 0 then Windows.DeleteObject(Tile.Bitmap);
+  Cache := nil;
 end;
 
 constructor TTileWorker.Create;
@@ -584,6 +637,9 @@ begin
   FreeAndNil(FScrollClock);
   FreeAndNil(FPreviewWorker);
   FreeAndNil(FWorker);
+  FreeCachedTiles(FCache);
+  FreeCachedTiles(FPreviews);
+  if FTileDC <> 0 then Windows.DeleteDC(FTileDC);
   inherited Destroy;
 end;
 
@@ -621,9 +677,14 @@ end;
 procedure TPageView.InvalidateTiles(ReleaseDocument: Boolean);
 begin
   Inc(FStamp);
-  FCache := nil;
+  FreeCachedTiles(FCache);
+  FreeCachedTiles(FPreviews);
   FCacheBytes := 0;
-  FPreviews := nil;
+  if ReleaseDocument and (FTileDC <> 0) then
+  begin
+    Windows.DeleteDC(FTileDC);
+    FTileDC := 0;
+  end;
   FReportedError := '';
   if FWorker <> nil then FWorker.Clear(ReleaseDocument);
   if FPreviewWorker <> nil then FPreviewWorker.Clear(ReleaseDocument);
@@ -1071,9 +1132,15 @@ begin
     if Tile.Key.Stamp <> FStamp then Continue;
     Inc(FTick);
     Tile.Recent := FTick;
-    if Length(FPreviews) >= PreviewCount then Delete(FPreviews, OldestTile(FPreviews), 1);
+    if Length(FPreviews) >= PreviewCount then
+    begin
+      Oldest := OldestTile(FPreviews);
+      if FPreviews[Oldest].Bitmap <> 0 then Windows.DeleteObject(FPreviews[Oldest].Bitmap);
+      Delete(FPreviews, Oldest, 1);
+    end;
     SetLength(FPreviews, Length(FPreviews) + 1);
     FPreviews[High(FPreviews)] := Tile;
+    StoreBitmap(FPreviews[High(FPreviews)]);
     HaveNewTiles := HaveNewTiles or ((Tile.Key.Page >= First) and (Tile.Key.Page <= Last));
   end;
   while FWorker.Take(Tile) do
@@ -1085,11 +1152,13 @@ begin
     while (Length(FCache) >= MaxTileCount) or (FCacheBytes + Bytes > PageCacheLimit) do
     begin
       Oldest := OldestTile(FCache);
-      Dec(FCacheBytes, Length(FCache[Oldest].Pixels.BGRA));
+      Dec(FCacheBytes, FCache[Oldest].ByteSize);
+      if FCache[Oldest].Bitmap <> 0 then Windows.DeleteObject(FCache[Oldest].Bitmap);
       Delete(FCache, Oldest, 1);
     end;
     SetLength(FCache, Length(FCache) + 1);
     FCache[High(FCache)] := Tile;
+    StoreBitmap(FCache[High(FCache)]);
     Inc(FCacheBytes, Bytes);
     if (Tile.Error <> '') and (FReportedError <> Tile.Error) and
       (Tile.Key.Page >= First) and (Tile.Key.Page <= Last) then
@@ -1170,6 +1239,7 @@ end;
 procedure TPageView.PaintTile(const Key: TTileKey; const Area: TRect; DrawX, DrawY: Integer);
 var
   I: Integer;
+  Bounds: TRect;
 begin
   I := FindTile(FCache, Key);
   if I < 0 then
@@ -1181,7 +1251,11 @@ begin
   begin
     Inc(FTick);
     FCache[I].Recent := FTick;
-    if FCache[I].Error = '' then DrawPixels(Canvas.Handle, FCache[I].Pixels, DrawX, DrawY);
+    if FCache[I].Error = '' then
+    begin
+      Bounds := Types.Rect(DrawX, DrawY, DrawX + Area.Width, DrawY + Area.Height);
+      DrawTile(FCache[I], Bounds, Bounds);
+    end;
   end;
 end;
 
@@ -1248,7 +1322,7 @@ begin
     begin
       Inc(FTick);
       FPreviews[Preview].Recent := FTick;
-      DrawPreview(Canvas.Handle, FPreviews[Preview].Pixels, R, Clipped);
+      DrawTile(FPreviews[Preview], R, Clipped);
     end
     else if Index = FPage then QueuePreview(Index, CurrentPriority)
     else QueuePreview(Index, VisiblePriority);
