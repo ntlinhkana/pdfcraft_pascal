@@ -2283,6 +2283,21 @@ begin
   if FSession <> nil then
   begin
     Distance := MulDiv(KeyScrollPixels[FScrollSpeed], FDisplayPPI, 96);
+    if (ssAlt in Shift) and (Key in [VK_HOME, VK_END, VK_PRIOR, VK_NEXT, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN]) then
+    begin
+      inherited KeyDown(Key, Shift);
+      Exit;
+    end;
+    if (ssShift in Shift) and (Key in [VK_PRIOR, VK_NEXT, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT]) then
+    begin
+      if (ssCtrl in Shift) and (Key in [VK_PRIOR, VK_UP]) then Key := VK_HOME
+      else if (ssCtrl in Shift) and (Key in [VK_NEXT, VK_DOWN]) then Key := VK_END
+      else
+      begin
+        inherited KeyDown(Key, Shift);
+        Exit;
+      end;
+    end;
     case Key of
       VK_PRIOR, VK_NEXT:
         begin
@@ -2292,9 +2307,13 @@ begin
           else StepReadingPage(Direction);
         end;
       VK_HOME: NavigatePage(1);
-      VK_END: NavigatePage(FSession.Doc.PageCount);
-      VK_UP: if not TurnAtVerticalEdge(-1) then SetOffset(FOffsetX, FOffsetY - Distance);
-      VK_DOWN: if not TurnAtVerticalEdge(1) then SetOffset(FOffsetX, FOffsetY + Distance);
+      VK_END:
+        begin
+          NavigatePage(FSession.Doc.PageCount);
+          if FLayout in FlowLayouts then SetOffset(FOffsetX, FDocH - ClientHeight, False);
+        end;
+      VK_UP: if not (ssCtrl in Shift) and not TurnAtVerticalEdge(-1) then SetOffset(FOffsetX, FOffsetY - Distance);
+      VK_DOWN: if not (ssCtrl in Shift) and not TurnAtVerticalEdge(1) then SetOffset(FOffsetX, FOffsetY + Distance);
       VK_LEFT: ReadHorizontally(-1, Distance, ssCtrl in Shift);
       VK_RIGHT: ReadHorizontally(1, Distance, ssCtrl in Shift);
       else
