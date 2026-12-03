@@ -19,6 +19,7 @@ type
   EPdfPermission = class(EPdf);
   EPdfSaveConflict = class(EPdf);
   EPdfRenderCancelled = class(EPdf);
+  TAtomicFileCheck = procedure(const Path: string) of object;
   TIntArray = array of Integer;
   TStringArray = array of string;
   TPdfRect = record
@@ -52,7 +53,8 @@ function DecodeOpenFragment(const Value: string): string;
 function RenameTarget(const Original, NewName: string): string;
 function ReadBytes(const Name: string; Limit: Int64 = MaxPdfBytes;
   Restricted: Boolean = False): TBytes;
-procedure WriteAtomic(const Name: string; const Data: TBytes; Overwrite: Boolean = True);
+procedure WriteAtomic(const Name: string; const Data: TBytes; Overwrite: Boolean = True;
+  Check: TAtomicFileCheck = nil);
 function BytesEqual(const A, B: TBytes): Boolean;
 function BytesString(const Data: TBytes): RawByteString;
 function StringBytes(const Data: RawByteString): TBytes;
@@ -272,7 +274,7 @@ begin
   end;
 end;
 
-procedure WriteAtomic(const Name: string; const Data: TBytes; Overwrite: Boolean);
+procedure WriteAtomic(const Name: string; const Data: TBytes; Overwrite: Boolean; Check: TAtomicFileCheck);
 var
   Temp, Dest: UnicodeString;
   Handle: THandle;
@@ -299,6 +301,7 @@ begin
     finally
       CloseHandle(Handle);
     end;
+    if Assigned(Check) then Check(UTF8Encode(Temp));
     Flags := MoveWriteThrough;
     if Overwrite then Flags := Flags or MOVEFILE_REPLACE_EXISTING;
     if not MoveFileExW(PWideChar(Temp), PWideChar(Dest), Flags) then RaiseLastOSError;

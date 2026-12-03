@@ -2734,6 +2734,7 @@ begin
   RecordRecent(Target);
   FNeedsInspector := True;
   if Method = 'unchanged' then UpdateStatus('No changes to save')
+  else if View.Session.SaveWarning then UpdateStatus('Saved ' + ExtractFileName(Target) + ' with PDF validation warnings')
   else UpdateStatus('Saved ' + ExtractFileName(Target));
   try
     FSettings.ClearRecovery(View.Session.Id);

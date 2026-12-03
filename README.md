@@ -4,7 +4,7 @@ PdfCraft-Pas is a native Windows x64 build of PdfCraft using Lazarus and Free Pa
 
 ## Run
 
-Extract the portable archive into a writable folder. Start `pdfcraft-pas.exe` or run `pdfcraft-pas-cli.exe help` in PowerShell. Keep the DLLs and `tessdata` directory beside the programs. `portable.txt` keeps preferences and recovery data in the local `data` folder. Without that marker the desktop uses the Windows user data folder. Rendering, PDF editing and OCR run locally.
+Extract the portable archive into a writable folder. Start `pdfcraft-pas.exe` or run `pdfcraft-pas-cli.exe help` in PowerShell. Keep `qpdf.exe`, the DLLs and the `tessdata` directory beside the programs. `portable.txt` keeps preferences and recovery data in the local `data` folder. Without that marker the desktop uses the Windows user data folder. Rendering, PDF editing and OCR run locally.
 
 ~~~powershell
 .\pdfcraft-pas.exe --two-paged .\manual.pdf
@@ -17,6 +17,8 @@ Extract the portable archive into a writable folder. Start `pdfcraft-pas.exe` or
 ~~~
 
 Open the desktop command palette with `Ctrl+K`. Use `F4` for the Tools panel, `Shift+F4` for the Inspector and `Ctrl+G` for the next search match.
+
+Save checks the candidate with the bundled qpdf before replacing the destination. A validation failure keeps the pending edits in the editor.
 
 **Recognize text** supports Arabic, Chinese (Simplified), English, French, German, Hebrew, Japanese, vertical Japanese, Spanish and Vietnamese. Hold Ctrl when choosing languages for a multilingual scan. In automation, pass a language such as `eng+vie` to `ocr_recognize`.
 

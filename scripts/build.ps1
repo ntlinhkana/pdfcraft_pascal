@@ -84,6 +84,7 @@ if ($Tests) {
     $runnerData = Join-Path $runner 'tessdata'
     New-Item -ItemType Directory -Force -Path $runner,$runnerData | Out-Null
     Get-ChildItem -LiteralPath $dist -File -Filter '*.dll' | Copy-Item -Destination $runner
+    Copy-Item -LiteralPath (Join-Path $dist 'qpdf.exe') -Destination $runner
     Get-ChildItem -LiteralPath $ocrData -File | Copy-Item -Destination $runnerData
     Build-Program 'tests/core_tests.lpr' 'core-tests' @("-FE$runner")
     & (Join-Path $runner 'core-tests.exe') $repo (Join-Path $build 'tests')

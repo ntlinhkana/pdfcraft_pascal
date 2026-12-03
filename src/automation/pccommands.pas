@@ -2882,6 +2882,7 @@ begin
         SaveDocument(Session, Args.Get('path', ''), Args.Get('full', False), Args.Get('flatten_fill_sign', False));
         Info := SessionSummary(Session);
         Info.Add('save_method', Session.SaveMethod);
+        if Session.SaveWarning then Info.Add('warning', 'qpdf reported warnings in the saved PDF');
         Exit(Info);
       end;
     'doc_rename': RenameDocument(Session, Args.Strings['name']);

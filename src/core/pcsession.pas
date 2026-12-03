@@ -21,6 +21,7 @@ type
     FSaved: TBytes;
     FSavedPassword: UTF8String;
     FPath, FTitle, FId, FSaveMethod: string;
+    FSaveWarning: Boolean;
     FIndex, FVersion, FNumber, FOpenPage: Integer;
     FFileStamp: Int64;
     function GetDirty: Boolean;
@@ -53,6 +54,7 @@ type
     property Version: Integer read FVersion;
     property Number: Integer read FNumber;
     property SaveMethod: string read FSaveMethod;
+    property SaveWarning: Boolean read FSaveWarning;
     property SavedBytes: TBytes read FSaved;
     property SavedPassword: UTF8String read FSavedPassword;
     property OpenPage: Integer read FOpenPage;
@@ -87,7 +89,81 @@ function HasPdfPrefix(const Prefix, Data: TBytes): Boolean;
 
 implementation
 
-uses Math, Windows;
+uses Math, Windows, Process;
+
+type
+  TPdfOutputCheck = class
+    Password: UTF8String;
+    HasWarnings: Boolean;
+    procedure Check(const Path: string);
+  end;
+
+procedure TPdfOutputCheck.Check(const Path: string);
+const
+  PasswordDigits: string = '0123456789abcdef';
+  CheckTimeout = 30000;
+var
+  Job: TProcess;
+  PipeData: array[0..4095] of Byte;
+  Secret: RawByteString;
+  I, Count: Integer;
+  Deadline: QWord;
+begin
+  Job := TProcess.Create(nil);
+  try
+    Job.Executable := AppFolder + 'qpdf.exe';
+    if not FileExists(Job.Executable) then
+      raise EPdf.Create('Put qpdf.exe beside PdfCraft-Pas so the PDF can be checked before saving.');
+    Job.CurrentDirectory := AppFolder;
+    Job.Options := [poNoConsole, poUsePipes, poStderrToOutput];
+    if Password <> '' then
+    begin
+      Job.Parameters.Add('--password-mode=hex-bytes');
+      Job.Parameters.Add('--password-file=-');
+    end;
+    Job.Parameters.Add('--check');
+    Job.Parameters.Add(Path);
+    Job.Execute;
+    if Password <> '' then
+    begin
+      SetLength(Secret, Length(Password) * 2 + 1);
+      for I := 1 to Length(Password) do
+      begin
+        Secret[I * 2 - 1] := PasswordDigits[(Ord(Password[I]) shr 4) + 1];
+        Secret[I * 2] := PasswordDigits[(Ord(Password[I]) and 15) + 1];
+      end;
+      Secret[Length(Secret)] := #10;
+      try
+        Job.Input.WriteBuffer(Pointer(Secret)^, Length(Secret));
+      finally
+        FillChar(Pointer(Secret)^, Length(Secret), 0);
+      end;
+    end;
+    Job.CloseInput;
+    Deadline := GetTickCount64 + CheckTimeout;
+    while Job.Running do
+    begin
+      if GetTickCount64 >= Deadline then
+        raise EPdf.Create('Checking the PDF before saving took too long. Try again.');
+      // qpdf may include password information in its output.
+      Count := Min(SizeOf(PipeData), Job.Output.NumBytesAvailable);
+      if Count > 0 then Job.Output.Read(PipeData[0], Count)
+      else Job.WaitOnExit(20);
+    end;
+    case Job.ExitStatus of
+      0: HasWarnings := False;
+      3: HasWarnings := True;
+      else raise EPdf.Create('qpdf could not validate the PDF content. The file was not saved.');
+    end;
+  finally
+    if Job.Running then
+    begin
+      Job.Terminate(1);
+      Job.WaitOnExit(1000);
+    end;
+    Job.Free;
+  end;
+end;
 
 const
   HistoryLimit = 128;
@@ -282,6 +358,7 @@ var
   SaveLock: THandle;
   Working, Pending, Replacement: TPdfDocument;
   History: TRevisionHistory;
+  Verifier: TPdfOutputCheck;
 begin
   if Target = '' then Destination := FPath else Destination := AbsolutePath(Target);
   if Destination = '' then raise EPdf.Create('An output path is required for a new PDF');
@@ -294,6 +371,7 @@ begin
     if not FileExists(Destination) then
       raise EPdfSaveConflict.Create('The original PDF is no longer at its saved location. Choose another location to save it.');
     FSaveMethod := 'unchanged';
+    FSaveWarning := False;
     Exit;
   end;
   if Full and Signed then raise EPdfPermission.Create('A full rewrite would invalidate the existing signatures');
@@ -301,6 +379,7 @@ begin
   Working := FDocument;
   Pending := nil;
   Replacement := nil;
+  Verifier := nil;
   try
     if NeedsEdit then
     begin
@@ -361,6 +440,8 @@ begin
     Caption := ExtractFileName(Destination);
     Method := 'full';
     if InPlace and HasPdfPrefix(FSaved, Bytes) then Method := 'incremental';
+    Verifier := TPdfOutputCheck.Create;
+    Verifier.Password := Working.Password;
     SaveLock := LockSave(Destination);
     try
       if InPlace then
@@ -375,7 +456,7 @@ begin
           raise EPdfSaveConflict.Create('The PDF changed on disk. Choose a different name to keep your work.');
       end;
       try
-        WriteAtomic(Destination, Bytes);
+        WriteAtomic(Destination, Bytes, True, @Verifier.Check);
       except
         on E: EOSError do
           if InPlace then raise EPdfSaveConflict.Create('Windows could not replace the original PDF. ' + E.Message)
@@ -410,7 +491,9 @@ begin
     FFileStamp := FileStamp(FPath);
     FTitle := Caption;
     FSaveMethod := Method;
+    FSaveWarning := Verifier.HasWarnings;
   finally
+    Verifier.Free;
     Replacement.Free;
     Pending.Free;
   end;
