@@ -2717,8 +2717,9 @@ begin
     except
       on E: EPdfSaveConflict do
       begin
-        if MessageDlg('Save a copy', E.Message + LineEnding + 'Choose another location now?',
-          mtConfirmation, [mbYes, mbNo], 0) <> mrYes then Exit;
+        if ConfirmPdfAction(Self, 'Save failed', E.Message + LineEnding +
+          'Choose a different location or keep editing this document.', 'Save a copy…',
+          'Keep editing', False, FTheme) <> mrYes then Exit;
         Suggested := ChangeFileExt(View.Session.Title, '-copy.pdf');
         if not PickSave(Suggested, 'PDF files|*.pdf', 'pdf', Target) then Exit;
       end;
@@ -2745,8 +2746,8 @@ function TMainWindow.ConfirmClose(View: TDocumentView): Boolean;
 begin
   Result := True;
   if not View.Session.Dirty then Exit;
-  case MessageDlg('Save changes to ' + View.Session.Title + '?', mtConfirmation,
-    [mbYes, mbNo, mbCancel], 0) of
+  case ConfirmPdfAction(Self, 'Unsaved changes', 'Save changes to ' + View.Session.Title + '?',
+    'Save', 'Discard', True, FTheme) of
     mrYes: Result := SaveView(View, False);
     mrNo: Result := True;
     else Result := False;

@@ -34,6 +34,8 @@ function PasswordDialog(Owner: TForm; const Title: string; out Password: string)
 function ChooseSavePath(Owner: TForm; const Suggested, Filter, Extension, StartFolder: string;
   const Theme: TChromeTheme; out Target: string): Boolean;
 function RecoverChangesDialog(Owner: TForm; const DocumentTitle: string): Boolean;
+function ConfirmPdfAction(Owner: TForm; const Title, Detail, MainLabel, SecondLabel: string;
+  IncludeCancel: Boolean; const Theme: TChromeTheme): Integer;
 function CommandPalette(Owner: TForm; const Items: TPaletteItems; const Theme: TChromeTheme;
   Dark: Boolean; TopOffset: Integer; out Choice: Integer): Boolean;
 function PropertiesDialog(Owner: TForm; Info: TJSONObject; Editable: Boolean;
@@ -617,6 +619,41 @@ begin
     AddButton(Dialog, 'Later', 16, mrCancel);
     Dialog.ActiveControl := AddButton(Dialog, 'Recover', 126, mrOk);
     Result := Dialog.ShowModal = mrOk;
+  finally
+    Dialog.Free;
+  end;
+end;
+
+function ConfirmPdfAction(Owner: TForm; const Title, Detail, MainLabel, SecondLabel: string;
+  IncludeCancel: Boolean; const Theme: TChromeTheme): Integer;
+var
+  Dialog: TForm;
+  Note: TLabel;
+  MainButton, SecondButton: TButton;
+  Right: Integer;
+begin
+  Dialog := NewDialog(Owner, Title, 530, 172);
+  try
+    Dialog.Color := Theme.Surface;
+    Dialog.Font.Color := Theme.Text;
+    Note := TLabel.Create(Dialog);
+    Note.Parent := Dialog;
+    Note.AutoSize := False;
+    Note.WordWrap := True;
+    Note.SetBounds(16, 16, 498, 98);
+    Note.Caption := Detail;
+    Right := 16;
+    if IncludeCancel then
+    begin
+      AddButton(Dialog, 'Cancel', Right, mrCancel);
+      Inc(Right, 110);
+    end;
+    SecondButton := AddButton(Dialog, SecondLabel, Right, mrNo);
+    SecondButton.Cancel := not IncludeCancel;
+    MainButton := AddButton(Dialog, MainLabel, Right + 110, mrYes);
+    MainButton.Default := True;
+    Dialog.ActiveControl := MainButton;
+    Result := Dialog.ShowModal;
   finally
     Dialog.Free;
   end;
