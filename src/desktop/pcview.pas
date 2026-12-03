@@ -14,7 +14,7 @@ type
   TViewLayout = (vlContinuous, vlSingle, vlTwoUp, vlTwoUpContinuous, vlTwoUpCover, vlTwoUpContinuousCover);
   TScrollSpeed = (ssSlow, ssNormal, ssFast);
   TPagePlacement = record
-    Left, Top, Width, Height, RowBottom: Integer;
+    Left, Top, Width, Height, RowBottom, RowScrollWidth: Integer;
   end;
   TPagePlacements = array of TPagePlacement;
   TViewPageEvent = procedure(Sender: TObject; Page: Integer) of object;
@@ -175,6 +175,7 @@ type
     function LastVisible: Integer;
     function SpreadStart(Index: Integer): Integer;
     function SpreadEnd(Index: Integer): Integer;
+    function ViewportLeft(const Placement: TPagePlacement): Integer; inline;
     function PagePoint(Index: Integer; const P: TPoint): TPoint;
     procedure InvalidateTiles(ReleaseDocument: Boolean = False);
     procedure UpdateScrollbars;
@@ -760,9 +761,15 @@ begin
     Result := Min(Index + 1, High(FBaseSize));
 end;
 
+function TPageView.ViewportLeft(const Placement: TPagePlacement): Integer;
+begin
+  // A spread only pans within its own width, even beside a wider spread.
+  Result := Placement.Left - Min(FOffsetX, Placement.RowScrollWidth);
+end;
+
 procedure TPageView.Arrange;
 var
-  I, J, W, H, Y, Group, Limit, First, Last, Row, RowEnd, RowWidth, X: Integer;
+  I, J, W, H, Y, Group, Limit, First, Last, Row, RowEnd, RowWidth, RowViewWidth, X: Integer;
 
   function BaseWidth(Index: Integer): Integer;
   begin
@@ -848,10 +855,12 @@ begin
   begin
     RowEnd := SpreadEnd(Row);
     RowWidth := FSize[RowEnd].Left + FSize[RowEnd].Width;
+    RowViewWidth := Max(ClientWidth, RowWidth + 2 * PageGap);
     for J := Row to RowEnd do
     begin
       if FRightBinding then FSize[J].Left := RowWidth - FSize[J].Left - FSize[J].Width;
-      Inc(FSize[J].Left, (FDocW - RowWidth) div 2);
+      Inc(FSize[J].Left, (RowViewWidth - RowWidth) div 2);
+      FSize[J].RowScrollWidth := RowViewWidth - ClientWidth;
       if not (FLayout in FlowLayouts) then FSize[J].Top := (FDocH - FSize[J].Height) div 2;
     end;
     Row := RowEnd + 1;
@@ -1278,7 +1287,7 @@ begin
       A := FSession.Doc.PageToPixel(Index, S.Width, S.Height, FRotation, Box.Left, Box.Bottom);
       B := FSession.Doc.PageToPixel(Index, S.Width, S.Height, FRotation, Box.Right, Box.Top);
       R := Types.Rect(Min(A.X, B.X), Min(A.Y, B.Y), Max(A.X, B.X), Max(A.Y, B.Y));
-      Types.OffsetRect(R, S.Left - FOffsetX, S.Top - FOffsetY);
+      Types.OffsetRect(R, ViewportLeft(S), S.Top - FOffsetY);
       if not Windows.RectVisible(Canvas.Handle, R) then Continue;
       Canvas.Rectangle(R);
       Result := True;
@@ -1294,11 +1303,12 @@ var
   S: TPagePlacement;
   R, Clipped, A: TRect;
   Key: TTileKey;
-  X, Y, I, Preview, Detail: Integer;
+  X, Y, I, Preview, Detail, PageX: Integer;
   Full, Failed: Boolean;
 begin
   S := FSize[Index - 1];
-  R := Types.Rect(S.Left - FOffsetX, S.Top - FOffsetY, S.Left - FOffsetX + S.Width,
+  PageX := ViewportLeft(S);
+  R := Types.Rect(PageX, S.Top - FOffsetY, PageX + S.Width,
     S.Top - FOffsetY + S.Height);
   if not Types.IntersectRect(Clipped, R, Clip) then Exit;
   Canvas.Brush.Color := FBorder;
@@ -1491,25 +1501,25 @@ end;
 
 function TPageView.PageAt(P: TPoint): Integer;
 var
-  I, First: Integer;
+  I, First, PageX: Integer;
   S: TPagePlacement;
 begin
   Result := 0;
   First := FirstVisible;
   if First = 0 then Exit;
-  Inc(P.X, FOffsetX);
   Inc(P.Y, FOffsetY);
   for I := First to LastVisible do
   begin
     S := FSize[I - 1];
-    if (P.X >= S.Left) and (P.X < S.Left + S.Width) and (P.Y >= S.Top) and
+    PageX := ViewportLeft(S);
+    if (P.X >= PageX) and (P.X < PageX + S.Width) and (P.Y >= S.Top) and
       (P.Y < S.Top + S.Height) then Exit(I);
   end;
 end;
 
 function TPageView.PagePoint(Index: Integer; const P: TPoint): TPoint;
 begin
-  Result.X := P.X + FOffsetX - FSize[Index - 1].Left;
+  Result.X := P.X - ViewportLeft(FSize[Index - 1]);
   Result.Y := P.Y + FOffsetY - FSize[Index - 1].Top;
 end;
 
@@ -1596,17 +1606,18 @@ begin
   A := FSession.Doc.PageToPixel(Index, S.Width, S.Height, FRotation, Bounds.Left, Bounds.Bottom);
   B := FSession.Doc.PageToPixel(Index, S.Width, S.Height, FRotation, Bounds.Right, Bounds.Top);
   Result := Types.Rect(Min(A.X, B.X), Min(A.Y, B.Y), Max(A.X, B.X), Max(A.Y, B.Y));
-  Types.OffsetRect(Result, S.Left - FOffsetX, S.Top - FOffsetY);
+  Types.OffsetRect(Result, ViewportLeft(S), S.Top - FOffsetY);
 end;
 
 function TPageView.ViewportPageBounds: TRect;
 var
   P: TPagePlacement;
+  PageX: Integer;
 begin
   if (FPage < 1) or (FPage > Length(FSize)) then Exit(Types.Rect(0, 0, 0, 0));
   P := FSize[FPage - 1];
-  Result := Types.Rect(P.Left - FOffsetX, P.Top - FOffsetY,
-    P.Left + P.Width - FOffsetX, P.Top + P.Height - FOffsetY);
+  PageX := ViewportLeft(P);
+  Result := Types.Rect(PageX, P.Top - FOffsetY, PageX + P.Width, P.Top + P.Height - FOffsetY);
 end;
 
 function Grip(const R: TRect; Index: Integer): TPoint;
@@ -1789,7 +1800,8 @@ begin
   S := FSize[Match.Page - 1];
   Where := FSession.Doc.PageToPixel(Match.Page, S.Width, S.Height, FRotation,
     Match.Rects[0].Left, Match.Rects[0].Top);
-  SetOffset(S.Left + Where.X - ClientWidth div 3, S.Top + Where.Y - ClientHeight div 3, False);
+  SetOffset(EnsureRange(S.Left + Where.X - ClientWidth div 3, 0, S.RowScrollWidth),
+    S.Top + Where.Y - ClientHeight div 3, False);
 end;
 
 procedure TPageView.ClearSelection;
