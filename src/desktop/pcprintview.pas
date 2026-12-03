@@ -54,6 +54,17 @@ type
     constructor Create(Session: TPdfSession; const Config: TPrintConfig; const Paper: TPageSize; Sheet: Integer);
   end;
 
+  TPrintCheckBox = class(TCheckBox)
+  private
+    FLabel: TLabel;
+    FTheme: TChromeTheme;
+  protected
+    procedure VisibleChanged; override;
+    procedure EnabledChanged; override;
+    procedure DoEnter; override;
+    procedure DoExit; override;
+  end;
+
   TPrintForm = class(TForm)
   private
     FSession: TPdfSession;
@@ -117,6 +128,32 @@ begin
   finally
     Pages.Free;
   end;
+end;
+
+procedure TPrintCheckBox.EnabledChanged;
+begin
+  inherited EnabledChanged;
+  if FLabel = nil then Exit;
+  if Enabled then FLabel.Font.Color := FTheme.Text
+  else FLabel.Font.Color := FTheme.Disabled;
+end;
+
+procedure TPrintCheckBox.VisibleChanged;
+begin
+  inherited VisibleChanged;
+  if FLabel <> nil then FLabel.Visible := Visible;
+end;
+
+procedure TPrintCheckBox.DoEnter;
+begin
+  inherited DoEnter;
+  if FLabel <> nil then FLabel.Font.Style := [fsUnderline];
+end;
+
+procedure TPrintCheckBox.DoExit;
+begin
+  inherited DoExit;
+  if FLabel <> nil then FLabel.Font.Style := [];
 end;
 
 procedure TSheetPreview.Paint;
@@ -269,15 +306,23 @@ var
   end;
 
   function Check(Parent: TWinControl; const Title: string; Checked: Boolean; X, Y, Width: Integer): TCheckBox;
+  var
+    CheckBox: TPrintCheckBox;
   begin
-    Result := TCheckBox.Create(Self);
-    Result.Parent := Parent;
-    Result.SetBounds(X, Y, Width, 22);
-    Result.Caption := Title;
-    Result.Font.Color := Theme.Text;
-    Result.AccessibleName := Title;
-    Result.Checked := Checked;
-    Result.OnChange := @Changed;
+    CheckBox := TPrintCheckBox.Create(Self);
+    CheckBox.Parent := Parent;
+    CheckBox.AutoSize := False;
+    CheckBox.SetBounds(X, Y, Width, 22);
+    CheckBox.AccessibleName := Title;
+    CheckBox.FTheme := Theme;
+    CheckBox.FLabel := LabelAt(Parent, Title, X + 20, Y);
+    CheckBox.FLabel.SetBounds(X + 20, Y, Width - 20, 22);
+    CheckBox.FLabel.Layout := tlCenter;
+    CheckBox.FLabel.Transparent := True;
+    CheckBox.FLabel.AccessibleRole := larIgnore;
+    CheckBox.Checked := Checked;
+    CheckBox.OnChange := @Changed;
+    Result := CheckBox;
   end;
 
   function Button(Parent: TWinControl; const Title: string; X, Y, Width: Integer;
@@ -361,9 +406,11 @@ begin
     if FSelectedPages <> '' then FSelectedPages := FSelectedPages + ',';
     FSelectedPages := FSelectedPages + IntToStr(P);
   end;
-  FAllPages := Button(FOptions, 'All pages', 16, 126, 86, @ChoosePages);
-  FCurrent := Button(FOptions, 'Current page', 109, 126, 104, @ChoosePages);
-  FSelected := Button(FOptions, 'Selected pages', 220, 126, 89, @ChoosePages);
+  FAllPages := Button(FOptions, 'All', 16, 126, 58, @ChoosePages);
+  FAllPages.AccessibleDescription := 'Print every page';
+  FCurrent := Button(FOptions, 'Current page', 82, 126, 110, @ChoosePages);
+  FSelected := Button(FOptions, 'Selected', 200, 126, 109, @ChoosePages);
+  FSelected.AccessibleName := 'Selected pages';
   FSelected.Visible := FSelectedPages <> '';
   PageText := FSelectedPages;
   if PageText = '' then PageText := 'all';
