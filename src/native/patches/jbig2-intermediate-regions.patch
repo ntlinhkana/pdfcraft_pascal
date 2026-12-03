@@ -1,0 +1,126 @@
+--- a/thirdparty/jbig2dec/jbig2_generic.c
++++ b/thirdparty/jbig2dec/jbig2_generic.c
+@@ -1409,7 +1409,7 @@
+ }
+ 
+ /**
+- * Handler for immediate generic region segments
++ * Handler for generic region segments
+  */
+ int
+ jbig2_immediate_generic_region(Jbig2Ctx *ctx, Jbig2Segment *segment, const byte *segment_data)
+@@ -1426,7 +1426,7 @@
+     Jbig2ArithState *as = NULL;
+     Jbig2ArithCx *GB_stats = NULL;
+     uint32_t height;
+-    Jbig2Page *page = &ctx->pages[ctx->current_page];
++    const int intermediate = (segment->flags & 63) == 36;
+ 
+     /* 7.4.6 */
+     if (segment->data_length < 18)
+@@ -1471,23 +1471,27 @@
+     params.USESKIP = 0;
+     memcpy(params.gbat, gbat, gbat_bytes);
+ 
+-    if (page->height == 0xffffffff && page->striped && page->stripe_size > 0) {
+-        if (rsi.y >= page->end_row + page->stripe_size) {
+-            jbig2_error(ctx, JBIG2_SEVERITY_WARNING, segment->number, "ignoring %u x %u region at (%u, %u) outside of stripe at row %u covering %u rows, on page of height %u", rsi.width, rsi.height, rsi.x, rsi.y, page->end_row, page->stripe_size, page->image->height);
+-            return 0;
+-        }
+-        if (height > page->end_row + page->stripe_size) {
+-            height = page->end_row + page->stripe_size;
+-        }
+-    } else {
+-        if (rsi.y >= page->height) {
+-            jbig2_error(ctx, JBIG2_SEVERITY_WARNING, segment->number, "ignoring %u x %u region at (%u, %u) outside of page of height %u", rsi.width, rsi.height, rsi.x, rsi.y, page->height);
+-            return 0;
+-        }
+-        if (height > page->height - rsi .y) {
+-            height = page->height - rsi.y;
+-        }
+-    }
++    if (!intermediate) {
++        Jbig2Page *page = &ctx->pages[ctx->current_page];
++        if (page->height == 0xffffffff && page->striped && page->stripe_size > 0) {
++            if (rsi.y >= page->end_row + page->stripe_size) {
++                jbig2_error(ctx, JBIG2_SEVERITY_WARNING, segment->number, "ignoring %u x %u region at (%u, %u) outside of stripe at row %u covering %u rows, on page of height %u", rsi.width, rsi.height, rsi.x, rsi.y, page->end_row, page->stripe_size, page->image->height);
++                return 0;
++            }
++            if (height > page->end_row + page->stripe_size) {
++                height = page->end_row + page->stripe_size;
++            }
++        } else {
++            if (rsi.y >= page->height) {
++                jbig2_error(ctx, JBIG2_SEVERITY_WARNING, segment->number, "ignoring %u x %u region at (%u, %u) outside of page of height %u", rsi.width, rsi.height, rsi.x, rsi.y, page->height);
++                return 0;
++            }
++            if (height > page->height - rsi.y) {
++                height = page->height - rsi.y;
++            }
++        }
++    }
++
+     if (height == 0) {
+         jbig2_error(ctx, JBIG2_SEVERITY_WARNING, segment->number, "nothing remains of region, ignoring");
+         return 0;
+@@ -1531,9 +1535,14 @@
+         }
+     }
+ 
+-    code = jbig2_page_add_result(ctx, &ctx->pages[ctx->current_page], image, rsi.x, rsi.y, rsi.op);
+-    if (code < 0)
+-        code = jbig2_error(ctx, JBIG2_SEVERITY_WARNING, segment->number, "unable to add result to page");
++    if (intermediate) {
++        /* An intermediate region is a reference bitmap for a later segment. */
++        segment->result = jbig2_image_reference(ctx, image);
++    } else {
++        code = jbig2_page_add_result(ctx, &ctx->pages[ctx->current_page], image, rsi.x, rsi.y, rsi.op);
++        if (code < 0)
++            code = jbig2_error(ctx, JBIG2_SEVERITY_WARNING, segment->number, "unable to add result to page");
++    }
+ 
+ cleanup:
+     jbig2_free(ctx->allocator, as);
+--- a/thirdparty/jbig2dec/jbig2_halftone.c
++++ b/thirdparty/jbig2dec/jbig2_halftone.c
+@@ -647,10 +647,15 @@
+         jbig2_free(ctx->allocator, GB_stats);
+     }
+ 
+-    code = jbig2_page_add_result(ctx, &ctx->pages[ctx->current_page], image, region_info.x, region_info.y, region_info.op);
+-    if (code < 0) {
+-        jbig2_image_release(ctx, image);
+-        return jbig2_error(ctx, JBIG2_SEVERITY_WARNING, segment->number, "unable to add halftone region to page");
++    if ((segment->flags & 63) == 20) {
++        /* An intermediate region is a reference bitmap for a later segment. */
++        segment->result = jbig2_image_reference(ctx, image);
++    } else {
++        code = jbig2_page_add_result(ctx, &ctx->pages[ctx->current_page], image, region_info.x, region_info.y, region_info.op);
++        if (code < 0) {
++            jbig2_image_release(ctx, image);
++            return jbig2_error(ctx, JBIG2_SEVERITY_WARNING, segment->number, "unable to add halftone region to page");
++        }
+     }
+ 
+     jbig2_image_release(ctx, image);
+--- a/thirdparty/jbig2dec/jbig2_segment.c
++++ b/thirdparty/jbig2dec/jbig2_segment.c
+@@ -153,6 +153,8 @@
+             jbig2_sd_release(ctx, (Jbig2SymbolDict *) segment->result);
+         break;
+     case 4:                    /* intermediate text region */
++    case 20:                   /* intermediate halftone region */
++    case 36:                   /* intermediate generic region */
+     case 40:                   /* intermediate refinement region */
+         if (segment->result != NULL)
+             jbig2_image_release(ctx, (Jbig2Image *) segment->result);
+@@ -350,8 +352,7 @@
+     case 22:                   /* immediate halftone region */
+     case 23:                   /* immediate lossless halftone region */
+         return jbig2_halftone_region(ctx, segment, segment_data);
+-    case 36:
+-        return jbig2_error(ctx, JBIG2_SEVERITY_FATAL, segment->number, "unhandled segment type 'intermediate generic region' (NYI)");
++    case 36:                   /* intermediate generic region */
+     case 38:                   /* immediate generic region */
+     case 39:                   /* immediate lossless generic region */
+         return jbig2_immediate_generic_region(ctx, segment, segment_data);

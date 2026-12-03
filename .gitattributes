@@ -1,1 +1,2 @@
 deps/** -text
+src/native/patches/*.patch text eol=lf

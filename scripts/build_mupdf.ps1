@@ -44,6 +44,8 @@ $mupdf = Join-Path $work "mupdf-$muVersion-source"
 $toolBin = Join-Path $work 'w64devkit/bin'
 $compiler = Join-Path $toolBin 'gcc.exe'
 $make = Join-Path $toolBin 'make.exe'
+$patchTool = Join-Path $toolBin 'patch.exe'
+$jbig2Patch = Join-Path $port 'src/native/patches/jbig2-intermediate-regions.patch'
 if (!(Test-Path -LiteralPath (Join-Path $mupdf 'Makefile') -PathType Leaf)) {
     & tar.exe -xf $srcArchive -C $work
     if ($LASTEXITCODE -ne 0) { throw "Could not extract $srcArchive" }
@@ -77,7 +79,8 @@ $dll = Join-Path $OutputDirectory 'pdfcraft_mupdf.dll'
 $link = @(
     '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-DPCM_BUILD_DLL',
     '-shared', '-static', '-static-libgcc',
-    '-Wl,--gc-sections,--exclude-all-symbols,--no-insert-timestamp', "-I$mupdf/include"
+    '-Wl,--gc-sections,--exclude-all-symbols,--no-insert-timestamp',
+    '-Wl,--image-base,0x180000000,--dynamicbase', "-I$mupdf/include"
 ) + $sourceFiles + @(
     (Join-Path $libDir 'libmupdf.a'), (Join-Path $libDir 'libmupdf-third.a'), '-o', $dll
 )
@@ -85,6 +88,13 @@ $previousPath = $env:Path
 Push-Location -LiteralPath $mupdf
 try {
     $env:Path = $toolBin + ';' + $previousPath
+    & $patchTool --dry-run -R -p1 -i $jbig2Patch 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        & $patchTool --dry-run -N -p1 -i $jbig2Patch 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'The cached MuPDF source does not match the pinned JBIG2 decoder patch.' }
+        & $patchTool -N -p1 -i $jbig2Patch
+        if ($LASTEXITCODE -ne 0) { throw 'Could not apply the JBIG2 decoder patch.' }
+    }
     & $make @flags libs
     if ($LASTEXITCODE -ne 0) { throw 'MuPDF static library build failed' }
     & $compiler @link
@@ -118,14 +128,21 @@ $notices = [ordered]@{
 foreach ($name in $notices.Keys) {
     Copy-Item -LiteralPath (Join-Path $mupdf $notices[$name]) -Destination (Join-Path $licenses $name)
 }
+Copy-Item -LiteralPath $jbig2Patch -Destination $licenses
 @"
 MuPDF $muVersion
 Copyright (c) 2006-2026 Artifex Software, Inc.
 SPDX-License-Identifier: AGPL-3.0-or-later
 
-Unmodified MuPDF source archive
+Pinned MuPDF source archive
 $muSource
 SHA-256 $muHash
+
+PdfCraft-Pas modifies the bundled JBIG2 decoder to preserve intermediate
+generic and halftone regions for refinement. The patch is in this directory
+and is applied by scripts/build_mupdf.ps1 in the PdfCraft-Pas source.
+https://github.com/ntlinhkana/pdfcraft_pascal
+
 This software is based in part on the work of the Independent JPEG Group.
 "@ | Set-Content -LiteralPath (Join-Path $licenses 'SOURCE.txt') -Encoding utf8
 Get-FileHash -LiteralPath $dll -Algorithm SHA256
