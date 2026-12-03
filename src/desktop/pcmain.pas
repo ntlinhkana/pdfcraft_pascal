@@ -35,6 +35,12 @@ type
   TToolMode = (tmAll, tmRead, tmEdit, tmConvert, tmSign);
   TInspectorSection = (isPages, isBookmarks, isComments, isFields, isLayers, isAttachments);
 
+  TFindPanelState = record
+    Query, Replacement: string;
+    Page, Start: Integer;
+    Open, Replacing, MatchCase, WholeWords: Boolean;
+  end;
+
   TDocumentView = class
   public
     Session: TPdfSession;
@@ -42,6 +48,7 @@ type
     Layout: TViewLayout;
     Zoom: Double;
     BookmarkFilter: string;
+    Find: TFindPanelState;
     InitialNavigation: string;
     WindowTitle: string;
     Expanded: array of Boolean;
@@ -120,6 +127,7 @@ type
     FQuery, FClosed, FLastError, FStatusMessage: string;
     FStatusUntil: QWord;
     FFindAt, FSnapshotVersion, FPopupIndex: Integer;
+    FFindResumePage, FFindResumeStart: Integer;
     FFindCachedPages: Integer;
     FFindInputAt, FFindStartedAt, FFindFirstAt: QWord;
     FFindFollowing, FFindPending: Boolean;
@@ -203,6 +211,7 @@ type
     procedure ChooseArtwork;
     procedure RedactionAction(CommandAction: TDesktopAction);
     procedure FindChanged(Sender: TObject);
+    procedure StartFind(Follow: Boolean; ResumePage: Integer = 0; ResumeStart: Integer = 0);
     procedure UpdateReplaceButtons;
     procedure ReplaceFound(Sender: TObject);
     procedure FindOption(Sender: TObject);
@@ -1564,7 +1573,6 @@ procedure TMainWindow.ShowHome(Sender: TObject);
 begin
   FWorkspace.Active := nil;
   FOrganizing := False;
-  FFindShown := False;
   SyncView;
 end;
 
@@ -2097,6 +2105,19 @@ begin
   FView.Layout := FViewer.Layout;
   FView.Rotation := FViewer.Rotation;
   FView.ThumbSize := FThumbs.ThumbnailZoom;
+  FView.Find.Query := FFind.Text;
+  FView.Find.Replacement := FReplaceText.Text;
+  FView.Find.Open := FFindShown;
+  FView.Find.Replacing := FReplaceShown;
+  FView.Find.MatchCase := FFindCaseButton.Selected;
+  FView.Find.WholeWords := FFindWordButton.Selected;
+  FView.Find.Page := FFindResumePage;
+  FView.Find.Start := FFindResumeStart;
+  if (FView.Find.Page = 0) and (FFindAt >= 0) and (FFindAt < Length(FMatches)) then
+  begin
+    FView.Find.Page := FMatches[FFindAt].Page;
+    FView.Find.Start := FMatches[FFindAt].Start;
+  end;
 end;
 
 procedure TMainWindow.RefreshTabs;
@@ -2128,6 +2149,7 @@ procedure TMainWindow.SyncView;
 var
   Session: TPdfSession;
   NewView: TDocumentView;
+  FindPanel: TFindPanelState;
   ChangedDocument: Boolean;
 begin
   Session := ActiveSession;
@@ -2148,6 +2170,17 @@ begin
   FChanging := True;
   try
     FViewer.Attach(Session);
+    FindPanel := Default(TFindPanelState);
+    if ChangedDocument or (Session = nil) then
+    begin
+      if FView <> nil then FindPanel := FView.Find;
+      FFindShown := FindPanel.Open;
+      FReplaceShown := FindPanel.Replacing;
+      FFind.Text := FindPanel.Query;
+      FReplaceText.Text := FindPanel.Replacement;
+      FFindCaseButton.Selected := FindPanel.MatchCase;
+      FFindWordButton.Selected := FindPanel.WholeWords;
+    end;
     if FView <> nil then
     begin
       if ChangedDocument then
@@ -2164,7 +2197,7 @@ begin
     end;
     FGrid.Attach(Session, FViewer.Page);
     FThumbs.Attach(Session, FViewer.Page);
-    if ChangedDocument or ((Session <> nil) and (Session.Version <> FSnapshotVersion)) then
+    if ChangedDocument or (Session = nil) or (Session.Version <> FSnapshotVersion) then
     begin
       FBookmarks := nil;
       FBookmarksCurrent := False;
@@ -2201,7 +2234,8 @@ begin
         end;
         LayoutNotice(Self);
       end;
-      FindChanged(Self);
+      if ChangedDocument or (Session = nil) then StartFind(False, FindPanel.Page, FindPanel.Start)
+      else StartFind(True);
     end;
     RefreshTabs;
   finally
@@ -2810,6 +2844,11 @@ begin
 end;
 
 procedure TMainWindow.FindChanged(Sender: TObject);
+begin
+  if not FChanging then StartFind(True);
+end;
+
+procedure TMainWindow.StartFind(Follow: Boolean; ResumePage, ResumeStart: Integer);
 var
   Request: TFindRequest;
   Session: TPdfSession;
@@ -2823,7 +2862,9 @@ begin
   FMatches := nil;
   FViewer.MatchOverlay(FMatches, -1);
   FFindAt := -1;
-  FFindFollowing := True;
+  FFindFollowing := Follow;
+  FFindResumePage := ResumePage;
+  FFindResumeStart := ResumeStart;
   FFindCount.Caption := '';
   UpdateReplaceButtons;
   Session := ActiveSession;
@@ -2934,7 +2975,12 @@ begin
     SetLength(FMatches, Length(FMatches) + 1);
     for I := High(FMatches) downto At + 1 do FMatches[I] := FMatches[I - 1];
     FMatches[At] := Match;
-    if FFindAt > -1 then
+    if (Match.Page = FFindResumePage) and (Match.Start = FFindResumeStart) then
+    begin
+      FFindAt := At;
+      FFindResumePage := 0;
+    end
+    else if FFindAt > -1 then
     begin
       if At <= FFindAt then Inc(FFindAt);
     end
@@ -2949,6 +2995,7 @@ begin
         end;
     end;
   end;
+  if Progress.Complete then FFindResumePage := 0;
   FViewer.MatchOverlay(FMatches, FFindAt);
   if FFindAt >= 0 then FFindCount.Caption := Format('%d of %d', [FFindAt + 1, Length(FMatches)])
   else if Progress.Complete then FFindCount.Caption := 'No matches'
@@ -2964,6 +3011,7 @@ end;
 procedure TMainWindow.StepMatch(Delta: Integer);
 begin
   if Length(FMatches) = 0 then Exit;
+  FFindResumePage := 0;
   FFindAt := (FFindAt + Delta + Length(FMatches)) mod Length(FMatches);
   RecordNavigation(FMatches[FFindAt].Page);
   FViewer.FocusMatch(FMatches[FFindAt]);
@@ -4132,13 +4180,16 @@ begin
       end;
     daFind, daFindReplace:
       begin
-        FFindShown := True;
+        if not FFindShown then
+        begin
+          FFindShown := True;
+          FindChanged(Self);
+        end;
         FReplaceShown := CommandAction = daFindReplace;
         FOrganizing := False;
         ChangeVisibility;
         FFind.SetFocus;
         FFind.SelectAll;
-        FindChanged(Self);
       end;
     daFindNext: StepMatch(1);
     daFindPrevious: StepMatch(-1);
@@ -5357,8 +5408,8 @@ begin
       'search':
         begin
           FFindShown := True;
-          FFind.Text := Value;
-          FindChanged(Self);
+          if FFind.Text <> Value then FFind.Text := Value
+          else FindChanged(Self);
           ChangeVisibility;
         end;
       else raise EPdf.Create('Unknown view setting');
