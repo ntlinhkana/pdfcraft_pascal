@@ -27,6 +27,7 @@ type
     Words: TOcrWords;
     ExistingWords: Integer;
     SkipReason: string;
+    ReadFailed: Boolean;
   end;
   TOcrPages = array of TOcrPage;
 
@@ -44,6 +45,7 @@ type
     destructor Destroy; override;
     function Recognize(Doc: TPdfDocument; Page: Integer; const Region: TPdfRect;
       HasRegion: Boolean = False): TOcrPage;
+    function RecognizeOrSkip(Doc: TPdfDocument; Page: Integer): TOcrPage;
   end;
 
 function DefaultOcrOptions: TOcrOptions;
@@ -72,6 +74,7 @@ const
   RilWord = 3;
   MaxOcrWords = 100000;
   MaxScanPixels = 14500000;
+  MaxScanSide = 20000;
   GlyphsPerLeaf = 16;
 
 function DefaultOcrOptions: TOcrOptions;
@@ -448,10 +451,18 @@ begin
   else Existing := Default(TOcrTextCoverage);
   CheckCancelled;
   Size := Doc.PageSize(Page);
+  if IsNan(Size.Width) or IsNan(Size.Height) or IsInfinite(Size.Width) or IsInfinite(Size.Height) or
+    (Size.Width <= 0) or (Size.Height <= 0) then raise EPdf.Create('Page dimensions are invalid for OCR');
   Scale := Min(FOptions.DPI / 72, Sqrt(MaxScanPixels / (Size.Width * Size.Height)));
+  Scale := Min(Scale, MaxScanSide / Max(Size.Width, Size.Height));
   Width := Max(1, Round(Size.Width * Scale));
   Height := Max(1, Round(Size.Height * Scale));
-  if (Width > 20000) or (Height > 20000) then raise EPdf.Create('Page dimensions exceed the OCR limit');
+  // Rounding both scaled sides up can put a page back over the pixel cap.
+  if Int64(Width) * Height > MaxScanPixels then
+  begin
+    Width := Max(1, Trunc(Size.Width * Scale));
+    Height := Max(1, Trunc(Size.Height * Scale));
+  end;
   Tile := Rect(0, 0, Width, Height);
   Mode := 3; // Tesseract automatic page segmentation without orientation.
   if HasRegion then
@@ -569,6 +580,24 @@ begin
     SetLength(Result.Words, N);
   finally
     TessResultIteratorDelete(Iterator);
+  end;
+end;
+
+function TOcrEngine.RecognizeOrSkip(Doc: TPdfDocument; Page: Integer): TOcrPage;
+begin
+  try
+    Result := Recognize(Doc, Page, Default(TPdfRect));
+  except
+    on E: EPdfPermission do raise;
+    on E: EPdfRenderCancelled do raise;
+    on E: EPdf do
+    begin
+      CheckCancelled;
+      Result := Default(TOcrPage);
+      Result.Page := Page;
+      Result.SkipReason := E.Message;
+      Result.ReadFailed := True;
+    end;
   end;
 end;
 

@@ -2891,13 +2891,15 @@ begin
     for I := 0 to High(Indices) do
     begin
       Page := Indices[I];
-      Pages[I] := Engine.Recognize(Doc, Page, Region, HasRegion);
+      if HasRegion then Pages[I] := Engine.Recognize(Doc, Page, Region, True)
+      else Pages[I] := Engine.RecognizeOrSkip(Doc, Page);
       Words := TJSONArray.Create;
       Row := TJSONObject.Create(['page', Page, 'words', Words, 'already_on_page', Pages[I].ExistingWords]);
       Rows.Add(Row);
       if Pages[I].SkipReason <> '' then
       begin
         Row.Add('skipped', Pages[I].SkipReason);
+        if Pages[I].ReadFailed then Row.Add('read_failed', True);
         Row.Add('mean_confidence', TJSONNull.Create);
         Continue;
       end;
@@ -3022,6 +3024,17 @@ var
   FolderLease, FolderBase, OutLease, OutBase: TPathLease;
   Search: TSearchRec;
 
+  function SkippedPages(const Completed: TOcrPages): TJSONArray;
+  var
+    Entry: TOcrPage;
+  begin
+    Result := TJSONArray.Create;
+    for Entry in Completed do
+      if Entry.SkipReason <> '' then
+        Result.Add(TJSONObject.Create(['page', Entry.Page, 'reason', Entry.SkipReason,
+          'read_failed', Entry.ReadFailed]));
+  end;
+
   function Recognize(Doc: TPdfDocument; const Indices: TIntArray): TOcrPages;
   var
     I, WordCount: Integer;
@@ -3034,7 +3047,7 @@ var
     WordCount := 0;
     for I := 0 to High(Indices) do
     begin
-      Result[I] := Engine.Recognize(Doc, Indices[I], Default(TPdfRect));
+      Result[I] := Engine.RecognizeOrSkip(Doc, Indices[I]);
       Inc(WordCount, Length(Result[I].Words));
       if WordCount > 400000 then raise EPdf.Create('An OCR job exceeded its word limit');
     end;
@@ -3070,12 +3083,15 @@ begin
       if Mode = 'editable' then
       begin
         ExportEditableOcr(Session, Pages, Target);
-        Exit(TJSONObject.Create(['out', Target, 'pages', Session.Doc.PageCount, 'output', Mode]));
+        Exit(TJSONObject.Create(['out', Target, 'pages', Session.Doc.PageCount, 'output', Mode,
+          'ocr_skipped', SkippedPages(Pages)]));
       end;
       if not Args.Get('verify_only', False) then
       begin
         CommitOcr(Session, Pages);
-        Exit(SessionSummary(Session));
+        Row := SessionSummary(Session);
+        Row.Add('ocr_skipped', SkippedPages(Pages));
+        Exit(Row);
       end;
       Dictionary := TStringList.Create;
       Results := nil;
@@ -3102,6 +3118,7 @@ begin
           Row := TJSONObject.Create(['page', PageEntry.Page, 'words', Words, 'already_on_page', PageEntry.ExistingWords]);
           Results.Add(Row);
           if PageEntry.SkipReason <> '' then Row.Add('skipped', PageEntry.SkipReason);
+          if PageEntry.ReadFailed then Row.Add('read_failed', True);
           for WordEntry in PageEntry.Words do Words.Add(TJSONObject.Create([
             'text', WordEntry.Value, 'confidence', WordEntry.Confidence,
             'rect', JsonRect(WordEntry.Box), 'line_start', WordEntry.LineStart,
@@ -3151,6 +3168,7 @@ begin
             if FileExists(Target) then raise EPdf.Create('The OCR output already exists');
             Doc := OpenDetached(IncludeTrailingPathDelimiter(Folder) + Name, '');
             Pages := Recognize(Doc, AllPages(Doc.PageCount));
+            Row.Add('ocr_skipped', SkippedPages(Pages));
             I := 0;
             for PageEntry in Pages do
               if Length(PageEntry.Words) > 0 then

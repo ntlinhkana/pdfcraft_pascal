@@ -180,7 +180,9 @@ begin
       for I := 0 to High(Request.Pages) do
       begin
         if IsCanceled then Exit;
-        Result.Pages[I] := Engine.Recognize(Doc, Request.Pages[I], Request.Region, Request.HasRegion);
+        if Request.HasRegion then
+          Result.Pages[I] := Engine.Recognize(Doc, Request.Pages[I], Request.Region, True)
+        else Result.Pages[I] := Engine.RecognizeOrSkip(Doc, Request.Pages[I]);
         Inc(N, Length(Result.Pages[I].Words));
         if N > 400000 then raise EPdf.Create('This OCR review exceeds the word limit');
         EnterCriticalSection(FLock);

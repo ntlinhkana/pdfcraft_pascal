@@ -3714,8 +3714,9 @@ var
   Languages, Selected: TStringArray;
   Pages, Initial: TIntArray;
   Recognized: TOcrPages;
+  RecognizedPage: TOcrPage;
   Temp, Source, Destination, OutputMode: string;
-  PageNumber, I: Integer;
+  PageNumber, I, Skipped: Integer;
   Session: TPdfSession;
   Editable: Boolean;
 begin
@@ -3766,7 +3767,11 @@ begin
     begin
       FCommands.CommitOcr(Session, Recognized);
       SyncView;
-      UpdateStatus('Searchable OCR text added');
+      Skipped := 0;
+      for RecognizedPage in Recognized do
+        if RecognizedPage.SkipReason <> '' then Inc(Skipped);
+      if Skipped > 0 then UpdateStatus(Format('Searchable OCR text added (%d skipped)', [Skipped]))
+      else UpdateStatus('Searchable OCR text added');
     end;
   end;
 end;

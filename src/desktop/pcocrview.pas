@@ -52,6 +52,7 @@ type
     procedure MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
   public
     constructor Create(AOwner: TComponent); override;
+    procedure ClearPage;
     procedure SetPage(Doc: TPdfDocument; Page: Integer; const Words: TOcrWords);
     property WordIndex: Integer read FWord write SetWord;
     property Region: TPdfRect read FRegion;
@@ -172,7 +173,7 @@ var
   Commands: TPdfCommands;
   Args, Row: TJSONObject;
   Value: TJSONData;
-  Results: TJSONArray;
+  Results, Skipped: TJSONArray;
   I: Integer;
 begin
   InitWorker;
@@ -197,6 +198,11 @@ begin
         ResultText := ResultText + Row.Get('file', '') + '  ';
         if Row.Get('ok', False) then ResultText := ResultText + Row.Get('out', '')
         else ResultText := ResultText + Row.Get('error', 'OCR failed');
+        if Row.Find('ocr_skipped') <> nil then
+        begin
+          Skipped := Row.Arrays['ocr_skipped'];
+          if Skipped.Count > 0 then ResultText := ResultText + Format('  (%d skipped)', [Skipped.Count]);
+        end;
         ResultText := ResultText + LineEnding;
       end;
     except
@@ -223,6 +229,19 @@ procedure TOcrPreview.SetWord(Value: Integer);
 begin
   if Value = FWord then Exit;
   FWord := Value;
+  Invalidate;
+end;
+
+procedure TOcrPreview.ClearPage;
+begin
+  FDoc := nil;
+  FPage := 0;
+  FWord := -1;
+  FImage := Default(TPixels);
+  FImagePlaced := Default(TRect);
+  FWords := nil;
+  FBoxes := nil;
+  FSelecting := False;
   Invalidate;
 end;
 
@@ -552,7 +571,7 @@ begin
       end;
   FPageList.Enabled := not Value;
   FNext.Enabled := HasWords;
-  FRegion.Enabled := not Value and (Length(FPages) > 0);
+  FRegion.Enabled := not Value and (Length(FPages) > 0) and not FPages[FPageIndex].ReadFailed;
   FWords.Enabled := not Value;
   FEdit.Enabled := not Value and (FWordIndex >= 0);
   FUpdate.Enabled := FEdit.Enabled;
@@ -682,7 +701,8 @@ begin
   finally
     FWords.Items.EndUpdate;
   end;
-  FPreview.SetPage(FSession.Doc, FPages[FPageIndex].Page, FPages[FPageIndex].Words);
+  if FPages[FPageIndex].ReadFailed then FPreview.ClearPage
+  else FPreview.SetPage(FSession.Doc, FPages[FPageIndex].Page, FPages[FPageIndex].Words);
   Count := Length(FPages[FPageIndex].Words);
   if FPages[FPageIndex].SkipReason <> '' then SetStatus(FPages[FPageIndex].SkipReason + '. OCR skipped it.')
   else if Count = 0 then
