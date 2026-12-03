@@ -1,0 +1,20 @@
+--- a/source/pdf/pdf-op-run.c
++++ b/source/pdf/pdf-op-run.c
+@@ -433,6 +433,17 @@
+ 		if (gstate->softmask_tr)
+ 		{
+ 			tr = load_transfer_function(ctx, gstate->softmask_tr);
++			if (tr && !gstate->luminosity)
++			{
++				float transparent = 0;
++				float opacity = 0;
++				fz_eval_function(ctx, tr, &transparent, 1, &opacity, 1);
++				/* A transfer function can give the initially transparent
++				 * area outside the form positive opacity. The draw device
++				 * still clips the mask to the tile or destination. */
++				if (opacity >= 1.0f / 255.0f)
++					mask_bbox = bbox;
++			}
+ 			pdf_drop_obj(ctx, gstate->softmask_tr);
+ 			gstate->softmask_tr = NULL;
+ 		}

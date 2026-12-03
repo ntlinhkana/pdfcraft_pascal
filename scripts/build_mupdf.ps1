@@ -45,12 +45,13 @@ $toolBin = Join-Path $work 'w64devkit/bin'
 $compiler = Join-Path $toolBin 'gcc.exe'
 $make = Join-Path $toolBin 'make.exe'
 $patchTool = Join-Path $toolBin 'patch.exe'
-$jbig2Patch = Join-Path $port 'src/native/patches/jbig2-intermediate-regions.patch'
+$patches = @('jbig2-intermediate-regions.patch', 'alpha-transfer-outside-form.patch') |
+    ForEach-Object { Join-Path $port "src/native/patches/$_" }
 
-function Test-Jbig2Patch([string] $Direction) {
+function Test-MuPdfPatch([string] $Patch, [string] $Direction) {
     # An unapplied patch is expected to fail the reverse dry run.
     $ErrorActionPreference = 'Continue'
-    & $patchTool --dry-run $Direction -p1 -i $jbig2Patch 2>$null | Out-Null
+    & $patchTool --dry-run $Direction -p1 -i $Patch 2>$null | Out-Null
     return $LASTEXITCODE -eq 0
 }
 
@@ -96,10 +97,12 @@ $previousPath = $env:Path
 Push-Location -LiteralPath $mupdf
 try {
     $env:Path = $toolBin + ';' + $previousPath
-    if (!(Test-Jbig2Patch '-R')) {
-        if (!(Test-Jbig2Patch '-N')) { throw 'The cached MuPDF source does not match the pinned JBIG2 decoder patch.' }
-        & $patchTool -N -p1 -i $jbig2Patch
-        if ($LASTEXITCODE -ne 0) { throw 'Could not apply the JBIG2 decoder patch.' }
+    foreach ($patch in $patches) {
+        if (Test-MuPdfPatch $patch '-R') { continue }
+        $name = Split-Path -Leaf $patch
+        if (!(Test-MuPdfPatch $patch '-N')) { throw "The cached MuPDF source does not match $name." }
+        & $patchTool -N -p1 -i $patch
+        if ($LASTEXITCODE -ne 0) { throw "Could not apply $name." }
     }
     & $make @flags libs
     if ($LASTEXITCODE -ne 0) { throw 'MuPDF static library build failed' }
@@ -134,7 +137,7 @@ $notices = [ordered]@{
 foreach ($name in $notices.Keys) {
     Copy-Item -LiteralPath (Join-Path $mupdf $notices[$name]) -Destination (Join-Path $licenses $name)
 }
-Copy-Item -LiteralPath $jbig2Patch -Destination $licenses
+Copy-Item -LiteralPath $patches -Destination $licenses
 @"
 MuPDF $muVersion
 Copyright (c) 2006-2026 Artifex Software, Inc.
@@ -144,9 +147,12 @@ Pinned MuPDF source archive
 $muSource
 SHA-256 $muHash
 
-PdfCraft-Pas modifies the bundled JBIG2 decoder to preserve intermediate
-generic and halftone regions for refinement. The patch is in this directory
-and is applied by scripts/build_mupdf.ps1 in the PdfCraft-Pas source.
+The jbig2-intermediate-regions.patch preserves intermediate generic and
+halftone regions in the bundled JBIG2 decoder for refinement.
+The alpha-transfer-outside-form.patch preserves the opacity produced by
+a soft mask's transfer function outside the mask's form bounds.
+Both patches are included here and applied by scripts/build_mupdf.ps1
+in the PdfCraft-Pas source.
 https://github.com/ntlinhkana/pdfcraft_pascal
 
 This software is based in part on the work of the Independent JPEG Group.
