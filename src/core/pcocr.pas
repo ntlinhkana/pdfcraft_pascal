@@ -52,7 +52,7 @@ function EditableOcrPdf(Doc: TPdfDocument; const Pages: TOcrPages): TBytes;
 
 implementation
 
-uses Classes, Math, FGL, pcqpdf, pcqpdfapi, pcpages, pcgeometry;
+uses Classes, Math, FGL, pcqpdf, pcqpdfapi, pcpages, pcgeometry, pcocrglyph;
 
 type
   TGrayImage = record
@@ -661,10 +661,218 @@ begin
   end;
 end;
 
+type
+  TEditableOcrRun = record
+    FontName, Codes: RawByteString;
+    Advance: Double;
+  end;
+  TEditableOcrRuns = array of TEditableOcrRun;
+
+  TEditableOcrFonts = class
+  private type
+    TGlyph = record
+      CodePoint: Cardinal;
+      Outline: TOcrOutline;
+    end;
+  private const
+    GlyphsPerFont = 255;
+    MaxGlyphs = 2400;
+  private
+    FOutlineSource: TOcrGlyphOutlines;
+    FIndex: TCodePointMap;
+    FGlyphs: array of TGlyph;
+    function GlyphIndex(CodePoint: Cardinal): Integer;
+    function MakeFont(Q: TQPdf; First, Count: Integer): TQObj;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function Encode(const WordText: UnicodeString; out Ink: TPdfRect): TEditableOcrRuns;
+    procedure PutFonts(Q: TQPdf; Fonts: TQObj);
+  end;
+
+constructor TEditableOcrFonts.Create;
+begin
+  inherited Create;
+  FIndex := TCodePointMap.Create;
+  FIndex.Sorted := True;
+end;
+
+destructor TEditableOcrFonts.Destroy;
+begin
+  FOutlineSource.Free;
+  FIndex.Free;
+  inherited Destroy;
+end;
+
+function TEditableOcrFonts.GlyphIndex(CodePoint: Cardinal): Integer;
+var
+  Existing: Integer;
+  Outline: TOcrOutline;
+begin
+  Existing := FIndex.IndexOf(CodePoint);
+  if Existing >= 0 then Exit(FIndex.Data[Existing]);
+  Result := Length(FGlyphs);
+  if Result >= MaxGlyphs then
+    raise EPdf.Create('Editable OCR supports up to 2,400 different outline glyphs per document. Choose fewer pages or searchable PDF.');
+  if FOutlineSource = nil then FOutlineSource := TOcrGlyphOutlines.Create;
+  Outline := FOutlineSource.Read(CodePoint);
+  SetLength(FGlyphs, Result + 1);
+  FGlyphs[Result].CodePoint := CodePoint;
+  FGlyphs[Result].Outline := Outline;
+  FIndex.Add(CodePoint, Result);
+end;
+
+function TEditableOcrFonts.Encode(const WordText: UnicodeString; out Ink: TPdfRect): TEditableOcrRuns;
+var
+  Points: UCS4String;
+  I, Glyph, Group, PreviousGroup, Run: Integer;
+  Outline: TOcrOutline;
+  Position: Double;
+  HasInk: Boolean;
+begin
+  Result := nil;
+  Ink := Default(TPdfRect);
+  HasInk := False;
+  Position := 0;
+  Points := UnicodeStringToUCS4String(WordText);
+  PreviousGroup := -1;
+  Run := -1;
+  for I := 0 to High(Points) do
+  begin
+    if Points[I] = 0 then Break;
+    Glyph := GlyphIndex(Points[I]);
+    Group := Glyph div GlyphsPerFont;
+    if Group <> PreviousGroup then
+    begin
+      Inc(Run);
+      SetLength(Result, Run + 1);
+      Result[Run].FontName := '/OCU' + IntToStr(Group);
+      PreviousGroup := Group;
+    end;
+    Result[Run].Codes := Result[Run].Codes + IntToHex(Glyph mod GlyphsPerFont + 1, 2);
+    Outline := FGlyphs[Glyph].Outline;
+    if (Outline.Right > Outline.Left) and (Outline.Top > Outline.Bottom) then
+    begin
+      if HasInk then
+      begin
+        Ink.Left := Min(Ink.Left, Position + Outline.Left);
+        Ink.Bottom := Min(Ink.Bottom, Outline.Bottom);
+        Ink.Right := Max(Ink.Right, Position + Outline.Right);
+        Ink.Top := Max(Ink.Top, Outline.Top);
+      end
+      else
+      begin
+        Ink.Left := Position + Outline.Left;
+        Ink.Bottom := Outline.Bottom;
+        Ink.Right := Position + Outline.Right;
+        Ink.Top := Outline.Top;
+        HasInk := True;
+      end;
+    end;
+    Position := Position + Outline.Advance;
+    Result[Run].Advance := Result[Run].Advance + Outline.Advance;
+  end;
+end;
+
+function Utf16Hex(CodePoint: Cardinal): RawByteString;
+begin
+  if CodePoint <= $FFFF then Exit(IntToHex(CodePoint, 4));
+  Dec(CodePoint, $10000);
+  Result := IntToHex($D800 + (CodePoint shr 10), 4) + IntToHex($DC00 + (CodePoint and $3FF), 4);
+end;
+
+function TEditableOcrFonts.MakeFont(Q: TQPdf; First, Count: Integer): TQObj;
+var
+  Glyphs, Widths, Encoding, Differences, Box, Matrix: TQObj;
+  Glyph: TGlyph;
+  I, Block: Integer;
+  Bounds: TPdfRect;
+  Key, GlyphHeader: RawByteString;
+  CMap: TStringBuilder;
+begin
+  Result := Q.Indirect(Q.NewDict);
+  Q.Put(Result, '/Type', Q.NewName('/Font'));
+  Q.Put(Result, '/Subtype', Q.NewName('/Type3'));
+  Q.Put(Result, '/Resources', Q.NewDict);
+  Q.Put(Result, '/FirstChar', Q.NewInt(1));
+  Q.Put(Result, '/LastChar', Q.NewInt(Count));
+  Matrix := Q.NewArray;
+  Q.Add(Matrix, Q.NewNumber(0.001));
+  Q.Add(Matrix, Q.NewInt(0));
+  Q.Add(Matrix, Q.NewInt(0));
+  Q.Add(Matrix, Q.NewNumber(0.001));
+  Q.Add(Matrix, Q.NewInt(0));
+  Q.Add(Matrix, Q.NewInt(0));
+  Q.Put(Result, '/FontMatrix', Matrix);
+  Glyphs := Q.NewDict;
+  Widths := Q.NewArray;
+  Encoding := Q.NewDict;
+  Differences := Q.NewArray;
+  Q.Put(Encoding, '/Type', Q.NewName('/Encoding'));
+  Q.Add(Differences, Q.NewInt(1));
+  Bounds := Default(TPdfRect);
+  CMap := TStringBuilder.Create;
+  try
+    CMap.Append('/CIDInit /ProcSet findresource begin'#10'12 dict begin'#10'begincmap'#10 +
+      '/CIDSystemInfo <</Registry (Adobe) /Ordering (UCS) /Supplement 0>> def'#10 +
+      '/CMapName /PdfCraft-OCR def'#10'/CMapType 2 def'#10 +
+      '1 begincodespacerange'#10'<00> <FF>'#10'endcodespacerange'#10);
+    for I := 0 to Count - 1 do
+    begin
+      Glyph := FGlyphs[First + I];
+      Key := '/g' + IntToHex(I + 1, 2);
+      with Glyph.Outline do
+      begin
+        GlyphHeader := PdfNumber(Advance) + ' 0 ' + PdfNumber(Left) + ' ' + PdfNumber(Bottom) + ' ' +
+          PdfNumber(Right) + ' ' + PdfNumber(Top) + ' d1'#10;
+        Q.Put(Glyphs, Key, Q.NewStream(GlyphHeader + Commands));
+        Q.Add(Widths, Q.NewNumber(Advance));
+        Bounds.Left := Min(Bounds.Left, Left);
+        Bounds.Bottom := Min(Bounds.Bottom, Bottom);
+        Bounds.Right := Max(Bounds.Right, Right);
+        Bounds.Top := Max(Bounds.Top, Top);
+      end;
+      Q.Add(Differences, Q.NewName(Key));
+      Block := I mod 100;
+      if Block = 0 then CMap.Append(Min(100, Count - I)).Append(' beginbfchar'#10);
+      CMap.Append('<').Append(IntToHex(I + 1, 2)).Append('> <').Append(Utf16Hex(Glyph.CodePoint)).Append('>'#10);
+      if (Block = 99) or (I = Count - 1) then CMap.Append('endbfchar'#10);
+    end;
+    CMap.Append('endcmap CMapName currentdict /CMap defineresource pop end end'#10);
+    Q.Put(Result, '/ToUnicode', Q.NewStream(CMap.ToString));
+  finally
+    CMap.Free;
+  end;
+  Box := Q.NewArray;
+  Q.Add(Box, Q.NewNumber(Bounds.Left));
+  Q.Add(Box, Q.NewNumber(Bounds.Bottom));
+  Q.Add(Box, Q.NewNumber(Bounds.Right));
+  Q.Add(Box, Q.NewNumber(Bounds.Top));
+  Q.Put(Result, '/FontBBox', Box);
+  Q.Put(Result, '/CharProcs', Glyphs);
+  Q.Put(Result, '/Widths', Widths);
+  Q.Put(Encoding, '/Differences', Differences);
+  Q.Put(Result, '/Encoding', Encoding);
+end;
+
+procedure TEditableOcrFonts.PutFonts(Q: TQPdf; Fonts: TQObj);
+var
+  First: Integer;
+begin
+  First := 0;
+  while First < Length(FGlyphs) do
+  begin
+    Q.Put(Fonts, '/OCU' + IntToStr(First div GlyphsPerFont),
+      MakeFont(Q, First, Min(GlyphsPerFont, Length(FGlyphs) - First)));
+    Inc(First, GlyphsPerFont);
+  end;
+end;
+
 function EditableOcrPdf(Doc: TPdfDocument; const Pages: TOcrPages): TBytes;
 var
   Q: TQPdf;
   PageObj, Resources, Fonts, Font: TQObj;
+  OutlineFonts: TEditableOcrFonts;
   DC: HDC;
   MeasureFont, PriorFont: HGDIOBJ;
   Description: TLogFontW;
@@ -675,9 +883,13 @@ var
   Number, I, Found, Total: Integer;
   WordItem: TOcrWord;
   Body: TStringBuilder;
-  Encoded, FontName: string;
+  Runs: TEditableOcrRuns;
+  Run: TEditableOcrRun;
+  Encoded: RawByteString;
   W: UnicodeString;
+  Ink: TPdfRect;
   XL, YL, XR, YR, XT, YT, DX, DY, HX, HY: Double;
+  Advance, Offset, Fraction, LeftOffset, BottomOffset, VerticalScale: Double;
 const
   MeasureSize = 1000;
 begin
@@ -693,6 +905,7 @@ begin
     Layout[Number] := I + 1;
   end;
   Q := nil;
+  OutlineFonts := nil;
   MeasureFont := 0;
   PriorFont := 0;
   DC := CreateCompatibleDC(0);
@@ -701,19 +914,21 @@ begin
     Description := Default(TLogFontW);
     Description.lfHeight := -MeasureSize;
     Description.lfCharSet := ANSI_CHARSET;
-    FontName := 'Arial';
-    W := UTF8Decode(FontName);
+    W := 'Arial';
     Move(W[1], Description.lfFaceName[0], Length(W) * SizeOf(WideChar));
     MeasureFont := CreateFontIndirectW(Description);
     if MeasureFont = 0 then RaiseLastOSError;
     PriorFont := SelectObject(DC, MeasureFont);
     if PriorFont = 0 then RaiseLastOSError;
     Q := TQPdf.Create;
+    OutlineFonts := TEditableOcrFonts.Create;
+    Fonts := Q.Indirect(Q.NewDict);
     Font := Q.Indirect(Q.NewDict);
     Q.Put(Font, '/Type', Q.NewName('/Font'));
     Q.Put(Font, '/Subtype', Q.NewName('/Type1'));
     Q.Put(Font, '/BaseFont', Q.NewName('/Helvetica'));
     Q.Put(Font, '/Encoding', Q.NewName('/WinAnsiEncoding'));
+    Q.Put(Fonts, '/OCR', Font);
     Total := 0;
     for Number := 1 to Doc.PageCount do
     begin
@@ -729,35 +944,65 @@ begin
           if Trim(WordItem.Value) = '' then Continue;
           if (Length(WordItem.Value) > 4096) or (Pos(#0, WordItem.Value) <> 0) then
             raise EPdf.Create('An OCR word exceeds its text limit');
+          W := UTF8Decode(WordItem.Value);
+          Runs := nil;
           try
             Encoded := WinAnsiHex(WordItem.Value);
           except
-            on E: EPdf do raise EPdf.CreateFmt('Page %d has recognized characters that the editable PDF font cannot draw. Choose searchable output or correct those characters.', [Number]);
+            on E: EPdf do Encoded := '';
           end;
-          W := UTF8Decode(WordItem.Value);
-          if not GetTextExtentPoint32W(DC, PWideChar(W), Length(W), Extent) then RaiseLastOSError;
-          if Extent.cx <= 0 then Continue;
+          LeftOffset := 0;
+          BottomOffset := 0.11;
+          VerticalScale := 1.15;
+          if Encoded <> '' then
+          begin
+            if not GetTextExtentPoint32W(DC, PWideChar(W), Length(W), Extent) then RaiseLastOSError;
+            SetLength(Runs, 1);
+            Runs[0].FontName := '/OCR';
+            Runs[0].Codes := Encoded;
+            Runs[0].Advance := Extent.cx;
+            Advance := Extent.cx;
+          end
+          else
+          begin
+            try
+              Runs := OutlineFonts.Encode(W, Ink);
+            except
+              on E: EPdf do raise EPdf.CreateFmt('Page %d: %s', [Number, E.Message]);
+            end;
+            // Tesseract boxes describe the ink, including narrow CJK punctuation.
+            Advance := Ink.Right - Ink.Left;
+            if (Advance <= 0) or (Ink.Top <= Ink.Bottom) then Continue;
+            LeftOffset := -Ink.Left / Advance;
+            BottomOffset := -Ink.Bottom / (Ink.Top - Ink.Bottom);
+            VerticalScale := MeasureSize / (Ink.Top - Ink.Bottom);
+          end;
+          if Advance <= 0 then Continue;
           MapPoint(Display, WordItem.LowerLeft.X, WordItem.LowerLeft.Y, XL, YL);
           MapPoint(Display, WordItem.LowerRight.X, WordItem.LowerRight.Y, XR, YR);
           MapPoint(Display, WordItem.UpperLeft.X, WordItem.UpperLeft.Y, XT, YT);
-          DX := (XR - XL) * MeasureSize / Extent.cx;
-          DY := (YL - YR) * MeasureSize / Extent.cx;
-          HX := (XT - XL) * 1.15;
-          HY := (YL - YT) * 1.15;
+          DX := (XR - XL) * MeasureSize / Advance;
+          DY := (YL - YR) * MeasureSize / Advance;
+          HX := (XT - XL) * VerticalScale;
+          HY := (YL - YT) * VerticalScale;
           if (Sqr(DX) + Sqr(DY) < 0.000001) or (Sqr(HX) + Sqr(HY) < 0.000001) then Continue;
-          // Use an independent text object for each word so it can be corrected after export.
-          Body.Append('BT /OCR 1 Tf ').Append(PdfNumber(DX)).Append(' ').Append(PdfNumber(DY)).Append(' ')
-            .Append(PdfNumber(HX)).Append(' ').Append(PdfNumber(HY)).Append(' ')
-            .Append(PdfNumber(XL + (XT - XL) * 0.11)).Append(' ')
-            .Append(PdfNumber(Size.Height - YL + (YL - YT) * 0.11)).Append(' Tm <').Append(Encoded).Append('> Tj ET'#10);
+          Offset := 0;
+          for Run in Runs do
+          begin
+            Fraction := LeftOffset + Offset / Advance;
+            Body.Append('BT ').Append(Run.FontName).Append(' 1 Tf ').Append(PdfNumber(DX)).Append(' ')
+              .Append(PdfNumber(DY)).Append(' ').Append(PdfNumber(HX)).Append(' ').Append(PdfNumber(HY)).Append(' ')
+              .Append(PdfNumber(XL + (XT - XL) * BottomOffset + (XR - XL) * Fraction)).Append(' ')
+              .Append(PdfNumber(Size.Height - YL + (YL - YT) * BottomOffset + (YL - YR) * Fraction))
+              .Append(' Tm <').Append(Run.Codes).Append('> Tj ET'#10);
+            Offset := Offset + Run.Advance;
+          end;
           Inc(Total);
           if Total > 400000 then raise EPdf.Create('The editable PDF exceeds the OCR word limit');
         end;
         if Body.Length = 0 then Continue;
         PageObj := Q.Page(Number);
         Resources := Q.Key(PageObj, '/Resources');
-        Fonts := Q.NewDict;
-        Q.Put(Fonts, '/OCR', Font);
         Q.Put(Resources, '/Font', Fonts);
         Q.Put(PageObj, '/Contents', Q.NewStream(Body.ToString));
       finally
@@ -765,8 +1010,10 @@ begin
       end;
     end;
     if Total = 0 then raise EPdf.Create('OCR did not produce editable text');
+    OutlineFonts.PutFonts(Q, Fonts);
     Result := Q.Rewrite;
   finally
+    OutlineFonts.Free;
     Q.Free;
     if PriorFont <> 0 then SelectObject(DC, PriorFont);
     if MeasureFont <> 0 then DeleteObject(MeasureFont);

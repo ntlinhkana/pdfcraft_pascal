@@ -32,7 +32,7 @@ Use **Scan & OCR → Enhance scanned file** to reduce shadows or speckles in ful
 
 **Cancel** in OCR Verify discards pending recognition and corrections. In folder OCR, **Cancel** finishes the current file and keeps completed outputs. Choose an output folder separate from the input folder.
 
-Choose **Editable text PDF** in OCR to save verified words as editable page text in a separate PDF. This mode currently supports Windows-1252 characters. Use **Searchable PDF** for other scripts and to retain the original page appearance. **Dictionary** in OCR Verify saves accepted words for the selected language and skips them when navigating uncertain words. In automation, pass `output: "editable"` with `out` pointing to a new PDF, or pass `verify_only: true` with a `dictionary` array to see which words need review.
+Choose **Editable text PDF** in OCR to save verified words as editable page text in a separate PDF. Unicode output embeds the required glyph outlines when the bundled fonts provide them. Use **Searchable PDF** to retain the original scan appearance. **Dictionary** in OCR Verify saves accepted words for the selected language and skips them when navigating uncertain words. In automation, pass `output: "editable"` with `out` pointing to a new PDF, or pass `verify_only: true` with a `dictionary` array to see which words need review.
 
 **Fill & Sign** places text, dates, checkmarks and other marks on the page. Type a signature, draw one, or choose a PNG or JPEG. Click the PDF or press Enter to place the item. Drag to move it and use a corner to resize it. **Lock Fill & Sign items** bakes the marks into the page while retaining form fields and review comments. Set `flatten_fill_sign: true` in `doc_save` to lock marks when saving through automation.
 
