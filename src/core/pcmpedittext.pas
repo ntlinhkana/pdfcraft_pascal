@@ -39,6 +39,7 @@ type
     Font: TQObj;
     Size, Scale, Leading, LetterSpace, WordSpace, Rise: Double;
     Mode: Integer;
+    Clipped: Boolean;
   end;
 
   TTextShow = record
@@ -49,6 +50,7 @@ type
     First, After: SizeInt;
     Advance, FromLine: Double;
     Prefix: RawByteString;
+    JoinsPrevious: Boolean;
   end;
   TTextShows = array of TTextShow;
 
@@ -82,13 +84,13 @@ var
   State, Saved: TTextState;
   Stack: array of TTextState;
   Matrix, Line: TPdfAffine;
-  Fonts: TQObj;
+  Resources, Fonts, Graphics: TQObj;
   Prefix: RawByteString;
   At, Used, Capacity: Integer;
   Metrics: TPdfTextMetrics;
   Content: UTF8String;
   Horizon, Followed, Advance: Double;
-  InText: Boolean;
+  InText, PlainShow, PreviousPlain, ContinuesPlain: Boolean;
 
   procedure MoveLine(X, Y: Double);
   begin
@@ -104,15 +106,21 @@ begin
   State.Scale := 1;
   Stack := nil;
   InText := False;
+  PreviousPlain := False;
   Followed := 0;
   Line := Translation(0, 0);
   Matrix := Line;
   Capacity := 0;
   Used := 0;
-  Fonts := Q.Key(Q.InheritedKey(Page, '/Resources'), '/Font');
+  Resources := Q.InheritedKey(Page, '/Resources');
+  Fonts := Q.Key(Resources, '/Font');
+  Graphics := Q.Key(Resources, '/ExtGState');
   Reader := TPdfProgramReader.Create(ProgramData);
   try
     while Reader.Next(Op) do
+    begin
+      ContinuesPlain := PreviousPlain;
+      PreviousPlain := False;
       case Op.Name of
         'q':
           begin
@@ -129,6 +137,10 @@ begin
           end;
         'cm':
           if Length(Op.Args) = 6 then State.Ctm := Compose(State.Ctm, ReadMatrix(Op));
+        'W', 'W*': State.Clipped := True;
+        'gs':
+          if (Length(Op.Args) = 1) and (Op.Args[0].Kind = ptName) and
+            Q.IsDict(Q.Key(Q.Key(Graphics, Op.Args[0].Value), '/SMask')) then State.Clipped := True;
         'BI':
           try
             Reader.SkipInlineImage(Q, Page, Op);
@@ -176,9 +188,10 @@ begin
           end;
         'T*': if InText then MoveLine(0, -State.Leading);
         'Tj', 'TJ', '''', '"':
-          if InText and (State.Font <> 0) and (State.Size > 0.0001) and (State.Scale > 0.0001) and
-            (Length(Op.Args) > 0) then
           begin
+            if InText and (State.Mode in [4..7]) then State.Clipped := True;
+            if not InText or (State.Font = 0) or (State.Size <= 0.0001) or
+              (State.Scale <= 0.0001) or (Length(Op.Args) = 0) then Continue;
             Prefix := '';
             At := 0;
             if Op.Name = '"' then
@@ -211,7 +224,12 @@ begin
               end;
             end;
             Advance := MeasureAdvance(State, Metrics);
-            if (Content <> '') and (Trim(Content) <> '') and (IncludeHidden or (State.Mode in [0..2])) then
+            // An intervening operator may change style, placement or structure.
+            PlainShow := (Op.Name = 'Tj') and (Length(Op.Args) = 1) and
+              (ProgramData[Op.Args[0].First] in ['(', '<']) and (Advance > 0) and
+              not State.Clipped and (State.Mode in [0..2]);
+            if (Content <> '') and ((Trim(Content) <> '') or (IncludeHidden and PlainShow)) and
+              (IncludeHidden or (State.Mode in [0..2])) then
             begin
               if Used = Capacity then
               begin
@@ -228,6 +246,8 @@ begin
               Result[Used].Advance := Advance;
               Result[Used].FromLine := Followed;
               Result[Used].Prefix := Prefix;
+              Result[Used].JoinsPrevious := ContinuesPlain and PlainShow;
+              PreviousPlain := PlainShow;
               Inc(Used);
             end;
             Horizon := Followed + Advance;
@@ -235,6 +255,7 @@ begin
             Followed := Horizon;
           end;
       end;
+    end;
     SetLength(Result, Used);
   finally
     Reader.Free;
@@ -471,7 +492,7 @@ end;
 
 type
   TReplacementRange = record
-    First, After, Glyph, GlyphCount: Integer;
+    First, After, Glyph, GlyphCount, LastShow: Integer;
     Assigned: Boolean;
   end;
   TReplacementRanges = array of TReplacementRange;
@@ -534,6 +555,97 @@ begin
     Result[I].After := Positions[Matches[I].Start + Matches[I].Count];
     Result[I].Glyph := Matches[I].Start;
     Result[I].GlyphCount := N;
+  end;
+end;
+
+function ShowText(const Shows: TTextShows; First, Last: Integer): UTF8String;
+var
+  I, Position, Bytes: Integer;
+begin
+  if First = Last then Exit(Shows[First].Content);
+  Bytes := 0;
+  for I := First to Last do Inc(Bytes, Length(Shows[I].Content));
+  SetLength(Result, Bytes);
+  Position := 1;
+  for I := First to Last do
+  begin
+    Bytes := Length(Shows[I].Content);
+    Move(Shows[I].Content[1], Result[Position], Bytes);
+    Inc(Position, Bytes);
+  end;
+end;
+
+function FindShowMatches(const Shows: TTextShows; const Crop: TPdfRect;
+  const Needle: TPCMSearchIndex; MatchCase, WholeWords: Boolean): TShowMatches;
+var
+  First, Last, Bytes, J: Integer;
+
+  function InsideCrop(const R: TPdfRect): Boolean;
+  begin
+    Result := (R.Left >= Crop.Left) and (R.Right <= Crop.Right) and
+      (R.Bottom >= Crop.Bottom) and (R.Top <= Crop.Top);
+  end;
+
+  procedure IndexRun;
+  var
+    Ranges: TReplacementRanges;
+    Ends: TIntArray;
+    At, Next, Through, I, Before, GlyphBefore, Glyphs, B: Integer;
+  begin
+    Ranges := FindRanges(ShowText(Shows, First, Last), Needle, MatchCase, WholeWords);
+    if Length(Ranges) = 0 then Exit;
+    if First = Last then
+    begin
+      for I := 0 to High(Ranges) do Ranges[I].LastShow := First;
+      Result[First] := Ranges;
+      Exit;
+    end;
+    SetLength(Ends, Last - First + 2);
+    for I := First to Last do Ends[I - First + 1] := Ends[I - First] + Length(Shows[I].Content);
+    At := 0;
+    Through := First;
+    GlyphBefore := 0;
+    for I := First to Last do
+    begin
+      Before := Ends[I - First];
+      Glyphs := 0;
+      for B := 1 to Length(Shows[I].Content) do
+        if (Ord(Shows[I].Content[B]) and $C0) <> $80 then Inc(Glyphs);
+      Next := At;
+      while (Next < Length(Ranges)) and (Ranges[Next].First <= Ends[I - First + 1]) do
+      begin
+        while Ranges[Next].After - 1 > Ends[Through - First + 1] do Inc(Through);
+        Ranges[Next].LastShow := Through;
+        Dec(Ranges[Next].First, Before);
+        Dec(Ranges[Next].After, Before);
+        Dec(Ranges[Next].Glyph, GlyphBefore);
+        Ranges[Next].GlyphCount := Glyphs;
+        Inc(Next);
+      end;
+      if Next > At then Result[I] := Copy(Ranges, At, Next - At);
+      At := Next;
+      Inc(GlyphBefore, Glyphs);
+    end;
+  end;
+
+begin
+  Result := nil;
+  SetLength(Result, Length(Shows));
+  First := 0;
+  while First < Length(Shows) do
+  begin
+    Last := First;
+    Bytes := Length(Shows[First].Content);
+    if InsideCrop(Shows[First].Bounds) then
+      for J := First + 1 to High(Shows) do
+      begin
+        if not Shows[J].JoinsPrevious or not InsideCrop(Shows[J].Bounds) or
+          (Bytes + Length(Shows[J].Content) > 65536) then Break;
+        Inc(Bytes, Length(Shows[J].Content));
+        Last := J;
+      end;
+    IndexRun;
+    First := Last + 1;
   end;
 end;
 
@@ -607,11 +719,12 @@ begin
     ContainsEnd := HoldsPoint(Shows[I], B);
     AtStart := AtStart or ContainsStart;
     AtEnd := AtEnd or ContainsEnd;
-    if not (ContainsStart and ContainsEnd) then Continue;
-    SameShow := True;
+    if not ContainsStart then Continue;
+    SameShow := SameShow or ContainsEnd;
     Matrix := Compose(Shows[I].FontState.Ctm, Shows[I].Matrix);
     for J := 0 to High(Matches[I]) do
     begin
+      if not HoldsPoint(Shows[Matches[I][J].LastShow], B) then Continue;
       MapPoint(Matrix, Shows[I].Advance * (Matches[I][J].Glyph + 0.5) / Matches[I][J].GlyphCount,
         Shows[I].FontState.Rise + Shows[I].FontState.Size * 0.3, Estimate.X, Estimate.Y);
       Distance := Hypot(Estimate.X - A.X, Estimate.Y - A.Y);
@@ -667,13 +780,14 @@ var
     ProgramData: TPdfPageProgram;
     PageRef: TQObj;
     Shows: TTextShows;
+    Show: TTextShow;
     Matches: TShowMatches;
     Spans: TReplacementRanges;
     Written: TStringArray;
     Buffer: TMemoryStream;
     Data, Draft, Rewritten: RawByteString;
     Crop: TPdfRect;
-    First, After, J, K, N: Integer;
+    First, After, J, K, N, StartShow: Integer;
 
     procedure AssignHit(const Hit: TTextMatch);
     var
@@ -692,6 +806,52 @@ var
       else Matches[ShowIndex][RangeIndex].Assigned := True;
     end;
 
+    procedure CollectSpans(var NextShow: Integer);
+    var
+      LastShow, I, Used, Offset: Integer;
+      Range: TReplacementRange;
+    begin
+      LastShow := NextShow;
+      I := NextShow;
+      N := 0;
+      while I <= LastShow do
+      begin
+        for Range in Matches[I] do
+          if Range.Assigned then
+          begin
+            Inc(N);
+            LastShow := Max(LastShow, Range.LastShow);
+          end;
+        Inc(I);
+      end;
+      SetLength(Spans, N);
+      Used := 0;
+      Offset := 0;
+      for I := NextShow to LastShow do
+      begin
+        for Range in Matches[I] do
+          if Range.Assigned then
+          begin
+            Spans[Used] := Range;
+            Inc(Spans[Used].First, Offset);
+            Inc(Spans[Used].After, Offset);
+            Inc(Used);
+          end;
+        Inc(Offset, Length(Shows[I].Content));
+      end;
+      Show := Shows[NextShow];
+      if LastShow > NextShow then
+      begin
+        // Rewrite the shows used by the assigned hits. Preserve the advance
+        // to the first untouched show and keep its original content bytes.
+        Show.Content := ShowText(Shows, NextShow, LastShow);
+        Show.After := Shows[LastShow].After;
+        Show.Advance := Shows[LastShow].FromLine + Shows[LastShow].Advance - Show.FromLine;
+        Show.Bounds := TextBounds(Show.FontState, Show.Matrix, Show.Advance);
+      end;
+      NextShow := LastShow + 1;
+    end;
+
   begin
     PageRef := Q.Page(PageNumber);
     ProgramData := nil;
@@ -701,9 +861,8 @@ var
         ProgramData := TPdfPageProgram.Create(Q, PageRef);
         Data := ProgramData.Data;
         Shows := ReadPageShows(Q, PageRef, Data, True);
-        SetLength(Matches, Length(Shows));
-        for J := 0 to High(Shows) do
-          Matches[J] := FindRanges(Shows[J].Content, Needle, Options.MatchCase, Options.WholeWords);
+        Crop := Doc.PageBounds(PageNumber);
+        Matches := FindShowMatches(Shows, Crop, Needle, Options.MatchCase, Options.WholeWords);
       except
         on E: EPdf do
         begin
@@ -724,41 +883,38 @@ var
         end;
 
       Buffer := TMemoryStream.Create;
-      Crop := Doc.PageBounds(PageNumber);
       First := 0;
       After := 0;
-      for J := 0 to High(Shows) do
+      J := 0;
+      while J < Length(Shows) do
       begin
-        if Length(Matches[J]) = 0 then Continue;
-        SetLength(Spans, Length(Matches[J]));
-        N := 0;
-        for K := 0 to High(Matches[J]) do
-          if Matches[J][K].Assigned then
-          begin
-            Spans[N] := Matches[J][K];
-            Inc(N);
-          end;
-        SetLength(Spans, N);
+        StartShow := J;
+        if Length(Matches[StartShow]) = 0 then
+        begin
+          Inc(J);
+          Continue;
+        end;
+        CollectSpans(J);
         if N = 0 then Continue;
         CheckCancel;
-        if Shows[J].FontState.Mode = 3 then
+        if Show.FontState.Mode = 3 then
         begin
           Inc(Report.Skipped[trsScannedText], N);
           Continue;
         end;
-        if not (Shows[J].FontState.Mode in [0..2]) then
+        if not (Show.FontState.Mode in [0..2]) then
         begin
           Inc(Report.Skipped[trsNotEditable], N);
           Continue;
         end;
         try
-          Rewritten := ReplaceRanges(Shows[J].Content, Options.Replacement, Spans);
-          if Rewritten = Shows[J].Content then
+          Rewritten := ReplaceRanges(Show.Content, Options.Replacement, Spans);
+          if Rewritten = Show.Content then
           begin
             Inc(Report.Replaced, N);
             Continue;
           end;
-          Draft := BuildTextRewrite(Q, Shows[J], Crop, Rewritten, Written);
+          Draft := BuildTextRewrite(Q, Show, Crop, Rewritten, Written);
         except
           on E: EMissingReplacementGlyph do
           begin
@@ -771,10 +927,10 @@ var
             Continue;
           end;
         end;
-        if First = 0 then First := Shows[J].First
-        else if Shows[J].First > After then Buffer.WriteBuffer(Data[After], Shows[J].First - After);
+        if First = 0 then First := Show.First
+        else if Show.First > After then Buffer.WriteBuffer(Data[After], Show.First - After);
         Buffer.WriteBuffer(Draft[1], Length(Draft));
-        After := Shows[J].After;
+        After := Show.After;
         K := Length(Rows[PageNumber]);
         SetLength(Rows[PageNumber], K + Length(Written));
         for Draft in Written do
