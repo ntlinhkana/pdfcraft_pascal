@@ -257,7 +257,7 @@ const
     (Name:'fill_sign_date_format'; Title:'Set Fill & Sign date format'; Description:'Read or set the date pattern and language for this automation session.';
       Arguments:'format:s language:s'; ReadOnly:False; Compact:False)
   );
-  StructureSpecs: array[0..23] of TToolSpec = (
+  StructureSpecs: array[0..25] of TToolSpec = (
     (Name:'bookmark_add'; Title:'Add bookmark'; Description:'Create a bookmark targeting a page, optionally under a parent.';
       Arguments:'doc:i page:i! title:s! parent:i'; ReadOnly:False; Compact:False),
     (Name:'bookmark_edit'; Title:'Edit bookmark'; Description:'Change the title or destination of a bookmark.';
@@ -277,6 +277,12 @@ const
     (Name:'accessibility_check'; Title:'Check accessibility properties';
       Description:'Check title, language, tags, bookmark names and figure alternate text.';
       Arguments:'doc:i out:s'; ReadOnly:True; Compact:False),
+    (Name:'accessibility_figures'; Title:'List tagged figures';
+      Description:'List reachable tagged figures in document order with object numbers, alternate text and page locations.';
+      Arguments:'doc:i'; ReadOnly:True; Compact:False),
+    (Name:'accessibility_set_alt'; Title:'Set alternate text';
+      Description:'Set a tagged figure’s alternate text. Supply an empty value to clear the description.';
+      Arguments:'doc:i figure:i! alt:s'; ReadOnly:False; Compact:False),
     (Name:'doc_sanitize'; Title:'Remove metadata and actions';
       Description:'Remove selected metadata, embedded files, and JavaScript or launch actions in a full rewrite.';
       Arguments:'doc:i metadata:b attachments:b actions:b'; ReadOnly:False; Compact:False),
@@ -1743,6 +1749,13 @@ begin
           Filled.Free;
           Repairs.Free;
         end;
+      end;
+    'accessibility_figures': Exit(AccessibilityFigures(Doc));
+    'accessibility_set_alt':
+      begin
+        Session.Change('Set alternate text', SetFigureAltText(Doc,
+          IntArg(Args, 'figure', 0, 1, High(Integer)), Args.Get('alt', '')));
+        Exit(AccessibilityFigures(Session.Doc));
       end;
     'accessibility_check', 'doc_compare':
       begin
@@ -3259,6 +3272,7 @@ begin
     'doc_print', 'doc_print_preview': Exit(Printing(Tool, Args));
     'bookmark_add', 'bookmark_edit', 'bookmark_delete', 'attachment_add', 'attachment_delete',
     'doc_set_language', 'doc_initial_view', 'doc_sanitize', 'doc_compare', 'accessibility_check',
+    'accessibility_figures', 'accessibility_set_alt',
     'sign_validate', 'sign_document', 'form_create', 'form_properties', 'form_export_data', 'form_import_data',
     'form_set_props', 'form_delete_field', 'form_tab_order',
     'doc_export_data', 'doc_import_data':

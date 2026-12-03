@@ -665,11 +665,13 @@ var
   S, Other, Target: TPdfSession;
   Inputs: TDialogFields;
   Info: TJSONData;
-  Paths: TStringArray;
+  Paths, Choices: TStringArray;
+  Figures: TJSONArray;
+  Figure: TJSONObject;
   OutputPdf: TBytes;
   I, P, CommentCount, FirstMarkedPage: Integer;
   Detached: Boolean;
-  Path, Password, BookmarkTitle, Options: string;
+  Path, Password, BookmarkTitle, Options, Choice, Alt: string;
 begin
   S := ActiveSession;
   P := FViewer.Page;
@@ -734,6 +736,34 @@ begin
         Info := Command('accessibility_check', nil);
         try
           ShowReport(Self, 'Accessibility properties', Info);
+        finally
+          Info.Free;
+        end;
+      end;
+    daA11yAlt:
+      begin
+        Info := Command('accessibility_figures', nil);
+        try
+          Figures := TJSONObject(Info).Arrays['figures'];
+          if Figures.Count = 0 then raise EPdf.Create('This document has no editable tagged figures');
+          SetLength(Choices, Figures.Count);
+          for I := 0 to High(Choices) do
+          begin
+            P := Figures.Objects[I].Get('page', 0);
+            Choices[I] := Format('Figure %d', [I + 1]);
+            if P > 0 then Choices[I] := Choices[I] + UTF8String(' · Page ') + S.Doc.PageLabel(P);
+          end;
+          if not ChooseValue(Self, 'Set alternate text', 'Tagged figure', Choices[0], Choices, False, Choice) then Exit;
+          I := 0;
+          while (I < Length(Choices)) and (Choices[I] <> Choice) do Inc(I);
+          if I = Length(Choices) then raise EPdf.Create('Choose a tagged figure');
+          Figure := Figures.Objects[I];
+          Alt := '';
+          if Figure.Find('alt').JSONType = jtString then Alt := Figure.Strings['alt'];
+          P := Figure.Get('page', 0);
+          if P > 0 then ViewerNavigate(Self, P);
+          if EditLongText(Self, 'Set alternate text', 'Alternate text for ' + Choice, Alt) then
+            Apply('accessibility_set_alt', TJSONObject.Create(['figure', Figure.Integers['figure'], 'alt', Alt]));
         finally
           Info.Free;
         end;

@@ -12,20 +12,100 @@ function AddAttachment(Doc: TPdfDocument; const Name, Description: string; const
 function RemoveAttachment(Doc: TPdfDocument; const Name: string): TBytes;
 function SetDocumentLanguage(Doc: TPdfDocument; const Language: string): TBytes;
 function AccessibilityChecks(Doc: TPdfDocument): TJSONObject;
+function AccessibilityFigures(Doc: TPdfDocument): TJSONObject;
+function SetFigureAltText(Doc: TPdfDocument; Number: Integer; const Text: string): TBytes;
 function SanitizePdf(Doc: TPdfDocument; Metadata, Attachments, Actions: Boolean): TBytes;
 function ComparePdf(Left, Right: TPdfDocument; Raster, Text: Boolean; MaxPagePairs: Integer;
   CancelEvent: THandle = 0): TJSONObject;
 
 implementation
 
-uses Classes, Types, Windows, Math, FGL, pcpages, pcedits, pcqpdf, pcqpdfapi, pccomparetext;
+uses Classes, Types, Windows, Math, FGL, pcpages, pcedits, pcqpdf, pcqpdfapi, pccomparetext, pcgeometry;
 
 type
   TSeenObjects = specialize TFPGMap<Int64, Boolean>;
+  TPageNumbers = specialize TFPGMap<Int64, Integer>;
+  TFigureTag = record
+    ObjectRef, PageRef: TQObj;
+  end;
+  TFigureTags = array of TFigureTag;
 
 function NoteId(Q: TQPdf; Obj: TQObj): Int64;
 begin
   Result := (Int64(Q.ObjId(Obj)) shl 32) or LongWord(Q.ObjGen(Obj));
+end;
+
+function FigureRole(Q: TQPdf; RoleMap, Node: TQObj): Boolean;
+var
+  Role: string;
+  I: Integer;
+begin
+  Role := Q.NameValue(Q.Key(Node, '/S'));
+  for I := 0 to 63 do
+  begin
+    if Role = '/Figure' then Exit(True);
+    if Role = '' then Exit(False);
+    Role := Q.NameValue(Q.Key(RoleMap, Role));
+  end;
+  Result := False;
+end;
+
+function FigureTags(Q: TQPdf): TFigureTags;
+var
+  Root, RoleMap: TQObj;
+  Seen: TSeenObjects;
+  Count, Budget: Integer;
+
+  procedure Visit(Node, ParentPage: TQObj; Depth: Integer);
+  var
+    Ident: Int64;
+    Candidate, Child: TQObj;
+    I: Integer;
+  begin
+    if not (Q.IsDict(Node) or Q.IsArray(Node)) then Exit;
+    Dec(Budget);
+    if (Depth > 64) or (Budget < 0) then raise EPdf.Create('The structure tree exceeds the inspection limit');
+    Ident := NoteId(Q, Node);
+    if Ident <> 0 then
+    begin
+      if Seen.IndexOf(Ident) >= 0 then Exit;
+      Seen.Add(Ident, True);
+    end;
+    if Q.IsArray(Node) then
+    begin
+      for I := 0 to Q.Count(Node) - 1 do Visit(Q.Item(Node, I), ParentPage, Depth + 1);
+      Exit;
+    end;
+    Candidate := Q.Key(Node, '/Pg');
+    if Q.ObjId(Candidate) > 0 then ParentPage := Candidate;
+    Child := Q.Key(Node, '/K');
+    if (Ident <> 0) and FigureRole(Q, RoleMap, Node) then
+    begin
+      if Count >= 30000 then raise EPdf.Create('The document contains too many figures to list');
+      if Count = Length(Result) then SetLength(Result, Max(32, Count * 2));
+      Result[Count].ObjectRef := Node;
+      Result[Count].PageRef := ParentPage;
+      if Q.IsNull(ParentPage) and Q.IsDict(Child) then Result[Count].PageRef := Q.Key(Child, '/Pg');
+      Inc(Count);
+    end;
+    Visit(Child, ParentPage, Depth + 1);
+  end;
+
+begin
+  Result := nil;
+  Root := Q.Key(Q.Root, '/StructTreeRoot');
+  if not Q.IsDict(Root) then Exit;
+  RoleMap := Q.Key(Root, '/RoleMap');
+  Budget := 100000;
+  Count := 0;
+  Seen := TSeenObjects.Create;
+  try
+    Seen.Sorted := True;
+    Visit(Q.Key(Root, '/K'), Q.Key(Root, '/Pg'), 0);
+    SetLength(Result, Count);
+  finally
+    Seen.Free;
+  end;
 end;
 
 function EditBookmarks(Doc: TPdfDocument; const Operation, Title: string;
@@ -245,7 +325,7 @@ end;
 function AccessibilityChecks(Doc: TPdfDocument): TJSONObject;
 var
   Q: TQPdf;
-  Root, Tree, Item: TQObj;
+  Root, Tree, Item, RoleMap: TQObj;
   Checks: TJSONArray;
   Budget, Figures, Missing, EmptyOutline, I: Integer;
   Lang, TitleText: string;
@@ -269,7 +349,7 @@ var
     if (Depth > 64) or (Budget < 0) then raise EPdf.Create('The structure tree exceeds the inspection limit');
     if Q.IsDict(Obj) then
     begin
-      if Q.NameValue(Q.Key(Obj, '/S')) = '/Figure' then
+      if FigureRole(Q, RoleMap, Obj) then
       begin
         Inc(Figures);
         if Trim(Q.TextValue(Q.Key(Obj, '/Alt'))) = '' then Inc(Missing);
@@ -285,6 +365,7 @@ begin
   try
     Root := Q.Root;
     Tree := Q.Key(Root, '/StructTreeRoot');
+    RoleMap := Q.Key(Tree, '/RoleMap');
     Lang := Trim(Q.TextValue(Q.Key(Root, '/Lang')));
     TitleText := Trim(Doc.Metadata('Title'));
     Figures := 0;
@@ -314,6 +395,112 @@ begin
       Result.Free;
       raise;
     end;
+  finally
+    Q.Free;
+  end;
+end;
+
+function AccessibilityFigures(Doc: TPdfDocument): TJSONObject;
+var
+  Q: TQPdf;
+  PageNumbers: TPageNumbers;
+  Tags: TFigureTags;
+  Tag: TFigureTag;
+  Figures: TJSONArray;
+  Row: TJSONObject;
+  Value, Attributes, Layout: TQObj;
+  I, Index, Page: Integer;
+  Bounds: TPdfRect;
+begin
+  Q := Doc.OpenObjects;
+  PageNumbers := nil;
+  Figures := nil;
+  try
+    Tags := FigureTags(Q);
+    Figures := TJSONArray.Create;
+    if Length(Tags) > 0 then
+    begin
+      PageNumbers := TPageNumbers.Create;
+      PageNumbers.Sorted := True;
+      for I := 1 to Q.PageCount do PageNumbers.Add(NoteId(Q, Q.Page(I)), I);
+    end;
+    for Tag in Tags do
+    begin
+      Row := TJSONObject.Create(['figure', Q.ObjId(Tag.ObjectRef)]);
+      Figures.Add(Row);
+      Value := Q.Key(Tag.ObjectRef, '/Alt');
+      if Q.IsString(Value) then Row.Add('alt', Q.TextValue(Value))
+      else Row.Add('alt', TJSONNull.Create);
+      Index := PageNumbers.IndexOf(NoteId(Q, Tag.PageRef));
+      if Index < 0 then
+      begin
+        Row.Add('page', TJSONNull.Create);
+        Row.Add('rect', TJSONNull.Create);
+        Continue;
+      end;
+      Page := PageNumbers.Data[Index];
+      Row.Add('page', Page);
+      Attributes := Q.Key(Tag.ObjectRef, '/A');
+      Layout := Attributes;
+      if Q.IsArray(Attributes) then
+        for I := 0 to Q.Count(Attributes) - 1 do
+        begin
+          Layout := Q.Item(Attributes, I);
+          if Q.IsArray(Q.Key(Layout, '/BBox')) then Break;
+        end;
+      Value := Q.Key(Layout, '/BBox');
+      if Q.IsArray(Value) and (Q.Count(Value) = 4) then
+      begin
+        Bounds.Left := Q.NumberValue(Q.Item(Value, 0));
+        Bounds.Bottom := Q.NumberValue(Q.Item(Value, 1));
+        Bounds.Right := Q.NumberValue(Q.Item(Value, 2));
+        Bounds.Top := Q.NumberValue(Q.Item(Value, 3));
+        Bounds := MapBox(Doc.DisplayMatrix(Page), Bounds);
+        if HasArea(Bounds) then
+        begin
+          Row.Add('rect', TJSONArray.Create([Bounds.Left, Bounds.Bottom, Bounds.Right, Bounds.Top]));
+          Continue;
+        end;
+      end;
+      Row.Add('rect', TJSONNull.Create);
+    end;
+    Result := TJSONObject.Create(['count', Length(Tags), 'figures', Figures]);
+    Figures := nil;
+  finally
+    Figures.Free;
+    PageNumbers.Free;
+    Q.Free;
+  end;
+end;
+
+function SetFigureAltText(Doc: TPdfDocument; Number: Integer; const Text: string): TBytes;
+var
+  Q: TQPdf;
+  Tag: TFigureTag;
+  Value: TQObj;
+begin
+  Doc.Require(pcModify);
+  if (Length(Text) > 65536) or (Pos(#0, Text) > 0) then
+    raise EPdf.Create('Provide alternate text up to 65,536 UTF-8 bytes');
+  Q := Doc.OpenObjects;
+  try
+    for Tag in FigureTags(Q) do
+      if Q.ObjId(Tag.ObjectRef) = Number then
+      begin
+        Value := Q.Key(Tag.ObjectRef, '/Alt');
+        if Text = '' then
+        begin
+          if Q.IsNull(Value) then Exit(Doc.Bytes);
+          Q.Remove(Tag.ObjectRef, '/Alt');
+        end
+        else
+        begin
+          if Q.TextValue(Value) = Text then Exit(Doc.Bytes);
+          Q.Put(Tag.ObjectRef, '/Alt', Q.NewText(Text));
+        end;
+        Exit(SaveObjects(Doc, Q, TQObjects.Create(Tag.ObjectRef)));
+      end;
+    raise EPdf.Create('The figure no longer exists in this document');
   finally
     Q.Free;
   end;

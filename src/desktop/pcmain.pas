@@ -30,7 +30,7 @@ type
     daCommentLock, daCommentHistory, daCommentImport, daCommentExport, daCommentExportSelected,
     daCommentAuthor, daFillInitials, daFillText, daFillDate, daFillCheck, daFillCross,
     daFillDot, daFillLine, daFillLock, daFillPreferences, daFillMove, daPrintArea, daPreviousView,
-    daNextView, daEnhanceScan, daScrollSpeed);
+    daNextView, daEnhanceScan, daScrollSpeed, daA11yAlt);
   TToolMode = (tmAll, tmRead, tmEdit, tmConvert, tmSign);
   TInspectorSection = (isPages, isBookmarks, isComments, isFields, isLayers, isAttachments);
 
@@ -310,7 +310,7 @@ const
     'Import comments…', 'Export comments…', 'Export selected comments…', 'Comment author…',
     'Place initials…', 'Type form text…', 'Place date', 'Place checkmark', 'Place cross', 'Place dot',
     'Place line', 'Lock Fill & Sign items', 'Fill & Sign settings…', 'Move or resize placed item…', 'Print selected area',
-    'Previous view', 'Next view', 'Enhance scanned file…', 'Scroll speed…');
+    'Previous view', 'Next view', 'Enhance scanned file…', 'Scroll speed…', 'Add alternate text…');
 
   HomeTools: array[0..18] of TDesktopAction = (
     daExportText, daTypedSignature, daEditContent, daNew, daCombine, daOrganize,
@@ -373,7 +373,7 @@ const
     'comment.lock', 'comment.history', 'comment.import', 'comment.export', 'comment.export-selected',
     'comment.author', 'sign.fill.initials', 'sign.fill.text', 'sign.fill.date', 'sign.fill.check',
     'sign.fill.cross', 'sign.fill.dot', 'sign.fill.line', 'sign.fill.lock', 'sign.fill.preferences', 'sign.fill.move',
-    'doc.print-area', 'view.previous_view', 'view.next_view', 'ocr.enhance', 'view.scroll_speed');
+    'doc.print-area', 'view.previous_view', 'view.next_view', 'ocr.enhance', 'view.scroll_speed', 'a11y.alt_text');
   LayoutNames: array[TViewLayout] of string = ('continuous', 'single', 'two-up', 'two-up-continuous',
     'two-up-cover', 'two-up-continuous-cover');
   ScrollSpeedNames: array[TScrollSpeed] of string = ('Slow', 'Normal', 'Fast');
@@ -607,7 +607,7 @@ begin
   Put('&Document', [daProtect, daUnlock, daUnprotect, daEditForm, daClearForm,
     daFormCreate, daFormImport, daFormExport, daLayer,
     daAttachment, daOpenAttachment, daAddAttachment, daDeleteAttachment,
-    daLanguage, daA11y, daSanitize, daReduce, daCompare, daExportPng, daExportText]);
+    daLanguage, daA11y, daA11yAlt, daSanitize, daReduce, daCompare, daExportPng, daExportText]);
   Put('&Scan', [daOcr, daOcrFolder, daEnhanceScan]);
   FTabPopup := TPopupMenu.Create(Self);
   MakeMenuItem(FTabPopup, FTabPopup.Items, 'Close tab').OnClick := @ClosePopup;
@@ -1480,7 +1480,7 @@ begin
     'form': Result := 'Forms';
     'sign': Result := 'Signatures';
     'export': Result := 'Export';
-    'accessibility': Result := 'Accessibility';
+    'accessibility', 'a11y': Result := 'Accessibility';
     'redact': Result := 'Redaction';
     else Result := 'Document';
   end;
@@ -1924,7 +1924,7 @@ begin
     daUnprotect: Result := S.Doc.Access.Encrypted and S.Doc.Access.Owner;
     daOcr: Result := [pcCopy, pcModify] <= S.Doc.Access.Allowed;
     daAddText, daAddImage, daAddLink, daDecorate, daAddAttachment, daDeleteAttachment, daLanguage,
-    daSanitize, daReduce, daEditContent, daChooseArtwork, daFillLock, daEnhanceScan:
+    daSanitize, daReduce, daEditContent, daChooseArtwork, daFillLock, daEnhanceScan, daA11yAlt:
       Result := pcModify in S.Doc.Access.Allowed;
     daEditText: Result := [pcCopy, pcModify] <= S.Doc.Access.Allowed;
     daFlatten: Result := [pcModify, pcForm, pcComment] <= S.Doc.Access.Allowed;
@@ -3899,7 +3899,7 @@ begin
     daTypedSignature, daFillInitials, daFillText, daFillDate, daFillCheck, daFillCross,
     daFillDot, daFillLine, daFillLock, daFillPreferences, daFillMove: BeginFillAction(CommandAction);
     daAddBookmark, daEditBookmark, daDeleteBookmark, daAddAttachment, daDeleteAttachment,
-    daLanguage, daA11y, daSanitize, daCompare: EditStructure(CommandAction);
+    daLanguage, daA11y, daA11yAlt, daSanitize, daCompare: EditStructure(CommandAction);
     daPrint: PrintActive(0, Default(TPdfRect));
     daPrintArea:
       begin

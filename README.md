@@ -44,6 +44,8 @@ The **Comments** panel searches text, authors and review states. Its actions men
 
 The **Fields** panel opens properties for the selected field. On PDFs with XFA, **Import form data** and **Export form data** support XML and XDP datasets. The reader displays the PDF's fallback pages. A viewer with dynamic XFA support is required to lay out those datasets.
 
+Use **Add alternate text** in the command palette to choose a tagged figure and edit its description. Save the PDF to keep the description. Automation exposes the same workflow through `accessibility_figures` and `accessibility_set_alt`.
+
 **Edit a PDF → Edit text and images** selects artwork on the page. Drag it or a corner, or press `Shift+F10` for transforms, reversible cropping, export and other actions. **Choose artwork** reaches the same menu from the keyboard. **Document properties → Initial View** controls how the saved PDF opens.
 
 **Export a PDF** writes editable DOCX text, HTML with inline images, Markdown, RTF, or a PowerPoint presentation with one page image per slide. **Redact a PDF** marks rectangles or text matches. **Export redacted copy → Preserve unmarked text** removes marked content from a new file and retains text outside those areas. Choose **Image-only copy** when the source uses shared or partly covered graphics that cannot be removed without changing surrounding content. Image-only copies contain page pixels.
