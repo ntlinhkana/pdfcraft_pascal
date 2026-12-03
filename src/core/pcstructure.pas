@@ -519,7 +519,7 @@ begin
   Identical := BytesEqual(Left.Bytes, Right.Bytes);
   Pages := TJSONArray.Create;
   Result := TJSONObject.Create(['left_pages', Left.PageCount, 'right_pages', Right.PageCount,
-    'complete', Pairs = N, 'pages', Pages]);
+    'complete', Pairs = N, 'visual_compared', Raster, 'pages', Pages]);
   try
     if Text then CompareDocumentWords(Left, Right, Pairs, Identical, CancelEvent, Result, TextChanges);
     for P := 1 to Pairs do

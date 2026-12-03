@@ -6,22 +6,29 @@ interface
 
 uses SysUtils, Windows, Forms, fpjson, pcsession, pcprinting;
 
+type
+  TCompareOutput = (coClosed, coMarked, coPdfReport);
+
 procedure ShowReport(Owner: TForm; const Title: string; Report: TJSONData);
 procedure ShowPlainText(Owner: TForm; const Title, Content: string);
 function CompareDocuments(Owner: TForm; First, Second: TPdfSession;
-  out MarkedPdf: TBytes; out CommentCount, FirstMarkedPage: Integer): Boolean;
+  out OutputPdf: TBytes; out CommentCount, FirstMarkedPage: Integer): TCompareOutput;
 procedure SendToPrinter(Owner: TForm; Session: TPdfSession; Device: HDC; const Config: TPrintConfig);
 
 implementation
 
 uses Classes, Math, Controls, StdCtrls, ExtCtrls, Dialogs, ComCtrls, Graphics, pcbase,
-  pcdocument, pcview, pcstructure, pccomparecomments;
+  pcdocument, pcview, pcstructure, pccomparecomments, pccomparereport;
 
 type
+  TCompareTaskKind = (ctCompare, ctMark, ctReport);
+
   TCompareTask = class(TThread)
   private
     FLeft, FRight: TBytes;
     FLeftPass, FRightPass: UTF8String;
+    FOldTitle, FNewTitle: string;
+    FKind: TCompareTaskKind;
     FText, FRaster: Boolean;
     FCancel: THandle;
     FSourceReport: TJSONObject;
@@ -29,11 +36,12 @@ type
     procedure Execute; override;
   public
     Output: TJSONObject;
-    MarkedPdf: TBytes;
+    OutputPdf: TBytes;
     CommentCount, FirstMarkedPage: Integer;
     Problem: string;
     Cancelled: Boolean;
-    constructor Create(First, Second: TPdfSession; Text, Raster: Boolean; Comparison: TJSONObject = nil);
+    constructor Create(First, Second: TPdfSession; Text, Raster: Boolean; Comparison: TJSONObject = nil;
+      Kind: TCompareTaskKind = ctCompare);
     destructor Destroy; override;
     procedure Cancel;
   end;
@@ -69,14 +77,16 @@ type
     FRows: TListBox;
     FDetails: TMemo;
     FRaster, FText: TCheckBox;
-    FReport, FCompare, FCancelCompare, FMark: TButton;
+    FReport, FCompare, FCancelCompare, FMark, FPdfReport: TButton;
     FTask: TCompareTask;
     FOutput: TJSONObject;
     FTimer: TTimer;
-    FMarkedPdf: TBytes;
+    FOutputPdf: TBytes;
     FCommentCount, FFirstMarkedPage: Integer;
     procedure BeginCompare(Sender: TObject);
     procedure MarkDifferences(Sender: TObject);
+    procedure CreatePdfReport(Sender: TObject);
+    procedure SetBusy(const Status: string);
     procedure CancelCompare(Sender: TObject);
     procedure Poll(Sender: TObject);
     procedure PagePicked(Sender: TObject);
@@ -114,9 +124,13 @@ begin
   Result.OnClick := Click;
 end;
 
-constructor TCompareTask.Create(First, Second: TPdfSession; Text, Raster: Boolean; Comparison: TJSONObject);
+constructor TCompareTask.Create(First, Second: TPdfSession; Text, Raster: Boolean; Comparison: TJSONObject;
+  Kind: TCompareTaskKind);
 begin
   inherited Create(True);
+  FKind := Kind;
+  FOldTitle := First.Title;
+  FNewTitle := Second.Title;
   if Comparison = nil then
   begin
     FLeft := First.Doc.Bytes;
@@ -159,13 +173,19 @@ begin
   Right := nil;
   try
     try
+      if FKind = ctReport then
+      begin
+        OutputPdf := CompareReportPdf(FSourceReport, FOldTitle, FNewTitle, FCancel);
+        if WaitForSingleObject(FCancel, 0) = WAIT_OBJECT_0 then Cancelled := True;
+        Exit;
+      end;
       Right := TPdfDocument.Create(FRight, FRightPass);
       if FSourceReport = nil then
       begin
         Left := TPdfDocument.Create(FLeft, FLeftPass);
         Output := ComparePdf(Left, Right, FRaster, FText, 500, FCancel);
       end
-      else MarkedPdf := MarkComparisonDifferences(Right, FSourceReport, CommentCount, FirstMarkedPage, FCancel);
+      else OutputPdf := MarkComparisonDifferences(Right, FSourceReport, CommentCount, FirstMarkedPage, FCancel);
     except
       on E: EPdfRenderCancelled do Cancelled := True;
       on E: Exception do Problem := E.Message;
@@ -362,6 +382,9 @@ begin
   FMark.AccessibleDescription := 'Add text differences as comments in the newer PDF';
   FMark.Align := alBottom;
   FMark.Enabled := False;
+  FPdfReport := Button(Self, ResultsPanel, 'Create PDF report', 0, 0, ResultsPanel.Width, @CreatePdfReport);
+  FPdfReport.Align := alBottom;
+  FPdfReport.Enabled := False;
   FRows := TListBox.Create(Self);
   FRows.Parent := ResultsPanel;
   FRows.Align := alClient;
@@ -459,13 +482,26 @@ begin
   if (FTask <> nil) or (FOutput = nil) then Exit;
   Marks := FOutput.Arrays['changes'];
   if (Marks = nil) or (Marks.Count = 0) then Exit;
-  FTask := TCompareTask.Create(FLeft, FRight, False, False, FOutput);
-  FStatus.Caption := 'Marking differences…';
+  FTask := TCompareTask.Create(FLeft, FRight, False, False, FOutput, ctMark);
+  SetBusy('Marking differences…');
+end;
+
+procedure TCompareForm.CreatePdfReport(Sender: TObject);
+begin
+  if (FTask <> nil) or (FOutput = nil) then Exit;
+  FTask := TCompareTask.Create(FLeft, FRight, False, False, FOutput, ctReport);
+  SetBusy('Creating PDF report…');
+end;
+
+procedure TCompareForm.SetBusy(const Status: string);
+begin
+  FStatus.Caption := Status;
   FText.Enabled := False;
   FRaster.Enabled := False;
   FCompare.Enabled := False;
   FReport.Visible := False;
   FMark.Enabled := False;
+  FPdfReport.Enabled := False;
   FCancelCompare.Visible := True;
   FCancelCompare.Enabled := True;
   FStatus.Left := FCancelCompare.Left + FCancelCompare.Width + 12;
@@ -481,18 +517,8 @@ begin
     FStatus.Caption := 'Select text or visual comparison';
     Exit;
   end;
-  FStatus.Caption := 'Comparing…';
-  FText.Enabled := False;
-  FRaster.Enabled := False;
-  FCompare.Enabled := False;
-  FMark.Enabled := False;
-  FReport.Enabled := False;
-  FReport.Visible := False;
-  FCancelCompare.Visible := True;
-  FCancelCompare.Enabled := True;
-  FStatus.Left := FCancelCompare.Left + FCancelCompare.Width + 12;
   FTask := TCompareTask.Create(FLeft, FRight, FText.Checked, FRaster.Checked);
-  FTimer.Enabled := True;
+  SetBusy('Comparing…');
 end;
 
 procedure TCompareForm.Poll(Sender: TObject);
@@ -516,14 +542,20 @@ begin
       FStatus.Caption := 'Comparison cancelled';
       Exit;
     end;
-    if FTask.FSourceReport <> nil then
+    if FTask.FKind = ctReport then
+    begin
+      FOutputPdf := FTask.OutputPdf;
+      ModalResult := mrYes;
+      Exit;
+    end;
+    if FTask.FKind = ctMark then
     begin
       if FTask.CommentCount = 0 then
       begin
         FStatus.Caption := 'There are no text differences with page locations to mark';
         Exit;
       end;
-      FMarkedPdf := FTask.MarkedPdf;
+      FOutputPdf := FTask.OutputPdf;
       FCommentCount := FTask.CommentCount;
       FFirstMarkedPage := FTask.FirstMarkedPage;
       ModalResult := mrOk;
@@ -587,6 +619,7 @@ begin
     FCompare.Enabled := True;
     FReport.Visible := True;
     FReport.Enabled := FOutput <> nil;
+    FPdfReport.Enabled := FOutput <> nil;
     FMark.Enabled := False;
     if (FOutput <> nil) and FOutput.Get('complete', False) and
       not FOutput.Get('text_changes_truncated', False) and (pcComment in FRight.Doc.Access.Allowed) then
@@ -681,22 +714,23 @@ begin
 end;
 
 function CompareDocuments(Owner: TForm; First, Second: TPdfSession;
-  out MarkedPdf: TBytes; out CommentCount, FirstMarkedPage: Integer): Boolean;
+  out OutputPdf: TBytes; out CommentCount, FirstMarkedPage: Integer): TCompareOutput;
 var
   Dialog: TCompareForm;
 begin
-  MarkedPdf := nil;
+  OutputPdf := nil;
   CommentCount := 0;
   FirstMarkedPage := 0;
   Dialog := TCompareForm.CreateCompare(Owner, First, Second);
   try
-    Result := (Dialog.ShowModal = mrOk) and (Dialog.FCommentCount > 0);
-    if Result then
-    begin
-      MarkedPdf := Dialog.FMarkedPdf;
-      CommentCount := Dialog.FCommentCount;
-      FirstMarkedPage := Dialog.FFirstMarkedPage;
+    case Dialog.ShowModal of
+      mrOk: Result := coMarked;
+      mrYes: Result := coPdfReport;
+      else Exit(coClosed);
     end;
+    OutputPdf := Dialog.FOutputPdf;
+    CommentCount := Dialog.FCommentCount;
+    FirstMarkedPage := Dialog.FFirstMarkedPage;
   finally
     Dialog.Free;
   end;

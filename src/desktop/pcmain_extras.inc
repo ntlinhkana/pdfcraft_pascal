@@ -666,7 +666,7 @@ var
   Inputs: TDialogFields;
   Info: TJSONData;
   Paths: TStringArray;
-  MarkedPdf: TBytes;
+  OutputPdf: TBytes;
   I, P, CommentCount, FirstMarkedPage: Integer;
   Detached: Boolean;
   Path, Password, BookmarkTitle, Options: string;
@@ -762,11 +762,20 @@ begin
           end;
         try
           Other.Doc.Require(pcCopy);
-          if not CompareDocuments(Self, S, Other, MarkedPdf, CommentCount, FirstMarkedPage) then Exit;
+          case CompareDocuments(Self, S, Other, OutputPdf, CommentCount, FirstMarkedPage) of
+            coClosed: Exit;
+            coPdfReport:
+              begin
+                Target := FWorkspace.Add(OutputPdf, '', '', 'Compare Report.pdf');
+                AddView(Target, FDefaultLayout);
+                SyncView;
+                Exit;
+              end;
+          end;
           Target := Other;
           if Detached then Target := FWorkspace.Add(Other.SavedBytes, Other.Doc.Password, Other.Path);
           try
-            Target.Change('Mark differences', MarkedPdf);
+            Target.Change('Mark differences', OutputPdf);
           except
             if Detached then
             begin

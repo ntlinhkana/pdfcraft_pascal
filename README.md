@@ -24,7 +24,7 @@ Save validates the temporary PDF in a separate process with the MuPDF bridge bef
 
 Open **Combine files** from Home or the command palette. Browse for files from one or more folders or paste a file path. Use **Move earlier** and **Move later** to set their order. **Combine** opens the result in a new tab, where **Save** gives it a filename.
 
-Open **Compare files** with the older PDF active and choose a newer PDF. **Visual** compares corresponding pages. **Text** lists inserted, removed, and replaced words across page boundaries. Select a result to see its position in both versions. **Mark differences** adds review comments to the newer PDF as one undoable step. **Report** shows the comparison results.
+Open **Compare files** with the older PDF active and choose a newer PDF. **Visual** compares corresponding pages. **Text** lists inserted, removed, and replaced words across page boundaries. Select a result to see its position in both versions. **Mark differences** adds review comments to the newer PDF as one undoable step. **Create PDF report** opens a separate, selectable report ready to save. **Report** shows the same results as JSON.
 
 Use **Scan & OCR → Enhance scanned file** to reduce shadows or speckles in full-page scans without clearing their searchable text, links, or comments. Choose the pages and apply the cleanup. Undo restores the source scans.
 
