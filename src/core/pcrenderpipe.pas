@@ -9,12 +9,24 @@ uses Classes, SysUtils, Types, Windows, Process, pcbase;
 type
   TRenderCancelled = function: Boolean of object;
   TPdfRenderClient = class
+  private type
+    TRenderInput = class
+    private
+      FGuard: TRTLCriticalSection;
+      FBytes: TBytes;
+      FMapping: THandle;
+      FClients: Integer;
+    public
+      constructor Create(const Bytes: TBytes);
+      destructor Destroy; override;
+      function DuplicateReadAccess(Target: THandle): THandle;
+    end;
   private
     FProcess: TProcess;
     FJob, FSignal, FOutputFile, FCancelEvent: THandle;
     FOutputPixels: Pointer;
     FCapacity: Integer;
-    FBytes: TBytes;
+    FInput: TRenderInput;
     FPassword: UTF8String;
     FCancelled: TRenderCancelled;
     FRenderPending: Boolean;
@@ -85,6 +97,108 @@ function SetWindowsJob(Job: THandle; InfoClass: DWORD; Info: Pointer; Size: DWOR
   external 'kernel32.dll' name 'SetInformationJobObject';
 function AttachToWindowsJob(Job, ProcessHandle: THandle): LongBool; stdcall;
   external 'kernel32.dll' name 'AssignProcessToJobObject';
+
+var
+  InputGuard: TRTLCriticalSection;
+  ActiveInputs: TList;
+
+constructor TPdfRenderClient.TRenderInput.Create(const Bytes: TBytes);
+begin
+  inherited Create;
+  InitCriticalSection(FGuard);
+  FBytes := Bytes;
+end;
+
+destructor TPdfRenderClient.TRenderInput.Destroy;
+begin
+  if FMapping <> 0 then CloseHandle(FMapping);
+  DoneCriticalSection(FGuard);
+  inherited Destroy;
+end;
+
+function TPdfRenderClient.TRenderInput.DuplicateReadAccess(Target: THandle): THandle;
+var
+  Mapping: THandle;
+  View: Pointer;
+begin
+  Result := 0;
+  EnterCriticalSection(FGuard);
+  try
+    if FMapping = 0 then
+    begin
+      Mapping := CreateFileMappingW(INVALID_HANDLE_VALUE, nil, PAGE_READWRITE, 0, Length(FBytes), nil);
+      if Mapping = 0 then RaiseLastOSError;
+      try
+        View := MapViewOfFile(Mapping, FILE_MAP_WRITE, 0, 0, Length(FBytes));
+        if View = nil then RaiseLastOSError;
+        try
+          Move(FBytes[0], View^, Length(FBytes));
+        finally
+          UnmapViewOfFile(View);
+        end;
+        FMapping := Mapping;
+        Mapping := 0;
+      finally
+        if Mapping <> 0 then CloseHandle(Mapping);
+      end;
+    end;
+    // Workers may read the shared snapshot but cannot map it writable.
+    if not DuplicateHandle(GetCurrentProcess, FMapping, Target, @Result, FILE_MAP_READ, False, 0) then
+      RaiseLastOSError;
+  finally
+    LeaveCriticalSection(FGuard);
+  end;
+end;
+
+function AcquireRenderInput(const Bytes: TBytes): TPdfRenderClient.TRenderInput;
+var
+  I: Integer;
+  Input: TPdfRenderClient.TRenderInput;
+begin
+  EnterCriticalSection(InputGuard);
+  try
+    for I := 0 to ActiveInputs.Count - 1 do
+    begin
+      Input := TPdfRenderClient.TRenderInput(ActiveInputs[I]);
+      if Pointer(Input.FBytes) = Pointer(Bytes) then
+      begin
+        Inc(Input.FClients);
+        Exit(Input);
+      end;
+    end;
+    Result := TPdfRenderClient.TRenderInput.Create(Bytes);
+    try
+      ActiveInputs.Add(Result);
+      Result.FClients := 1;
+    except
+      Result.Free;
+      raise;
+    end;
+  finally
+    LeaveCriticalSection(InputGuard);
+  end;
+end;
+
+procedure ReleaseRenderInput(var Input: TPdfRenderClient.TRenderInput);
+var
+  Unused: TPdfRenderClient.TRenderInput;
+begin
+  if Input = nil then Exit;
+  Unused := nil;
+  EnterCriticalSection(InputGuard);
+  try
+    Dec(Input.FClients);
+    if Input.FClients = 0 then
+    begin
+      ActiveInputs.Remove(Input);
+      Unused := Input;
+    end;
+    Input := nil;
+  finally
+    LeaveCriticalSection(InputGuard);
+  end;
+  Unused.Free;
+end;
 
 function BufferSize(Width, Height: Integer): Integer;
 begin
@@ -185,7 +299,7 @@ begin
   if FOutputFile <> 0 then CloseHandle(FOutputFile);
   FOutputFile := 0;
   FCapacity := 0;
-  FBytes := nil;
+  ReleaseRenderInput(FInput);
   FPassword := '';
 end;
 
@@ -247,8 +361,7 @@ var
   Req: TRequest;
   Size: Integer;
   Deadline: QWord;
-  InputFile: THandle;
-  InputView: Pointer;
+  Input: TRenderInput;
 begin
   Result := Default(TPixels);
   Result.Width := Area.Width;
@@ -256,7 +369,7 @@ begin
   Size := BufferSize(Result.Width, Result.Height);
   try
     if FProcess = nil then Start;
-    if (Pointer(Bytes) <> Pointer(FBytes)) or (Password <> FPassword) then
+    if (FInput = nil) or (Pointer(Bytes) <> Pointer(FInput.FBytes)) or (Password <> FPassword) then
     begin
       Req := Default(TRequest);
       Req.Operation := OperationOpen;
@@ -264,25 +377,19 @@ begin
       Req.PasswordLength := Length(Password);
       if (Req.DataLength < 1) or (Req.DataLength > MaxPdfBytes) or (Req.PasswordLength > 4096) then
         raise EPdf.Create('The PDF snapshot or password exceeds the renderer input limit');
-      InputFile := CreateFileMappingW(INVALID_HANDLE_VALUE, nil, PAGE_READWRITE, 0, Req.DataLength, nil);
-      if InputFile = 0 then RaiseLastOSError;
+      Input := AcquireRenderInput(Bytes);
       try
-        InputView := MapViewOfFile(InputFile, FILE_MAP_WRITE, 0, 0, Req.DataLength);
-        if InputView = nil then RaiseLastOSError;
-        try
-          Move(Bytes[0], InputView^, Req.DataLength);
-        finally
-          UnmapViewOfFile(InputView);
-        end;
-        Req.Shared := ShareHandle(InputFile);
+        Req.Shared := Input.DuplicateReadAccess(FProcess.ProcessHandle);
         FProcess.Input.WriteBuffer(Req, SizeOf(Req));
         if Req.PasswordLength > 0 then FProcess.Input.WriteBuffer(Password[1], Req.PasswordLength);
         ReceiveSize(0, GetTickCount64 + RenderTimeout);
+        ReleaseRenderInput(FInput);
+        FInput := Input;
+        Input := nil;
+        FPassword := Password;
       finally
-        CloseHandle(InputFile);
+        ReleaseRenderInput(Input);
       end;
-      FBytes := Bytes;
-      FPassword := Password;
     end;
     EnsureBuffer(Size);
     Req := Default(TRequest);
@@ -446,4 +553,10 @@ begin
   end;
 end;
 
+initialization
+  InitCriticalSection(InputGuard);
+  ActiveInputs := TList.Create;
+finalization
+  ActiveInputs.Free;
+  DoneCriticalSection(InputGuard);
 end.
