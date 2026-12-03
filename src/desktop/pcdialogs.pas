@@ -30,7 +30,8 @@ function ChooseValue(Owner: TForm; const Title, LabelText, Current: string;
   const Options: TStringArray; AllowText: Boolean; out Value: string): Boolean;
 function ChooseValues(Owner: TForm; const Title, LabelText: string; const Options: TStringArray;
   const Initial: TIntArray; out Values: TStringArray): Boolean;
-function EditLongText(Owner: TForm; const Title, LabelText: string; var Text: string): Boolean;
+function EditLongText(Owner: TForm; const Title, LabelText: string; var Text: string;
+  Decorative: PBoolean = nil): Boolean;
 function EditPdfTextDialog(Owner: TForm; const Theme: TChromeTheme; const Problem: string;
   var Text: string; out SaveAfter: Boolean): Boolean;
 function PasswordDialog(Owner: TForm; const Title: string; out Password: string): Boolean;
@@ -57,6 +58,13 @@ type
   TPdfTextMemo = class(TMemo)
   public
     property AutoSelect;
+  end;
+
+  TDecorativeCheckBox = class(TCheckBox)
+  protected
+    procedure DoClickOnChange; override;
+  public
+    AltText: TMemo;
   end;
 
   TPdfTextEditForm = class(TForm)
@@ -684,13 +692,22 @@ begin
   end;
 end;
 
-function EditLongText(Owner: TForm; const Title, LabelText: string; var Text: string): Boolean;
+procedure TDecorativeCheckBox.DoClickOnChange;
+begin
+  inherited DoClickOnChange;
+  if AltText <> nil then AltText.Enabled := not Checked;
+end;
+
+function EditLongText(Owner: TForm; const Title, LabelText: string; var Text: string;
+  Decorative: PBoolean): Boolean;
 var
   Dialog: TForm;
   Memo: TMemo;
+  Artifact: TDecorativeCheckBox;
 begin
   Dialog := NewDialog(Owner, Title, 520, 305);
   try
+    Artifact := nil;
     Memo := TMemo.Create(Dialog);
     Memo.Parent := Dialog;
     Memo.SetBounds(16, 41, 488, 204);
@@ -698,11 +715,27 @@ begin
     Memo.Text := Text;
     Memo.AccessibleName := LabelText;
     AddLabel(Dialog, Dialog, LabelText, 16, 16, Memo);
+    if Decorative <> nil then
+    begin
+      Memo.Height := 176;
+      Artifact := TDecorativeCheckBox.Create(Dialog);
+      Artifact.Parent := Dialog;
+      Artifact.AltText := Memo;
+      Artifact.Left := 16;
+      Artifact.Top := 229;
+      Artifact.Caption := 'Mark as decorative';
+      Artifact.AccessibleName := Artifact.Caption;
+      Artifact.AccessibleDescription := 'The artwork stays visible and is skipped by assistive technology.';
+    end;
     AddButton(Dialog, 'Cancel', 16, mrCancel);
     AddButton(Dialog, 'Apply', 126, mrOk);
     Dialog.ActiveControl := Memo;
     Result := Dialog.ShowModal = mrOk;
-    if Result then Text := Memo.Text;
+    if Result then
+    begin
+      Text := Memo.Text;
+      if Decorative <> nil then Decorative^ := Artifact.Checked;
+    end;
   finally
     Dialog.Free;
   end;

@@ -670,7 +670,7 @@ var
   Figure: TJSONObject;
   OutputPdf: TBytes;
   I, P, CommentCount, FirstMarkedPage: Integer;
-  Detached: Boolean;
+  Detached, Decorative: Boolean;
   Path, Password, BookmarkTitle, Options, Choice, Alt: string;
 begin
   S := ActiveSession;
@@ -762,8 +762,9 @@ begin
           if Figure.Find('alt').JSONType = jtString then Alt := Figure.Strings['alt'];
           P := Figure.Get('page', 0);
           if P > 0 then ViewerNavigate(Self, P);
-          if EditLongText(Self, 'Set alternate text', 'Alternate text for ' + Choice, Alt) then
-            Apply('accessibility_set_alt', TJSONObject.Create(['figure', Figure.Integers['figure'], 'alt', Alt]));
+          if EditLongText(Self, 'Set alternate text', 'Alternate text for ' + Choice, Alt, @Decorative) then
+            Apply('accessibility_set_alt', TJSONObject.Create(['doc', S.Number, 'figure', Figure.Integers['figure'],
+              'alt', Alt, 'decorative', Decorative]));
         finally
           Info.Free;
         end;

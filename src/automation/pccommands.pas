@@ -74,7 +74,7 @@ implementation
 uses Math, Types, StrUtils, JSONParser, JSONScanner, Base64, pcpages, pcedits, pccontent, pcraster,
   pcstructure, pcprinting, pcsign, pcforms, pcrevisions, pcgeometry, pcartwork, pcformdata,
   pcredact, pcinitialview, pcoffice, pcfieldedit, pcqpdf, pcqpdfapi, pcannotdata, pcxfa, pcsource,
-  pcredactsearch, pcfillmarks, pcscanclean;
+  pcredactsearch, pcfillmarks, pcscanclean, pcdecorative;
 
 const
   ToolSpecs: array[0..37] of TToolSpec = (
@@ -283,8 +283,8 @@ const
       Description:'List reachable tagged figures in document order with object numbers, alternate text and page locations.';
       Arguments:'doc:i'; ReadOnly:True; Compact:False),
     (Name:'accessibility_set_alt'; Title:'Set alternate text';
-      Description:'Set a tagged figure’s alternate text. Supply an empty value to clear the description.';
-      Arguments:'doc:i figure:i! alt:s'; ReadOnly:False; Compact:False),
+      Description:'Set or clear a tagged figure’s alternate text. Mark page artwork as decorative with decorative=true.';
+      Arguments:'doc:i figure:i! alt:s decorative:b'; ReadOnly:False; Compact:False),
     (Name:'doc_sanitize'; Title:'Remove metadata and actions';
       Description:'Remove selected metadata, embedded files, and JavaScript or launch actions in a full rewrite.';
       Arguments:'doc:i metadata:b attachments:b actions:b'; ReadOnly:False; Compact:False),
@@ -1755,8 +1755,10 @@ begin
     'accessibility_figures': Exit(AccessibilityFigures(Doc));
     'accessibility_set_alt':
       begin
-        Session.Change('Set alternate text', SetFigureAltText(Doc,
-          IntArg(Args, 'figure', 0, 1, High(Integer)), Args.Get('alt', '')));
+        I := IntArg(Args, 'figure', 0, 1, High(Integer));
+        if Args.Get('decorative', False) then
+          Session.Change('Mark figure as decorative', MarkFigureDecorative(Doc, I))
+        else Session.Change('Set alternate text', SetFigureAltText(Doc, I, Args.Get('alt', '')));
         Exit(AccessibilityFigures(Session.Doc));
       end;
     'accessibility_check', 'doc_compare':
