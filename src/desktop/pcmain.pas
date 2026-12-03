@@ -31,7 +31,8 @@ type
     daCommentLock, daCommentHistory, daCommentImport, daCommentExport, daCommentExportSelected,
     daCommentAuthor, daFillInitials, daFillText, daFillDate, daFillCheck, daFillCross,
     daFillDot, daFillLine, daFillLock, daFillPreferences, daFillMove, daPrintArea, daPreviousView,
-    daNextView, daEnhanceScan, daScrollSpeed, daA11yAlt, daFindReplace, daShortcuts, daSecurityInfo, daEditToolbar);
+    daNextView, daEnhanceScan, daScrollSpeed, daA11yAlt, daFindReplace, daShortcuts, daSecurityInfo, daEditToolbar,
+    daPreferences, daFreehandHighlight);
   TChromeButtonArray = array of TChromeButton;
   TToolMode = (tmAll, tmRead, tmEdit, tmConvert, tmSign);
   TInspectorSection = (isPages, isBookmarks, isComments, isFields, isLayers, isAttachments);
@@ -95,7 +96,7 @@ type
     FStatus, FFormNotice, FHomeHint, FStartHint: TLabel;
     FTabs: TDocumentStrip;
     FThemeButton, FHomeButton, FPaletteButton, FInfoButton, FSaveButton, FSaveAsButton, FPrintButton: TChromeButton;
-    FSecurityButton, FUnlockButton, FNoticeIcon: TChromeButton;
+    FSecurityButton, FUnlockButton, FNoticeIcon, FHideSecuredButton: TChromeButton;
     FHighlightButton, FToolsBack: TChromeButton;
     FFindCaseButton, FFindWordButton, FReplaceOne, FReplaceAll: TChromeButton;
     FHomeCards: array[0..5] of TChromeButton;
@@ -149,6 +150,15 @@ type
     procedure LayoutToolbar(Sender: TObject);
     procedure LoadToolbar;
     procedure SaveToolbar(Sender: TObject);
+    procedure ShowPreferences;
+    procedure ApplyThemePreference;
+    procedure ApplyDocumentPreferences(Changes: TJSONObject);
+    function DefaultDocumentZoom: Double;
+    function SystemTitleBar: Boolean;
+    procedure UpdateDocumentNotice;
+    procedure HideSecuredNotice(Sender: TObject);
+    procedure RefreshRecent;
+    procedure RememberFileView(View: TDocumentView);
     procedure ShowMenu(Sender: TObject);
     procedure ShowShortcuts(Sender: TObject);
     procedure CaptionCommand(Sender: TObject);
@@ -295,6 +305,7 @@ type
   protected
     procedure CreateParams(var Params: TCreateParams); override;
     procedure CreateWnd; override;
+    procedure WndProc(var Message: TLMessage); override;
     procedure KeyDown(var Key: Word; Shift: TShiftState); override;
   public
     constructor Create(TheOwner: TComponent); override;
@@ -311,6 +322,7 @@ implementation
 
 uses Windows, Math, StrUtils, LCLProc, Registry, Clipbrd, ShellApi, LCLIntf, Base64, pcpages, pcocr, pcocrview,
   pcwindowframe, pcprinting, pcextradialogs, pcforms, pcicons, pcgeometry, pcredactview, pcinitialview, pcprintview, pcsource,
+  pcpreferences,
   pcfillmarks, pcfilldialog, pcscanclean, pcscancleanview, pcmpedittext;
 
 type
@@ -349,7 +361,7 @@ const
     'Place initials…', 'Type form text…', 'Place date', 'Place checkmark', 'Place cross', 'Place dot',
     'Place line', 'Lock Fill & Sign items', 'Fill & Sign settings…', 'Move or resize placed item…', 'Print selected area',
     'Previous view', 'Next view', 'Enhance scanned file…', 'Scroll speed…', 'Add alternate text…', 'Find and replace',
-    'Keyboard shortcuts…', 'Security settings', 'Edit toolbar');
+    'Keyboard shortcuts…', 'Security settings', 'Edit toolbar', 'Preferences', 'Freehand-Highlight');
 
   HomeTools: array[0..18] of TDesktopAction = (
     daExportText, daTypedSignature, daEditContent, daNew, daCombine, daOrganize,
@@ -413,7 +425,8 @@ const
     'comment.author', 'sign.fill.initials', 'sign.fill.text', 'sign.fill.date', 'sign.fill.check',
     'sign.fill.cross', 'sign.fill.dot', 'sign.fill.line', 'sign.fill.lock', 'sign.fill.preferences', 'sign.fill.move',
     'doc.print-area', 'view.previous_view', 'view.next_view', 'ocr.enhance', 'view.scroll_speed', 'a11y.alt_text',
-    'edit.replace', 'help.shortcuts', 'doc.security-settings', 'ui.edit-toolbar');
+    'edit.replace', 'help.shortcuts', 'doc.security-settings', 'ui.edit-toolbar', 'ui.preferences',
+    'comment.freehand_highlight');
   LayoutNames: array[TViewLayout] of string = ('continuous', 'single', 'two-up', 'two-up-continuous',
     'two-up-cover', 'two-up-continuous-cover');
   ScrollSpeedNames: array[TScrollSpeed] of string = ('Slow', 'Normal', 'Fast');
@@ -524,16 +537,7 @@ begin
   FSettings := TDesktopSettings.Create;
   FToolsShown := FSettings.Data.Get('tools_open', True);
   FInspectorShown := FSettings.Data.Get('inspector_open', True);
-  if FSettings.Data.Find('dark') <> nil then FDark := FSettings.Data.Booleans['dark']
-  else
-    with TRegistry.Create(KEY_READ) do
-    try
-      RootKey := HKEY_CURRENT_USER;
-      FDark := OpenKeyReadOnly('Software\Microsoft\Windows\CurrentVersion\Themes\Personalize') and
-        ValueExists('AppsUseLightTheme') and (ReadInteger('AppsUseLightTheme') = 0);
-    finally
-      Free;
-    end;
+  ApplyThemePreference;
   FDefaultLayout := TViewLayout(EnsureRange(FSettings.Data.Get('layout', 0), 0, Ord(High(TViewLayout))));
   FFindAt := -1;
   FToolGroup := -1;
@@ -573,7 +577,7 @@ begin
     for I := 0 to FViews.Count - 1 do TObject(FViews[I]).Free;
     FViews.Free;
   end;
-  FSettings.Free;
+  FreeAndNil(FSettings);
   FRecentFiles.Free;
   FCommands.Free;
   FWorkspace.Free;
@@ -583,14 +587,33 @@ end;
 procedure TMainWindow.CreateParams(var Params: TCreateParams);
 begin
   inherited CreateParams(Params);
-  if BorderStyle = bsSizeable then Params.Style := Params.Style and not WS_CAPTION;
+  if (BorderStyle = bsSizeable) and not SystemTitleBar then Params.Style := Params.Style and not WS_CAPTION;
 end;
 
 procedure TMainWindow.CreateWnd;
 begin
   inherited CreateWnd;
-  IntegrateCaption(Self);
+  if not SystemTitleBar then IntegrateCaption(Self);
   if FFindWorker <> nil then FFindWorker.NotifyWindow(Handle);
+end;
+
+function TMainWindow.SystemTitleBar: Boolean;
+begin
+  Result := (FSettings <> nil) and FSettings.Data.Get('system_title_bar', False);
+end;
+
+procedure TMainWindow.WndProc(var Message: TLMessage);
+var
+  WasDark: Boolean;
+begin
+  inherited WndProc(Message);
+  if (Message.Msg = WM_SETTINGCHANGE) and FInitialized and (FSettings <> nil) and
+    (FSettings.Data.Get('theme', 'system') = 'system') then
+  begin
+    WasDark := FDark;
+    ApplyThemePreference;
+    if FDark <> WasDark then SetTheme;
+  end;
 end;
 
 procedure TMainWindow.DestroyWnd;
@@ -670,7 +693,7 @@ begin
   FileGroup := NewGroup('&File');
   Put(FileGroup, [daOpen, daCombine, daCompare, daNew, daFromText, daFromImage, daFromClipboard, daSave, daSaveAs,
     daClose, daCloseAll, daReopen, daReveal, daRenameTab, daReloadFile, daRevisions,
-    daProperties, daPrint, daPrintArea, daQuit]);
+    daProperties, daPrint, daPrintArea, daPreferences, daQuit]);
   EditGroup := NewGroup('&Edit');
   Put(EditGroup, [daUndo, daRedo, daCopy, daFind, daFindReplace, daFindNext, daFindPrevious, daPalette,
     daEditContent, daChooseArtwork, daAddText, daEditText, daAddImage, daAddLink, daDecorate]);
@@ -685,7 +708,7 @@ begin
     daCombine, daExtract, daSplit, daPageLabel, daCrop,
     daAddBookmark, daEditBookmark, daDeleteBookmark]);
   Sub := MakeMenuItem(FMenu, EditGroup, '&Review');
-  Put(Sub, [daSelect, daHand, daNote, daHighlight, daUnderline, daStrikeout, daSquare,
+  Put(Sub, [daSelect, daHand, daNote, daHighlight, daFreehandHighlight, daUnderline, daStrikeout, daSquare,
     daCircle, daLine, daInk, daTextBox, daReply, daEditComment, daDeleteComment, daFlatten,
     daCommentStatus, daCommentCheck, daCommentLock, daCommentHistory, daCommentImport, daCommentExport,
     daCommentExportSelected, daCommentAuthor]);
@@ -845,6 +868,10 @@ begin
     FThemeButton.Align := alRight;
     FThemeButton.Left := 0;
     FThemeButton.BorderSpacing.Around := 4;
+    Button := ActionButton(FHeader, daPreferences, 38, '', IconSettings, True);
+    Button.Align := alRight;
+    Button.Left := 0;
+    Button.BorderSpacing.Around := 4;
     FTabs := TDocumentStrip.Create(Self);
     FTabs.Parent := FHeader;
     FTabs.Align := alClient;
@@ -1127,6 +1154,8 @@ begin
     FUnlockButton.Style := cbOutline;
     FSecurityButton := ActionButton(FFormBand, daSecurityInfo, 140);
     FSecurityButton.Style := cbOutline;
+    FHideSecuredButton := ButtonAt(Self, FFormBand, 'Don''t show again', 0, 6, 143, @HideSecuredNotice);
+    FHideSecuredButton.Style := cbPrimary;
     Button := ButtonAt(Self, FFormBand, 'Dismiss document notice', 145, 6, 30, @DismissFormNotice, IconClose, True);
     Button.Align := alRight;
     Button.BorderSpacing.Around := 6;
@@ -1151,6 +1180,9 @@ begin
     FViewer := TPageView.Create(Self);
     FViewer.ScrollSpeed := TScrollSpeed(EnsureRange(FSettings.Data.Get('scroll_speed', Ord(ssNormal)),
       Ord(Low(TScrollSpeed)), Ord(High(TScrollSpeed))));
+    FViewer.ScrollAnimation := TScrollAnimation(EnsureRange(FSettings.Data.Get('scroll_animation', Ord(saSystem)),
+      Ord(Low(TScrollAnimation)), Ord(High(TScrollAnimation))));
+    FViewer.PageGaps := FSettings.Data.Get('page_gaps', True);
     FViewer.Parent := FReader;
     FViewer.Align := alClient;
     FViewer.Font.Assign(Font);
@@ -1311,7 +1343,7 @@ begin
   RowHeight := Scale96ToForm(32);
   Y := FFormNotice.Top + FFormNotice.Height + Gap;
   X := Scale96ToForm(10);
-  for B in TChromeButtonArray.Create(FUnlockButton, FSecurityButton, FHighlightButton) do
+  for B in TChromeButtonArray.Create(FHideSecuredButton, FUnlockButton, FSecurityButton, FHighlightButton) do
     if B.Visible then
     begin
       if (X > Scale96ToForm(10)) and (X + B.Width > FFormBand.ClientWidth - Gap) then
@@ -1435,7 +1467,8 @@ begin
   Fixed := TIntArray.Create(Ord(daSelect), Ord(daHand), Ord(daCrop), Ord(daNote),
     Ord(daHighlight), Ord(daInk), Ord(daTypedSignature));
   Commands[Ord(daNote)].Alternatives := TIntArray.Create(Ord(daNote), Ord(daTextBox));
-  Commands[Ord(daHighlight)].Alternatives := TIntArray.Create(Ord(daHighlight), Ord(daUnderline), Ord(daStrikeout));
+  Commands[Ord(daHighlight)].Alternatives := TIntArray.Create(Ord(daHighlight), Ord(daFreehandHighlight),
+    Ord(daUnderline), Ord(daStrikeout));
   Commands[Ord(daInk)].Alternatives := TIntArray.Create(Ord(daInk), Ord(daLine), Ord(daSquare), Ord(daCircle));
   Commands[Ord(daTypedSignature)].Alternatives := TIntArray.Create(Ord(daTypedSignature), Ord(daFillInitials),
     Ord(daFillText), Ord(daFillDate), Ord(daFillCheck), Ord(daFillCross), Ord(daFillDot), Ord(daFillLine));
@@ -1473,6 +1506,137 @@ begin
   except
     on E: Exception do ViewerError(Self, E.Message);
   end;
+end;
+
+procedure TMainWindow.ApplyThemePreference;
+begin
+  case FSettings.Data.Get('theme', 'system') of
+    'dark': FDark := True;
+    'light': FDark := False;
+    else
+      with TRegistry.Create(KEY_READ) do
+      try
+        RootKey := HKEY_CURRENT_USER;
+        FDark := OpenKeyReadOnly('Software\Microsoft\Windows\CurrentVersion\Themes\Personalize') and
+          ValueExists('AppsUseLightTheme') and (ReadInteger('AppsUseLightTheme') = 0);
+      finally
+        Free;
+      end;
+  end;
+end;
+
+procedure TMainWindow.ShowPreferences;
+var
+  Current, Defaults, Changes: TJSONObject;
+  I: Integer;
+begin
+  Defaults := DefaultDesktopPreferences;
+  Current := TJSONObject(FSettings.Data.Clone);
+  Changes := nil;
+  try
+    Current.Booleans['tools_open'] := FToolsShown;
+    Current.Booleans['inspector_open'] := FInspectorShown;
+    Current.Integers['layout'] := Ord(FDefaultLayout);
+    Current.Integers['scroll_speed'] := Ord(FViewer.ScrollSpeed);
+    if not EditPreferences(Self, FTheme, Current, Defaults, Changes) then Exit;
+    if Changes.Count = 0 then Exit;
+    for I := 0 to Changes.Count - 1 do
+      FSettings.Data.Elements[Changes.Names[I]] := Changes.Items[I].Clone;
+    FToolsShown := FSettings.Data.Get('tools_open', True);
+    FInspectorShown := FSettings.Data.Get('inspector_open', True);
+    ApplyDocumentPreferences(Changes);
+    ApplyThemePreference;
+    if (Changes.Find('system_title_bar') <> nil) and HandleAllocated then RecreateWnd(Self);
+    SetTheme;
+    RefreshRecent;
+    UpdateDocumentNotice;
+    ChangeVisibility;
+    SaveSettings;
+  finally
+    Changes.Free;
+    Current.Free;
+    Defaults.Free;
+  end;
+end;
+
+function TMainWindow.DefaultDocumentZoom: Double;
+begin
+  case FSettings.Data.Get('default_zoom', 0) of
+    1: Result := 0;
+    2: Result := -2;
+    3: Result := 1;
+    4: Result := EnsureRange(FSettings.Data.Get('custom_zoom', 100), 5, 3200) / 100;
+    else Result := -1;
+  end;
+end;
+
+procedure TMainWindow.ApplyDocumentPreferences(Changes: TJSONObject);
+var
+  I: Integer;
+  SetLayout, SetZoom: Boolean;
+begin
+  FDefaultLayout := TViewLayout(EnsureRange(FSettings.Data.Get('layout', Ord(FDefaultLayout)),
+    Ord(Low(TViewLayout)), Ord(High(TViewLayout))));
+  FViewer.ScrollSpeed := TScrollSpeed(EnsureRange(FSettings.Data.Get('scroll_speed', Ord(FViewer.ScrollSpeed)),
+    Ord(Low(TScrollSpeed)), Ord(High(TScrollSpeed))));
+  FViewer.ScrollAnimation := TScrollAnimation(EnsureRange(FSettings.Data.Get('scroll_animation', Ord(saSystem)),
+    Ord(Low(TScrollAnimation)), Ord(High(TScrollAnimation))));
+  FViewer.PageGaps := FSettings.Data.Get('page_gaps', True);
+  SetLayout := (Changes.Find('layout') <> nil) or Changes.Get('always_default_view', False);
+  SetZoom := (Changes.Find('default_zoom') <> nil) or Changes.Get('always_default_view', False) or
+    ((Changes.Find('custom_zoom') <> nil) and (FSettings.Data.Get('default_zoom', 0) = 4));
+  for I := 0 to FViews.Count - 1 do
+  begin
+    if SetLayout then ViewAt(I).Layout := FDefaultLayout;
+    if SetZoom then ViewAt(I).Zoom := DefaultDocumentZoom;
+    if Changes.Find('highlight_fields') <> nil then
+      ViewAt(I).HighlightFields := Changes.Booleans['highlight_fields'];
+  end;
+  if FView = nil then Exit;
+  if SetLayout then FViewer.Layout := FView.Layout;
+  if SetZoom then FViewer.Zoom := FView.Zoom;
+  FViewer.HighlightFields := FView.HighlightFields;
+end;
+
+procedure TMainWindow.UpdateDocumentNotice;
+var
+  Session: TPdfSession;
+begin
+  Session := ActiveSession;
+  if (Session = nil) or (FView = nil) then Exit;
+  FSecurityButton.Visible := FSettings.Data.Get('show_secured_notice', True) and
+    Session.Doc.Access.Encrypted and not Session.Doc.Access.Owner and
+    not ([pcModify, pcAssemble] <= Session.Doc.Access.Allowed);
+  FUnlockButton.Visible := FSecurityButton.Visible;
+  FHideSecuredButton.Visible := FSecurityButton.Visible;
+  FHighlightButton.Visible := FView.FormCount > 0;
+  if FView.FormCount = 0 then FFormNotice.Caption := ''
+  else if FView.FormCount = 1 then FFormNotice.Caption := 'This document contains 1 interactive form field.'
+  else FFormNotice.Caption := Format('This document contains %d interactive form fields.', [FView.FormCount]);
+  if FSecurityButton.Visible then
+  begin
+    FNoticeIcon.Glyph := IconLock;
+    FNoticeIcon.AccessibleName := 'Security settings';
+    FNoticeIcon.Action := FActions[daSecurityInfo];
+    FFormNotice.Caption := Trim(FFormNotice.Caption +
+      ' This document is secured. Some changes are restricted by its security settings.');
+  end
+  else
+  begin
+    FNoticeIcon.Action := nil;
+    FNoticeIcon.Glyph := IconField;
+    FNoticeIcon.AccessibleName := 'Form fields';
+    FNoticeIcon.OnClick := @ToggleFieldHighlight;
+  end;
+  LayoutNotice(Self);
+end;
+
+procedure TMainWindow.HideSecuredNotice(Sender: TObject);
+begin
+  FSettings.Data.Booleans['show_secured_notice'] := False;
+  UpdateDocumentNotice;
+  ChangeVisibility;
+  SaveSettings;
 end;
 
 procedure TMainWindow.SetTheme;
@@ -1559,7 +1723,7 @@ begin
   DisableAlign;
   try
     FHeader.Visible := not FReading;
-    for I := 0 to High(FCaptionButtons) do FCaptionButtons[I].Visible := not FFull;
+    for I := 0 to High(FCaptionButtons) do FCaptionButtons[I].Visible := not FFull and not SystemTitleBar;
     FTools.Visible := FToolsShown and not FReading;
     FToolsSplit.Visible := FTools.Visible;
     FInspector.Visible := HasDocument and FInspectorShown and not FReading;
@@ -1785,7 +1949,7 @@ begin
     daExportText, daExportPng: Result := IconExport;
     daTypedSignature, daFillInitials, daFillText, daFillDate, daFillCheck, daFillCross,
     daFillDot, daFillLine, daFillMove, daFillLock: Result := IconSignature;
-    daFillPreferences, daEditToolbar: Result := IconSettings;
+    daFillPreferences, daEditToolbar, daPreferences: Result := IconSettings;
     daInk: Result := IconPen;
     daAddText, daEditText, daEditContent, daDecorate: Result := IconEdit;
     daFromImage, daCombine, daSplit, daExtract: Result := IconPages;
@@ -1804,7 +1968,7 @@ begin
     daHand: Result := IconHand;
     daSelect: Result := IconCursor;
     daViewRotate, daRotatePages: Result := IconRotate;
-    daHighlight, daUnderline, daStrikeout: Result := IconHighlight;
+    daHighlight, daFreehandHighlight, daUnderline, daStrikeout: Result := IconHighlight;
     daAddLink: Result := IconLink;
     daCompare: Result := IconCompare;
     daA11y, daAccessibleText: Result := IconAccessibility;
@@ -1826,7 +1990,7 @@ begin
       if Dark then Result := RGBToColor(250, 119, 119) else Result := RGBToColor(218, 48, 54);
     daOrganize, daOcr, daOcrFolder, daEnhanceScan:
       if Dark then Result := RGBToColor(87, 202, 127) else Result := RGBToColor(26, 137, 78);
-    daNote, daHighlight, daTextBox:
+    daNote, daHighlight, daFreehandHighlight, daTextBox:
       if Dark then Result := RGBToColor(255, 175, 78) else Result := RGBToColor(183, 100, 16);
     daSignCertificate, daVerifySignatures:
       if Dark then Result := RGBToColor(61, 193, 205) else Result := RGBToColor(0, 134, 149);
@@ -2046,9 +2210,17 @@ begin
   for I := FRecentFiles.Count - 1 downto 0 do
     if SamePath(FRecentFiles[I], Path) then FRecentFiles.Delete(I);
   FRecentFiles.Insert(0, Path);
-  if FRecentFiles.Count > 20 then FRecentFiles.Delete(FRecentFiles.Count - 1);
+  RefreshRecent;
+end;
+
+procedure TMainWindow.RefreshRecent;
+var
+  Limit: Integer;
+begin
+  Limit := EnsureRange(FSettings.Data.Get('recent_limit', DefaultRecentFiles), 0, 50);
+  while FRecentFiles.Count > Limit do FRecentFiles.Delete(FRecentFiles.Count - 1);
   FRecentList.Items.Assign(FRecentFiles);
-  FRecentEmpty.Visible := False;
+  FRecentEmpty.Visible := FRecentFiles.Count = 0;
 end;
 
 procedure TMainWindow.DropFiles(Sender: TObject; const FileNames: array of string);
@@ -2109,20 +2281,25 @@ end;
 
 function TMainWindow.AddView(Session: TPdfSession; Layout: TViewLayout; UseDocumentLayout: Boolean): TDocumentView;
 var
-  Initial: TJSONObject;
+  Initial, Prior: TJSONObject;
   Magnification: TJSONData;
   LayoutValue: string;
+  Rotation: Integer;
+  Zoom: Double;
+  KeepDefaults: Boolean;
 begin
   Result := FindView(Session);
   if Result <> nil then Exit;
   Result := TDocumentView.Create;
   Result.Session := Session;
   Result.Layout := Layout;
-  Result.Zoom := -1;
+  Result.Zoom := DefaultDocumentZoom;
   Result.ThumbSize := 100;
   Result.Page := 1;
+  Result.HighlightFields := FSettings.Data.Get('highlight_fields', False);
   Result.RecoveryVersion := -1;
   Result.TitleVersion := -1;
+  KeepDefaults := FSettings.Data.Get('always_default_view', False);
   try
     Initial := ReadInitialView(Session.Doc);
     try
@@ -2131,25 +2308,50 @@ begin
       Result.RefreshWindowTitle(Initial);
       if UseDocumentLayout then
       begin
-        LayoutValue := Initial.Get('layout', 'default');
-        if LayoutValue <> 'default' then Result.Layout := ParseLayout(LayoutValue);
+        if not KeepDefaults then
+        begin
+          LayoutValue := Initial.Get('layout', 'default');
+          if LayoutValue <> 'default' then Result.Layout := ParseLayout(LayoutValue);
+        end;
         Result.InitialNavigation := Initial.Get('navigation', 'page');
         Result.OpensFullScreen := Initial.Get('full_screen', False);
         Result.OpensRead := Initial.Get('hide_window_ui', False);
       end;
-      Magnification := Initial.Find('magnification');
-      if Magnification.JSONType = jtNumber then Result.Zoom := Magnification.AsFloat / 100
-      else
-        case Magnification.AsString of
-          'actual': Result.Zoom := 1.0;
-          'fit_width': Result.Zoom := 0;
-          'fit_height': Result.Zoom := -2;
-        end;
+      if not KeepDefaults then
+      begin
+        Magnification := Initial.Find('magnification');
+        if Magnification.JSONType = jtNumber then Result.Zoom := Magnification.AsFloat / 100
+        else
+          case Magnification.AsString of
+            'actual': Result.Zoom := 1.0;
+            'fit_page': Result.Zoom := -1;
+            'fit_width': Result.Zoom := 0;
+            'fit_height': Result.Zoom := -2;
+          end;
+      end;
     finally
       Initial.Free;
     end;
   except
     on E: EPdf do Result.InitialNavigation := '';
+  end;
+  if UseDocumentLayout and FSettings.Data.Get('restore_last_view', True) then
+  begin
+    Prior := FSettings.LastView(Session.Path);
+    if Prior <> nil then
+    begin
+      Result.Page := EnsureRange(Prior.Get('page', Result.Page), 1, Session.Doc.PageCount);
+      if not KeepDefaults then
+      begin
+        Result.Layout := TViewLayout(EnsureRange(Prior.Get('layout', Ord(Result.Layout)),
+          Ord(Low(TViewLayout)), Ord(High(TViewLayout))));
+        Zoom := Prior.Get('zoom', Result.Zoom);
+        if (Zoom = -2) or (Zoom = -1) or (Zoom = 0) or ((Zoom >= 0.05) and (Zoom <= 32)) then
+          Result.Zoom := Zoom;
+      end;
+      Rotation := Prior.Get('rotation', 0);
+      if Rotation mod 90 = 0 then Result.Rotation := ((Rotation mod 360) + 360) mod 360;
+    end;
   end;
   FViews.Add(Result);
 end;
@@ -2194,6 +2396,13 @@ begin
     FView.Find.Page := FMatches[FFindAt].Page;
     FView.Find.Start := FMatches[FFindAt].Start;
   end;
+end;
+
+procedure TMainWindow.RememberFileView(View: TDocumentView);
+begin
+  if View = nil then Exit;
+  if View = FView then RememberView;
+  FSettings.RememberFileView(View.Session.Path, View.Page, Ord(View.Layout), View.Rotation, View.Zoom);
 end;
 
 procedure TMainWindow.RefreshTabs;
@@ -2288,28 +2497,7 @@ begin
         except
           on E: EPdf do FView.FormCount := 0;
         end;
-        FSecurityButton.Visible := Session.Doc.Access.Encrypted and not Session.Doc.Access.Owner
-          and not ([pcModify, pcAssemble] <= Session.Doc.Access.Allowed);
-        FUnlockButton.Visible := FSecurityButton.Visible;
-        FHighlightButton.Visible := FView.FormCount > 0;
-        if FView.FormCount = 0 then FFormNotice.Caption := ''
-        else if FView.FormCount = 1 then FFormNotice.Caption := 'This document contains 1 interactive form field.'
-        else FFormNotice.Caption := Format('This document contains %d interactive form fields.', [FView.FormCount]);
-        if FSecurityButton.Visible then
-        begin
-          FNoticeIcon.Glyph := IconLock;
-          FNoticeIcon.AccessibleName := 'Security settings';
-          FNoticeIcon.Action := FActions[daSecurityInfo];
-          FFormNotice.Caption := Trim(FFormNotice.Caption + ' This document is secured. Some changes are restricted by its security settings.');
-        end
-        else
-        begin
-          FNoticeIcon.Action := nil;
-          FNoticeIcon.Glyph := IconField;
-          FNoticeIcon.AccessibleName := 'Form fields';
-          FNoticeIcon.OnClick := @ToggleFieldHighlight;
-        end;
-        LayoutNotice(Self);
+        UpdateDocumentNotice;
       end;
       if ChangedDocument or (Session = nil) then StartFind(False, FindPanel.Page, FindPanel.Start)
       else StartFind(True);
@@ -2346,7 +2534,7 @@ begin
   case CommandAction of
     daEditToolbar: Exit((S <> nil) and not (FOrganizing or FReading or FFull));
     daOpen, daNew, daShortcuts, daPalette, daTools, daInspector, daRead, daFull, daDark, daCombine,
-    daOcrFolder, daFromText, daFromImage, daFromClipboard, daFillPreferences, daScrollSpeed, daQuit:
+    daOcrFolder, daFromText, daFromImage, daFromClipboard, daFillPreferences, daScrollSpeed, daQuit, daPreferences:
       Exit(True);
     daReopen: Exit(FClosed <> '');
     daCloseAll: Exit(FWorkspace.Count > 0);
@@ -2365,7 +2553,7 @@ begin
       Result := pcAssemble in S.Doc.Access.Allowed;
     daReversePages: Result := (pcAssemble in S.Doc.Access.Allowed) and (S.Doc.PageCount > 1);
     daExtract, daSplit: Result := [pcAssemble, pcCopy] <= S.Doc.Access.Allowed;
-    daNote, daHighlight, daUnderline, daStrikeout, daSquare, daCircle, daLine, daInk, daTextBox,
+    daNote, daHighlight, daFreehandHighlight, daUnderline, daStrikeout, daSquare, daCircle, daLine, daInk, daTextBox,
     daReply, daEditComment, daDeleteComment, daRedactArea, daRedactClear, daCommentStatus,
     daCommentCheck, daCommentLock, daCommentImport, daTypedSignature, daFillInitials,
     daFillText, daFillDate, daFillCheck, daFillCross, daFillDot, daFillLine, daFillMove:
@@ -2427,6 +2615,7 @@ begin
     'hand': FQuickTools.SelectTool(Ord(daHand));
     'note': FQuickTools.SelectTool(Ord(daNote));
     'ink': FQuickTools.SelectTool(Ord(daInk));
+    'freehand_highlight': FQuickTools.SelectTool(Ord(daFreehandHighlight));
     'edit content': FQuickTools.SelectTool(Ord(daEditContent));
     else FQuickTools.SelectTool(-1);
   end;
@@ -3379,6 +3568,7 @@ begin
   if V = nil then Exit;
   try
     if not ConfirmClose(V) then Exit;
+    RememberFileView(V);
     S := V.Session;
     FSettings.ClearRecovery(S.Id);
     if S.Path <> '' then FClosed := S.Path;
@@ -3408,6 +3598,7 @@ begin
   for I := 0 to FViews.Count - 1 do
   begin
     S := ViewAt(I).Session;
+    RememberFileView(ViewAt(I));
     FSettings.ClearRecovery(S.Id);
     if S.Path <> '' then FClosed := S.Path;
   end;
@@ -3857,7 +4048,7 @@ var
   F: TDialogFields;
   O: TJSONObject;
   Points: TJSONArray;
-  Point: TPoint;
+  Point, LastPoint: TPoint;
   Mode, Content: string;
 begin
   Mode := FViewer.Mode;
@@ -3917,14 +4108,22 @@ begin
   end;
   O := TJSONObject.Create(['page', Page, 'type', Mode, 'rect', JsonRect(Box), 'contents', Content,
     'author', FSettings.Data.Get('comment_author', '')]);
-  if Mode = 'ink' then
+  if (Mode = 'ink') or (Mode = 'freehand_highlight') then
   begin
     Points := TJSONArray.Create;
     O.Add('points', Points);
     Points.Add(TJSONArray.Create([X1, Y1]));
+    LastPoint := A;
     for Point in Path do
     begin
+      if Point = LastPoint then Continue;
       FViewer.PointToPdf(Page, Point, X2, Y2);
+      Points.Add(TJSONArray.Create([X2, Y2]));
+      LastPoint := Point;
+    end;
+    if B <> LastPoint then
+    begin
+      FViewer.PointToPdf(Page, B, X2, Y2);
       Points.Add(TJSONArray.Create([X2, Y2]));
     end;
   end;
@@ -4333,8 +4532,11 @@ begin
     daDark:
       begin
         FDark := not FDark;
+        if FDark then FSettings.Data.Strings['theme'] := 'dark'
+        else FSettings.Data.Strings['theme'] := 'light';
         SetTheme;
       end;
+    daPreferences: ShowPreferences;
     daContinuous: FViewer.Layout := vlContinuous;
     daSingle: FViewer.Layout := vlSingle;
     daTwoUp: FViewer.Layout := vlTwoUp;
@@ -4397,7 +4599,7 @@ begin
     daHighlight: AddSelectionMarkup('highlight');
     daUnderline: AddSelectionMarkup('underline');
     daStrikeout: AddSelectionMarkup('strikeout');
-    daNote, daSquare, daCircle, daLine, daInk, daTextBox:
+    daNote, daSquare, daCircle, daLine, daInk, daFreehandHighlight, daTextBox:
       begin
         case CommandAction of
           daNote: Mode := 'note';
@@ -4405,6 +4607,7 @@ begin
           daCircle: Mode := 'ellipse';
           daLine: Mode := 'line';
           daInk: Mode := 'ink';
+          daFreehandHighlight: Mode := 'freehand_highlight';
           else Mode := 'text box';
         end;
         FViewer.Mode := Mode;
@@ -4611,7 +4814,8 @@ end;
 
 procedure TMainWindow.WatchFileTick(Sender: TObject);
 begin
-  if (FView <> nil) and FInitialized and (ControlForm = Self) and not FView.ReloadNoticeShown and
+  if (FView <> nil) and FInitialized and FSettings.Data.Get('reload_changed_files', True) and
+    (ControlForm = Self) and not FView.ReloadNoticeShown and
     FView.Session.DiskChanged then ReloadView(FView, True);
 end;
 
@@ -4638,6 +4842,7 @@ begin
   for I := 0 to FViews.Count - 1 do
   begin
     V := ViewAt(I);
+    RememberFileView(V);
     if V.Session.Path <> '' then FileList.Add(TJSONObject.Create(['path', V.Session.Path,
       'page', V.Page, 'layout', Ord(V.Layout), 'zoom', V.Zoom, 'rotation', V.Rotation,
       'active', V = FView]));
@@ -4697,16 +4902,17 @@ begin
   if (Item <> nil) and (Item.JSONType = jtArray) then
   begin
     Rows := TJSONArray(Item);
-    for I := Min(Rows.Count, 20) - 1 downto 0 do
+    for I := Min(Rows.Count, EnsureRange(FSettings.Data.Get('recent_limit', DefaultRecentFiles), 0, 50)) - 1 downto 0 do
       if Rows[I].JSONType = jtString then RecordRecent(Rows[I].AsString);
   end;
   if DefaultGiven then FDefaultLayout := DefaultLayout;
   RestoreRecoveries;
   Recovered := ActiveSession;
-  if FSettings.Data.Find('tabs') <> nil then
+  Item := FSettings.Data.Find('tabs');
+  if FSettings.Data.Get('reopen_last_session', False) and (Item <> nil) and (Item.JSONType = jtArray) then
   begin
     Saved := nil;
-    Rows := FSettings.Data.Arrays['tabs'];
+    Rows := TJSONArray(Item);
     for I := 0 to Rows.Count - 1 do
     begin
       Item := Rows[I];
@@ -4715,14 +4921,9 @@ begin
       SavedPath := Row.Get('path', '');
       if (SavedPath = '') or not FileExists(SavedPath) or (FWorkspace.FindPath(SavedPath) <> nil) then Continue;
       try
-        OpenPath(SavedPath, TViewLayout(EnsureRange(Row.Get('layout', Ord(FDefaultLayout)),
-          0, Ord(High(TViewLayout)))), False, False);
+        OpenPath(SavedPath, FDefaultLayout, False);
         V := FindView(FWorkspace.FindPath(SavedPath));
         if V = nil then Continue;
-        FViewer.Zoom := Row.Get('zoom', 0.0);
-        FViewer.Rotation := Row.Get('rotation', 0);
-        FViewer.Page := Row.Get('page', 1);
-        RememberView;
         if Row.Get('active', False) then Saved := Row;
       except
         on E: Exception do ViewerError(Self, E.Message);
@@ -5478,8 +5679,10 @@ begin
     case RequestedName of
       'theme':
         begin
-          if (Value <> 'light') and (Value <> 'dark') then raise EPdf.Create('Theme must be light or dark');
-          FDark := Value = 'dark';
+          if (Value <> 'light') and (Value <> 'dark') and (Value <> 'system') then
+            raise EPdf.Create('Theme must be system, light or dark');
+          FSettings.Data.Strings['theme'] := Value;
+          ApplyThemePreference;
           SetTheme;
         end;
       'layout':

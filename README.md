@@ -18,9 +18,13 @@ Extract the portable archive into a writable folder and start `pdfcraft-pas.exe`
 
 Open the desktop command palette with `Ctrl+K`. Use `F4` for the Tools panel, `Shift+F4` for the Inspector and `Ctrl+G` for the next search match.
 
-Use **View → Scroll speed** to choose Slow, Normal, or Fast for the mouse wheel and arrow keys. Wheel animation follows the Windows animation setting and the display refresh rate.
+Use the caption gear or **File → Preferences** to search and change the theme, opening and page display settings, scroll speed, form highlights, comment author and Fill & Sign defaults. **OK** saves the settings. **Cancel** discards changes made in the dialog.
+
+Use **View → Scroll speed** to choose Slow, Normal, or Fast for the mouse wheel and arrow keys. By default, wheel animation follows the Windows animation setting and the display refresh rate.
 
 Use the gear at the bottom of **Quick tools** to open **Edit Toolbar**. Search for a command and drag it onto the toolbar or select **Pin tool**. Drag pinned commands to reorder them or drop them back in the list to remove them. The move buttons and **Remove tool** work from the keyboard. **Restore Defaults** clears your pins.
+
+Use **Freehand-Highlight** from the Review tools or the command palette to draw a translucent, editable highlight. Drag on a page, then save or undo as you would for an ink comment.
 
 Save validates the temporary PDF in a separate process with the MuPDF bridge before replacing the destination. During a longer check, **Cancel save** keeps the previous file and the pending edits. Saving in place reserves the original file against other writers while validation runs.
 

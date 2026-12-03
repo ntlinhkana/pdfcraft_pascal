@@ -13,6 +13,7 @@ const
 type
   TViewLayout = (vlContinuous, vlSingle, vlTwoUp, vlTwoUpContinuous, vlTwoUpCover, vlTwoUpContinuousCover);
   TScrollSpeed = (ssSlow, ssNormal, ssFast);
+  TScrollAnimation = (saSystem, saOn, saOff);
   TPagePlacement = record
     Left, Top, Width, Height, RowBottom, RowScrollWidth: Integer;
   end;
@@ -101,6 +102,8 @@ type
     FWheelBurst: Integer;
     FLastWheelDirection: TPoint;
     FScrollSpeed: TScrollSpeed;
+    FScrollAnimation: TScrollAnimation;
+    FPageGaps: Boolean;
     FWheelRemainderX, FWheelRemainderY: Integer;
     FWheelAnimating: Boolean;
     FScrollStatistics: TScrollStatistics;
@@ -145,6 +148,8 @@ type
     procedure AnimateWheel(X, Y: Integer);
     procedure ApplyWheelInput(Current: Int64);
     procedure SetScrollSpeed(Value: TScrollSpeed);
+    procedure SetScrollAnimation(Value: TScrollAnimation);
+    procedure SetPageGaps(Value: Boolean);
     procedure StopWheelScroll;
     procedure ReadDimensions;
     procedure Arrange;
@@ -222,6 +227,8 @@ type
     property OffsetY: Integer read FOffsetY;
     property ScrollStatistics: TScrollStatistics read FScrollStatistics;
     property ScrollSpeed: TScrollSpeed read FScrollSpeed write SetScrollSpeed;
+    property ScrollAnimation: TScrollAnimation read FScrollAnimation write SetScrollAnimation;
+    property PageGaps: Boolean read FPageGaps write SetPageGaps;
     property Zoom: Double read FZoom write SetZoom;
     property EffectiveZoom: Double read FFit;
     property Layout: TViewLayout read FLayout write SetLayout;
@@ -612,6 +619,7 @@ begin
   AccessibleDescription := 'Use Page Up and Page Down to move between pages.';
   FPage := 1;
   FScrollSpeed := ssNormal;
+  FPageGaps := True;
   FForward := True;
   FVersion := -1;
   FZoom := 0;
@@ -776,7 +784,7 @@ end;
 
 procedure TPageView.Arrange;
 var
-  I, J, W, H, Y, Group, Limit, First, Last, Row, RowEnd, RowWidth, RowViewWidth, X: Integer;
+  I, J, W, H, Y, Gap, Group, Limit, First, Last, Row, RowEnd, RowWidth, RowViewWidth, X: Integer;
   PixelsPerPoint: Double;
 
   function BaseWidth(Index: Integer): Integer;
@@ -805,6 +813,7 @@ begin
   if HandleAllocated then FDisplayPPI := Win32Int.GetDpiForWindow(Handle);
   if FDisplayPPI < 1 then FDisplayPPI := Screen.PixelsPerInch;
   PixelsPerPoint := FDisplayPPI / 72;
+  if FPageGaps then Gap := PageGap else Gap := 0;
   I := EnsureRange(FPage - 1, 0, High(FBaseSize));
   Group := SpreadStart(I);
   Limit := SpreadEnd(Group);
@@ -817,7 +826,7 @@ begin
   end;
   if FZoom <= 0 then
   begin
-    FFit := Max(0.05, (ClientWidth - (2 + Limit - Group) * PageGap) / Max(1, W * PixelsPerPoint));
+    FFit := Max(0.05, (ClientWidth - 2 * PageGap - (Limit - Group) * Gap) / Max(1, W * PixelsPerPoint));
     if FZoom = -1 then FFit := Min(FFit, Max(0.05, (ClientHeight - 2 * PageGap) / Max(1, H * PixelsPerPoint)))
     else if FZoom = -2 then FFit := Max(0.05, (ClientHeight - 2 * PageGap) / Max(1, H * PixelsPerPoint));
     FFit := Min(FFit, 3.0);
@@ -847,7 +856,7 @@ begin
       Inc(W, FSize[J].Width);
       H := Max(H, FSize[J].Height);
     end;
-    Inc(W, PageGap * (RowEnd - Row));
+    Inc(W, Gap * (RowEnd - Row));
     FDocW := Max(FDocW, W + PageGap * 2);
     Y := Min(High(Integer) - H - PageGap, Y);
     X := 0;
@@ -856,11 +865,12 @@ begin
       FSize[J].Left := X;
       FSize[J].Top := Y;
       FSize[J].RowBottom := Y + H;
-      Inc(X, FSize[J].Width + PageGap);
+      Inc(X, FSize[J].Width + Gap);
     end;
-    Inc(Y, H + PageGap);
+    Inc(Y, H + Gap);
     Row := RowEnd + 1;
   end;
+  if Gap = 0 then Inc(Y, PageGap);
   if FLayout in FlowLayouts then FDocH := Y else FDocH := Max(ClientHeight, Y);
   Row := First;
   while Row <= Last do
@@ -1471,10 +1481,16 @@ begin
     begin
       Canvas.Brush.Style := bsClear;
       Canvas.Pen.Color := RGBToColor(36, 103, 218);
-      if FMode = 'ink' then
+      if (FMode = 'ink') or (FMode = 'freehand_highlight') then
       begin
+        if FMode = 'freehand_highlight' then
+        begin
+          Canvas.Pen.Color := RGBToColor(214, 177, 32);
+          Canvas.Pen.Width := Max(1, Round(14 * FRasterScale));
+        end;
         Canvas.MoveTo(FDown.X, FDown.Y);
         for P := 0 to High(FDragPath) do Canvas.LineTo(FDragPath[P].X, FDragPath[P].Y);
+        Canvas.Pen.Width := 1;
       end
       else
         Canvas.Rectangle(Types.Rect(Min(FDown.X, FPointerPosition.X), Min(FDown.Y, FPointerPosition.Y),
@@ -1917,7 +1933,7 @@ begin
   if FDownPage < 1 then Exit;
   if FMode <> 'select' then
   begin
-    if FMode = 'ink' then
+    if (FMode = 'ink') or (FMode = 'freehand_highlight') then
     begin
       N := Length(FDragPath);
       if N < 4096 then
@@ -2003,6 +2019,29 @@ begin
   FWheelRemainderY := 0;
 end;
 
+procedure TPageView.SetScrollAnimation(Value: TScrollAnimation);
+begin
+  if Value = FScrollAnimation then Exit;
+  StopWheelScroll;
+  FLastWheelTime := 0;
+  FScrollAnimation := Value;
+end;
+
+procedure TPageView.SetPageGaps(Value: Boolean);
+var
+  PageIndex, RelativeY: Integer;
+begin
+  if Value = FPageGaps then Exit;
+  PageIndex := FPage - 1;
+  RelativeY := 0;
+  if (PageIndex >= 0) and (PageIndex <= High(FSize)) then RelativeY := FOffsetY - FSize[PageIndex].Top;
+  StopWheelScroll;
+  FPageGaps := Value;
+  Arrange;
+  if (FLayout in FlowLayouts) and (PageIndex >= 0) and (PageIndex <= High(FSize)) then
+    SetOffset(FOffsetX, FSize[PageIndex].Top + RelativeY, False);
+end;
+
 function TPageView.WheelPixels(Delta: Integer; Horizontal: Boolean): Integer;
 var
   Distance, Pending: Int64;
@@ -2025,7 +2064,8 @@ begin
   Inc(FScrollStatistics.Inputs);
   if not FWheelAnimating then
   begin
-    if (FScrollFrequency <= 0) or not ScrollAnimationAllowed then
+    if (FScrollFrequency <= 0) or (FScrollAnimation = saOff) or
+      ((FScrollAnimation = saSystem) and not ScrollAnimationAllowed) then
     begin
       Inc(FScrollStatistics.DeltaX, X);
       Inc(FScrollStatistics.DeltaY, Y);

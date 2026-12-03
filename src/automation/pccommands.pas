@@ -153,8 +153,8 @@ const
       Arguments:'doc:i'; ReadOnly:False; Compact:False),
     (Name:'comment_list'; Title:'Comments'; Description:'List markup, replies, and review states. Filter by text, author, type, or status.';
       Arguments:'doc:i page:i all:b include_history:b query:s author:s type:s status:s marked:b'; ReadOnly:True; Compact:False),
-    (Name:'comment_add'; Title:'Add comment'; Description:'Add or reply to a comment. Rectangles use PDF user space (left, bottom, right, top).';
-      Arguments:'doc:i page:i type:s contents:s author:s reply_to:s rect:a quads:a find:s points:a color:s opacity:n stroke:n';
+    (Name:'comment_add'; Title:'Add comment'; Description:'Add markup or a reply. rect and points use PDF user space. strokes uses displayed page points from the top left for ink or freehand_highlight.';
+      Arguments:'doc:i page:i type:s contents:s author:s reply_to:s rect:a quads:a find:s points:a strokes:a color:s opacity:n stroke:n width:n';
       ReadOnly:False; Compact:False)
   );
   ReviewSpecs: array[0..8] of TToolSpec = (
@@ -2507,6 +2507,56 @@ begin
   Result := SessionSummary(Session);
 end;
 
+function CommentStrokes(Doc: TPdfDocument; Page: Integer; Args: TJSONObject): TPdfStrokes;
+var
+  Paths, Pairs, Pair: TJSONArray;
+  I, J, Count: Integer;
+  FromDisplay: Boolean;
+  Transform: TPdfAffine;
+  X, Y: Double;
+begin
+  Result := nil;
+  Paths := nil;
+  FromDisplay := Args.Find('strokes') <> nil;
+  if FromDisplay then
+  begin
+    if Args.Find('points') <> nil then raise EPdf.Create('Supply either points or strokes');
+    Paths := Args.Arrays['strokes'];
+    if Paths.Count > 50000 then raise EPdf.Create('Too many ink strokes');
+    Transform := Invert(Doc.DisplayMatrix(Page));
+    SetLength(Result, Paths.Count);
+  end
+  else if Args.Find('points') <> nil then SetLength(Result, 1)
+  else Exit;
+  Count := 0;
+  for I := 0 to High(Result) do
+  begin
+    if FromDisplay then
+    begin
+      if Paths[I].JSONType <> jtArray then raise EPdf.Create('Each stroke must be a sequence of points');
+      Pairs := Paths.Arrays[I];
+    end
+    else Pairs := Args.Arrays['points'];
+    Inc(Count, Pairs.Count);
+    if Count > 50000 then raise EPdf.Create('Ink stroke has too many points');
+    SetLength(Result[I], Pairs.Count);
+    for J := 0 to Pairs.Count - 1 do
+    begin
+      if Pairs[J].JSONType <> jtArray then raise EPdf.Create('Ink points are coordinate pairs');
+      Pair := Pairs.Arrays[J];
+      if Pair.Count <> 2 then raise EPdf.Create('Ink points are coordinate pairs');
+      X := NumberAt(Pair, 0);
+      Y := NumberAt(Pair, 1);
+      if FromDisplay then MapPoint(Transform, X, Y, Result[I][J].X, Result[I][J].Y)
+      else
+      begin
+        Result[I][J].X := X;
+        Result[I][J].Y := Y;
+      end;
+    end;
+  end;
+end;
+
 function TPdfCommands.Review(const Tool: string; Args: TJSONObject): TJSONData;
 var
   Session: TPdfSession;
@@ -2519,8 +2569,9 @@ var
   PageBox: TPdfRect;
   Quads: TPdfRects;
   Matches: TTextMatches;
-  Ink: TPdfPoints;
+  Ink: TPdfStrokes;
   Style: TCommentStyle;
+  LabelText: string;
 begin
   Session := Document(Args);
   P := IntArg(Args, 'page', 1, 1, Session.Doc.PageCount);
@@ -2550,7 +2601,7 @@ begin
               not ContainsText(C.Subject, Query) then Continue;
             A.Add(TJSONObject.Create(['id', C.Id, 'parent', C.Parent, 'type', C.Kind, 'page', C.Page,
               'index', C.Index, 'contents', C.Contents, 'author', C.Author, 'modified', C.Modified,
-              'subject', C.Subject, 'state', C.State, 'state_model', C.StateModel, 'status', C.ReviewState,
+              'subject', C.Subject, 'intent', C.Intent, 'color', C.Color, 'state', C.State, 'state_model', C.StateModel, 'status', C.ReviewState,
               'status_author', C.ReviewAuthor, 'marked', C.Marked, 'locked', (C.Flags and 128) <> 0,
               'rect', JsonRect(C.Box)]));
           end;
@@ -2591,21 +2642,8 @@ begin
           Box.Right := NumberAt(A, 2);
           Box.Top := NumberAt(A, 3);
         end;
-        if Args.Find('points') <> nil then
-        begin
-          A := Args.Arrays['points'];
-          if A.Count > 50000 then raise EPdf.Create('Ink stroke has too many points');
-          SetLength(Ink, A.Count);
-          for I := 0 to A.Count - 1 do
-          begin
-            if A[I].JSONType <> jtArray then raise EPdf.Create('Ink points are coordinate pairs');
-            Entry := A.Arrays[I];
-            if Entry.Count <> 2 then raise EPdf.Create('Ink points are coordinate pairs');
-            Ink[I].X := NumberAt(Entry, 0);
-            Ink[I].Y := NumberAt(Entry, 1);
-          end;
-        end;
-        Markup := Args.Get('type', 'note');
+        Markup := LowerCase(Args.Get('type', 'note'));
+        Ink := CommentStrokes(Session.Doc, P, Args);
         Query := Args.Get('find', '');
         Quads := nil;
         if Args.Find('quads') <> nil then
@@ -2631,13 +2669,26 @@ begin
           if Length(Matches) = 0 then raise EPdf.Create('The quoted text was not found on this page');
           Quads := Matches[0].Rects;
         end;
-        Color := Args.Get('color', '#FFCA35');
+        Color := '#FFCA35';
+        Style.Opacity := 1.0;
+        Style.Stroke := 1.5;
+        LabelText := 'Add comment';
+        if Markup = 'freehand_highlight' then
+        begin
+          Color := '#FFF000';
+          Style.Opacity := 0.35;
+          Style.Stroke := 14.0;
+          LabelText := 'Add freehand highlight';
+        end;
+        Color := Args.Get('color', Color);
         if (Length(Color) <> 7) or (Color[1] <> '#') or
           not TryStrToInt('$' + Copy(Color, 2, 6), I) then raise EPdf.Create('Color must be #RRGGBB');
         Style.Color := I;
-        Style.Opacity := Args.Get('opacity', 1.0);
-        Style.Stroke := Args.Get('stroke', 1.5);
-        Session.Change('Add comment', AddCommentPdf(Session.Doc, P, Markup, Args.Get('contents', ''),
+        Style.Opacity := Args.Get('opacity', Style.Opacity);
+        if (Args.Find('stroke') <> nil) and (Args.Find('width') <> nil) then
+          raise EPdf.Create('Supply either stroke or width');
+        Style.Stroke := Args.Get('width', Args.Get('stroke', Style.Stroke));
+        Session.Change(LabelText, AddCommentPdf(Session.Doc, P, Markup, Args.Get('contents', ''),
           Args.Get('author', ''), Args.Get('reply_to', ''), Box, Quads, Ink, Style));
       end;
     else raise EPdf.Create('Unknown comment operation ' + Tool);

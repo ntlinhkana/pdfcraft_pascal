@@ -13,7 +13,7 @@ type
   end;
   TPdfLayers = array of TPdfLayer;
   TPdfComment = record
-    Id, Parent, Kind, Contents, Author, Modified, Subject: string;
+    Id, Parent, Kind, Intent, Color, Contents, Author, Modified, Subject: string;
     State, StateModel, ReviewState, ReviewAuthor: string;
     Index, Page, Flags: Integer;
     Marked: Boolean;
@@ -24,6 +24,7 @@ type
     X, Y: Double;
   end;
   TPdfPoints = array of TPdfPoint;
+  TPdfStrokes = array of TPdfPoints;
   TCommentStyle = record
     Color: LongWord;
     Opacity, Stroke: Double;
@@ -44,10 +45,10 @@ function UnprotectPdf(Doc: TPdfDocument): TBytes;
 function PdfLayers(Doc: TPdfDocument): TPdfLayers;
 function SetLayerPdf(Doc: TPdfDocument; Index: Integer; Visible: Boolean): TBytes;
 function AddCommentPdf(Doc: TPdfDocument; Page: Integer; const Kind, Content, Author,
-  ReplyTo: string; const Box: TPdfRect; const Quads: TPdfRects; const Ink: TPdfPoints;
+  ReplyTo: string; const Box: TPdfRect; const Quads: TPdfRects; const Ink: TPdfStrokes;
   const Style: TCommentStyle): TBytes;
 procedure AppendComment(Q: TQPdf; Page: Integer; const Kind, Content, Author,
-  ReplyTo: string; const Box: TPdfRect; const Quads: TPdfRects; const Ink: TPdfPoints;
+  ReplyTo: string; const Box: TPdfRect; const Quads: TPdfRects; const Ink: TPdfStrokes;
   const Style: TCommentStyle; out Annotation, Container: TQObj);
 function RemoveCommentPdf(Doc: TPdfDocument; Page: Integer; const Id: string): TBytes;
 function EditCommentPdf(Doc: TPdfDocument; Page: Integer; const Id, Content: string): TBytes;
@@ -452,6 +453,7 @@ var
   Visible: TStringList;
   History: TQObjects;
   IsState: Boolean;
+  Color: TQObj;
 begin
   Result := nil;
   Arr := Q.Key(Q.Page(Page), '/Annots');
@@ -483,6 +485,12 @@ begin
       Parent := Q.Key(Ann, '/IRT');
       if Q.IsDict(Parent) then Result[N].Parent := CommentId(Q, Parent, 0);
       Result[N].Kind := Copy(Kind, 2, MaxInt);
+      Result[N].Intent := Copy(Q.NameValue(Q.Key(Ann, '/IT')), 2, MaxInt);
+      Color := Q.Key(Ann, '/C');
+      if Q.Count(Color) = 3 then
+        Result[N].Color := '#' + IntToHex(Round(EnsureRange(Q.NumberValue(Q.Item(Color, 0)), 0, 1) * 255), 2) +
+          IntToHex(Round(EnsureRange(Q.NumberValue(Q.Item(Color, 1)), 0, 1) * 255), 2) +
+          IntToHex(Round(EnsureRange(Q.NumberValue(Q.Item(Color, 2)), 0, 1) * 255), 2);
       Result[N].Contents := Q.TextValue(Q.Key(Ann, '/Contents'));
       Result[N].Author := Q.TextValue(Q.Key(Ann, '/T'));
       Result[N].Modified := Q.TextValue(Q.Key(Ann, '/M'));
@@ -718,8 +726,66 @@ begin
   end;
 end;
 
+// Catmull-Rom to cubic Bezier. Repeating end points gives a smooth tip
+// without extending the first or last segment by an extra sample.
+procedure InkControls(const Path: TPdfPoints; I: Integer; out First, Second: TPdfPoint);
+var
+  Previous, Start, Finish, Following: TPdfPoint;
+begin
+  Previous := Path[Max(I - 1, 0)];
+  Start := Path[I];
+  Finish := Path[I + 1];
+  Following := Path[Min(I + 2, High(Path))];
+  First.X := Start.X + (Finish.X - Previous.X) / 6;
+  First.Y := Start.Y + (Finish.Y - Previous.Y) / 6;
+  Second.X := Finish.X - (Following.X - Start.X) / 6;
+  Second.Y := Finish.Y - (Following.Y - Start.Y) / 6;
+end;
+
+function InkBounds(const Ink: TPdfStrokes; Smooth: Boolean; Width: Double): TPdfRect;
+var
+  Path: TPdfPoints;
+  Pt, A, B: TPdfPoint;
+  I, Count: Integer;
+  Pad: Double;
+
+  procedure IncludePoint(const P: TPdfPoint);
+  begin
+    Result.Left := Min(Result.Left, P.X);
+    Result.Right := Max(Result.Right, P.X);
+    Result.Bottom := Min(Result.Bottom, P.Y);
+    Result.Top := Max(Result.Top, P.Y);
+  end;
+
+begin
+  Result.Left := Infinity;
+  Result.Right := -Infinity;
+  Result.Bottom := Infinity;
+  Result.Top := -Infinity;
+  Count := 0;
+  for Path in Ink do
+  begin
+    Inc(Count, Length(Path));
+    if Count > 50000 then raise EPdf.Create('Ink stroke has too many points');
+    for Pt in Path do IncludePoint(Pt);
+    if Smooth and (Length(Path) > 2) then
+      for I := 0 to High(Path) - 1 do
+      begin
+        InkControls(Path, I, A, B);
+        IncludePoint(A);
+        IncludePoint(B);
+      end;
+  end;
+  if Count = 0 then raise EPdf.Create('Ink requires at least one point');
+  if Smooth then Pad := Width / 2 + 1 else Pad := Width;
+  Result.Left := Result.Left - Pad;
+  Result.Right := Result.Right + Pad;
+  Result.Bottom := Result.Bottom - Pad;
+  Result.Top := Result.Top + Pad;
+end;
+
 procedure SetAppearance(Q: TQPdf; Annot: TQObj; const Kind, Content: string; const Box: TPdfRect;
-  const Quads: TPdfRects; const Ink: TPdfPoints; const Style: TCommentStyle);
+  const Quads: TPdfRects; const Ink: TPdfStrokes; const Style: TCommentStyle);
 var
   W, H, R, G, B, Stroke, SX, SY, K, Y: Double;
   ContentStream, Color: RawByteString;
@@ -727,6 +793,9 @@ var
   Item: TPdfRect;
   Lines: TStringArray;
   I: Integer;
+  Path: TPdfPoints;
+  First, Second: TPdfPoint;
+  Marker: Boolean;
 
   function XY(X, YY: Double): string;
   begin
@@ -740,6 +809,8 @@ begin
   G := ((Style.Color shr 8) and 255) / 255;
   B := (Style.Color and 255) / 255;
   Stroke := Max(0.25, Min(Style.Stroke, Min(W, H) / 2));
+  Marker := (Kind = '/Ink') and (Q.NameValue(Q.Key(Annot, '/IT')) = '/FreehandHighlight');
+  if Marker then Stroke := Style.Stroke;
   Color := XY(R, G) + ' ' + PdfNumber(B);
   ContentStream := 'q /PCgs gs ' + Color + ' RG ' + Color + ' rg ' +
     PdfNumber(Stroke) + ' w 1 J 1 j ';
@@ -748,7 +819,7 @@ begin
   Gs := Q.NewDict;
   Q.Put(Gs, '/CA', Q.NewNumber(Style.Opacity));
   Q.Put(Gs, '/ca', Q.NewNumber(Style.Opacity));
-  if Kind = '/Highlight' then Q.Put(Gs, '/BM', Q.NewName('/Multiply'));
+  if (Kind = '/Highlight') or Marker then Q.Put(Gs, '/BM', Q.NewName('/Multiply'));
   Q.Put(State, '/PCgs', Gs);
   Q.Put(Res, '/ExtGState', State);
   if Kind = '/Square' then
@@ -774,13 +845,25 @@ begin
       XY(W - Stroke / 2, H - Stroke / 2) + ' l S '
   else if Kind = '/Ink' then
   begin
-    for I := 0 to High(Ink) do
+    for Path in Ink do
     begin
-      ContentStream := ContentStream + XY(Ink[I].X - Box.Left, Ink[I].Y - Box.Bottom);
-      if I = 0 then ContentStream := ContentStream + ' m '
-      else ContentStream := ContentStream + ' l ';
+      if Length(Path) = 0 then Continue;
+      ContentStream := ContentStream + XY(Path[0].X - Box.Left, Path[0].Y - Box.Bottom) + ' m ';
+      if Length(Path) = 1 then
+        ContentStream := ContentStream + XY(Path[0].X + 0.01 - Box.Left, Path[0].Y - Box.Bottom) + ' l ';
+      for I := 1 to High(Path) do
+      begin
+        if Marker and (Length(Path) > 2) then
+        begin
+          InkControls(Path, I - 1, First, Second);
+          ContentStream := ContentStream + XY(First.X - Box.Left, First.Y - Box.Bottom) + ' ' +
+            XY(Second.X - Box.Left, Second.Y - Box.Bottom) + ' ' +
+            XY(Path[I].X - Box.Left, Path[I].Y - Box.Bottom) + ' c ';
+        end
+        else ContentStream := ContentStream + XY(Path[I].X - Box.Left, Path[I].Y - Box.Bottom) + ' l ';
+      end;
+      ContentStream := ContentStream + 'S ';
     end;
-    ContentStream := ContentStream + 'S ';
   end
   else if Kind = '/FreeText' then
   begin
@@ -832,16 +915,19 @@ begin
 end;
 
 procedure AppendComment(Q: TQPdf; Page: Integer; const Kind, Content, Author,
-  ReplyTo: string; const Box: TPdfRect; const Quads: TPdfRects; const Ink: TPdfPoints;
+  ReplyTo: string; const Box: TPdfRect; const Quads: TPdfRects; const Ink: TPdfStrokes;
   const Style: TCommentStyle; out Annotation, Container: TQObj);
 var
-  P, Arr, A, Parent, Points, Path: TQObj;
+  P, Arr, A, Parent, Points, Path, Border: TQObj;
   Subtype, Date: string;
   Rect, Item: TPdfRect;
   Markup: TPdfRects;
   Pt: TPdfPoint;
+  StrokePoints: TPdfPoints;
+  Marker: Boolean;
   I: Integer;
 begin
+  Marker := SameText(Kind, 'freehand_highlight');
   case LowerCase(Kind) of
     'note', 'text': Subtype := '/Text';
     'text box', 'freetext': Subtype := '/FreeText';
@@ -851,13 +937,14 @@ begin
     'square', 'rectangle': Subtype := '/Square';
     'circle', 'ellipse': Subtype := '/Circle';
     'line': Subtype := '/Line';
-    'ink': Subtype := '/Ink';
+    'ink', 'freehand_highlight': Subtype := '/Ink';
     else raise EPdf.Create('Unknown comment type');
   end;
   if (Length(Content) > 65536) or (Length(Author) > 1024) or
     (Length(Quads) > 4096) or (Length(Ink) > 50000) or
     IsNan(Style.Opacity) or (Style.Opacity < 0) or (Style.Opacity > 1) or
-    IsNan(Style.Stroke) or (Style.Stroke < 0.25) or (Style.Stroke > 20) then
+    IsNan(Style.Stroke) or (Style.Stroke < 0.25) or (Style.Stroke > 100) or
+    ((Style.Stroke > 20) and not Marker) then
     raise EPdf.Create('Comment content or appearance is out of range');
   Rect := Box;
   Markup := Quads;
@@ -873,25 +960,7 @@ begin
       Rect.Top := Max(Rect.Top, Item.Top);
     end;
   end;
-  if Subtype = '/Ink' then
-  begin
-    if Length(Ink) < 2 then raise EPdf.Create('Ink requires at least two points');
-    Rect.Left := Ink[0].X;
-    Rect.Right := Ink[0].X;
-    Rect.Bottom := Ink[0].Y;
-    Rect.Top := Ink[0].Y;
-    for Pt in Ink do
-    begin
-      Rect.Left := Min(Rect.Left, Pt.X);
-      Rect.Right := Max(Rect.Right, Pt.X);
-      Rect.Bottom := Min(Rect.Bottom, Pt.Y);
-      Rect.Top := Max(Rect.Top, Pt.Y);
-    end;
-    Rect.Left := Rect.Left - Style.Stroke;
-    Rect.Right := Rect.Right + Style.Stroke;
-    Rect.Bottom := Rect.Bottom - Style.Stroke;
-    Rect.Top := Rect.Top + Style.Stroke;
-  end;
+  if Subtype = '/Ink' then Rect := InkBounds(Ink, Marker, Style.Stroke);
   P := Q.Page(Page);
   Arr := Q.Key(P, '/Annots');
   if not Q.IsArray(Arr) then
@@ -954,13 +1023,26 @@ begin
     if Subtype = '/Ink' then
     begin
       Points := Q.NewArray;
-      Path := Q.NewArray;
-      for Pt in Ink do
+      for StrokePoints in Ink do
       begin
-        Q.Add(Path, Q.NewNumber(Pt.X));
-        Q.Add(Path, Q.NewNumber(Pt.Y));
+        if Length(StrokePoints) = 0 then Continue;
+        Path := Q.NewArray;
+        for Pt in StrokePoints do
+        begin
+          Q.Add(Path, Q.NewNumber(Pt.X));
+          Q.Add(Path, Q.NewNumber(Pt.Y));
+        end;
+        Q.Add(Points, Path);
       end;
-      Q.Add(Points, Path);
+      if Marker then
+      begin
+        Q.Put(A, '/IT', Q.NewName('/FreehandHighlight'));
+        Q.Put(A, '/Subj', Q.NewText('Freehand Highlight'));
+        Border := Q.NewDict;
+        Q.Put(Border, '/S', Q.NewName('/S'));
+        Q.Put(Border, '/W', Q.NewNumber(Style.Stroke));
+        Q.Put(A, '/BS', Border);
+      end;
       Q.Put(A, '/InkList', Points);
     end;
     if Subtype = '/FreeText' then Q.Put(A, '/DA', Q.NewText('/Helv 11 Tf 0 g'));
@@ -972,7 +1054,7 @@ begin
 end;
 
 function AddCommentPdf(Doc: TPdfDocument; Page: Integer; const Kind, Content, Author,
-  ReplyTo: string; const Box: TPdfRect; const Quads: TPdfRects; const Ink: TPdfPoints;
+  ReplyTo: string; const Box: TPdfRect; const Quads: TPdfRects; const Ink: TPdfStrokes;
   const Style: TCommentStyle): TBytes;
 var
   Q: TQPdf;

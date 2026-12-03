@@ -6,6 +6,8 @@ interface
 
 uses SysUtils, fpjson, pcbase, pcsession;
 
+const DefaultRecentFiles = 12;
+
 type
   TDesktopSettings = class
   private
@@ -16,6 +18,8 @@ type
     constructor Create;
     destructor Destroy; override;
     procedure Save;
+    function LastView(const Path: string): TJSONObject;
+    procedure RememberFileView(const Path: string; Page, Layout, Rotation: Integer; Zoom: Double);
     procedure Capture(Session: TPdfSession; Page: Integer);
     procedure ClearRecovery(const Id: string);
     function Recoveries: TStringArray;
@@ -24,9 +28,22 @@ type
     property Data: TJSONObject read FData;
   end;
 
+function DefaultDesktopPreferences: TJSONObject;
+
 implementation
 
 uses pccommands, sha1;
+
+function DefaultDesktopPreferences: TJSONObject;
+begin
+  Result := TJSONObject.Create(['theme', 'system', 'layout', 0, 'scroll_speed', 1,
+    'tools_open', True, 'inspector_open', True, 'reopen_last_session', False,
+    'restore_last_view', True, 'reload_changed_files', True, 'show_secured_notice', True,
+    'recent_limit', DefaultRecentFiles, 'comment_author', '', 'fill_lock_on_save', False,
+    'fill_date_format', 'm/d/yyyy', 'fill_date_language', 'auto', 'highlight_fields', False,
+    'system_title_bar', False, 'scroll_animation', 0, 'page_gaps', True,
+    'default_zoom', 0, 'custom_zoom', 100, 'always_default_view', False]);
+end;
 
 function Digest(const Data: TBytes): string;
 begin
@@ -55,6 +72,18 @@ begin
     FreeAndNil(FData);
     FData := TJSONObject(Value);
   end;
+  // Profiles from before Preferences automatically reopened their saved tabs.
+  if FData.Find('reopen_last_session') = nil then
+    FData.Booleans['reopen_last_session'] := FData.Find('tabs') <> nil;
+  if (FData.Find('recent_limit') = nil) and (FData.Find('recent') <> nil) then
+    FData.Integers['recent_limit'] := 20;
+  if FData.Find('theme') = nil then
+  begin
+    FData.Strings['theme'] := 'system';
+    if FData.Find('dark') <> nil then
+      if FData.Get('dark', False) then FData.Strings['theme'] := 'dark'
+      else FData.Strings['theme'] := 'light';
+  end;
 end;
 
 destructor TDesktopSettings.Destroy;
@@ -66,6 +95,47 @@ end;
 procedure TDesktopSettings.Save;
 begin
   WriteAtomic(FFolder + 'settings.json', StringBytes(FData.AsJSON));
+end;
+
+function TDesktopSettings.LastView(const Path: string): TJSONObject;
+var
+  Rows, Row: TJSONData;
+  I: Integer;
+begin
+  Result := nil;
+  if Path = '' then Exit;
+  Rows := FData.Find('last_views');
+  if Rows = nil then Rows := FData.Find('tabs');
+  if (Rows = nil) or (Rows.JSONType <> jtArray) then Exit;
+  for I := 0 to Rows.Count - 1 do
+  begin
+    Row := Rows.Items[I];
+    if (Row.JSONType = jtObject) and SamePath(TJSONObject(Row).Get('path', ''), Path) then
+      Exit(TJSONObject(Row));
+  end;
+end;
+
+procedure TDesktopSettings.RememberFileView(const Path: string; Page, Layout, Rotation: Integer; Zoom: Double);
+const
+  MaxViews = 100;
+var
+  Value: TJSONData;
+  Rows: TJSONArray;
+  I: Integer;
+begin
+  if Path = '' then Exit;
+  Value := FData.Find('last_views');
+  if (Value = nil) or (Value.JSONType <> jtArray) then
+  begin
+    Rows := TJSONArray.Create;
+    FData.Arrays['last_views'] := Rows;
+  end
+  else Rows := TJSONArray(Value);
+  for I := Rows.Count - 1 downto 0 do
+    if (Rows[I].JSONType = jtObject) and SamePath(Rows.Objects[I].Get('path', ''), Path) then Rows.Delete(I);
+  Rows.Insert(0, TJSONObject.Create(['path', Path, 'page', Page, 'layout', Layout,
+    'zoom', Zoom, 'rotation', Rotation]));
+  while Rows.Count > MaxViews do Rows.Delete(Rows.Count - 1);
 end;
 
 function TDesktopSettings.RecoveryName(const Id, Extension: string): string;
