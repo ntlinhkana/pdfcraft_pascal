@@ -31,6 +31,7 @@ type
     daCommentAuthor, daFillInitials, daFillText, daFillDate, daFillCheck, daFillCross,
     daFillDot, daFillLine, daFillLock, daFillPreferences, daFillMove, daPrintArea, daPreviousView,
     daNextView, daEnhanceScan, daScrollSpeed, daA11yAlt, daFindReplace, daShortcuts, daSecurityInfo);
+  TChromeButtonArray = array of TChromeButton;
   TToolMode = (tmAll, tmRead, tmEdit, tmConvert, tmSign);
   TInspectorSection = (isPages, isBookmarks, isComments, isFields, isLayers, isAttachments);
 
@@ -75,11 +76,12 @@ type
     FCompactMenu: TChromeButton;
     FCaptionButtons: array[0..2] of TChromeButton;
     FLayoutMenu, FPageMenu, FArtworkMenu, FReviewMenu: TPopupMenu;
-    FHeader, FBar, FFindBar, FReplaceBar, FOrganizerBar, FBody, FTools, FInspector: TPanel;
+    FHeader, FBar, FFindBar, FReplaceBar, FOrganizerBar, FBody, FContentArea, FTools, FInspector: TPanel;
     FStatusBand, FInspectorRail, FInspectorPages, FInspectorHeader, FRailNavigation: TPanel;
     FReader, FFormBand, FQuickTools, FCommandsTray, FBarSeparator, FHome, FHomeGreeting, FStartCard, FHomeCard,
       FRecentPanel, FRecentHeader: TPanel;
     FToolsSplit, FInspectorSplit: TSplitter;
+    FPreferredTools, FPreferredInspector: Integer;
     FFindCount, FPageCount, FToolsTitle, FInspectorTitle, FRecentEmpty, FCommentCount: TLabel;
     FStatus, FFormNotice, FHomeHint, FStartHint: TLabel;
     FTabs: TDocumentStrip;
@@ -99,6 +101,7 @@ type
     FGrid, FThumbs: TPageGrid;
     FInspectorActive, FPageTab, FOutlineTab, FCommentTab, FFormTab, FLayerTab, FAttachmentTab: TPanel;
     FBookmarkTree: TBookmarkTree;
+    FOutlineEmpty: TLabel;
     FBuildingBookmarks, FBookmarksCurrent, FInspectorChosen: Boolean;
     FOutlineSession, FOutlineQuery: string;
     FCommentList: TReviewList;
@@ -130,6 +133,9 @@ type
     procedure SetTheme;
     procedure ChangeVisibility;
     procedure ResizeCommands(Sender: TObject);
+    procedure FitSidePanels(Sender: TObject);
+    procedure RememberPanelWidth(Sender: TObject);
+    procedure LayoutNotice(Sender: TObject);
     procedure ShowMenu(Sender: TObject);
     procedure ShowShortcuts(Sender: TObject);
     procedure CaptionCommand(Sender: TObject);
@@ -520,6 +526,11 @@ begin
   FSnapshotVersion := -1;
   BuildActions;
   BuildLayout;
+  FPreferredTools := ScaleFormTo96(FTools.Width);
+  FPreferredInspector := ScaleFormTo96(FInspector.Width);
+  FBody.OnResize := @FitSidePanels;
+  FToolsSplit.OnMoved := @RememberPanelWidth;
+  FInspectorSplit.OnMoved := @RememberPanelWidth;
   SetTheme;
   ChangeVisibility;
   UpdateCommands;
@@ -981,12 +992,13 @@ begin
     RailAction(daZoomIn, 254, IconZoomIn);
     RailAction(daZoomOut, 291, IconZoomOut);
 
-    FInspector := AddPanel(Self, FBody, alRight, PanelWidth('inspector_width', FirstInspectorWidth, 180, 520));
+    FContentArea := AddPanel(Self, FBody, alClient, 0);
+    FInspector := AddPanel(Self, FContentArea, alRight, PanelWidth('inspector_width', FirstInspectorWidth, 180, 520));
     FInspector.Constraints.MinWidth := 180;
     FInspector.Constraints.MaxWidth := 520;
-    FInspector.Left := FInspectorRail.Left - FInspector.Width;
+    FInspector.Left := FContentArea.ClientWidth;
     FInspectorSplit := TSplitter.Create(Self);
-    FInspectorSplit.Parent := FBody;
+    FInspectorSplit.Parent := FContentArea;
     FInspectorSplit.Left := FInspector.Left - 4;
     FInspectorSplit.Align := alRight;
     FInspectorSplit.Width := 2;
@@ -1038,6 +1050,12 @@ begin
     FBookmarkTree.OnExpanded := @BookmarkExpansion;
     FBookmarkTree.OnCollapsed := @BookmarkExpansion;
     FBookmarkTree.OnKeyDown := @PageKey;
+    FOutlineEmpty := AddLabel(Self, FOutlineTab, '', 12, 12);
+    FOutlineEmpty.Align := alTop;
+    FOutlineEmpty.BorderSpacing.Around := 12;
+    FOutlineEmpty.WordWrap := True;
+    FOutlineEmpty.Visible := False;
+    FOutlineFind.Top := 0;
 
     FCommentTab := InspectorPage('Comments');
     InspectorActions(FCommentTab, [daReply, daEditComment, daDeleteComment]);
@@ -1088,7 +1106,7 @@ begin
     FInspectorActive := FPageTab;
     FPageTab.Visible := True;
 
-    FReader := AddPanel(Self, FBody, alClient, 0);
+    FReader := AddPanel(Self, FContentArea, alClient, 0);
     FFormBand := AddPanel(Self, FReader, alTop, 47);
     FFormBand.Top := 0;
     FNoticeIcon := ButtonAt(Self, FFormBand, 'Form fields', 6, 1, 27, @ToggleFieldHighlight, IconField, True);
@@ -1110,6 +1128,7 @@ begin
     FHighlightButton.Left := X;
     FHighlightButton.Style := cbPill;
     FHighlightButton.BorderSpacing.Around := 7;
+    FFormBand.OnResize := @LayoutNotice;
     FFormBand.Visible := False;
     FOrganizerBar := AddPanel(Self, FReader, alTop, 42);
     FOrganizerBar.Top := 48;
@@ -1241,6 +1260,68 @@ begin
   ResizeCommands(FBar);
   ResizeHomeStart(FStartCard);
   ResizeHomeTools(FHomeCard);
+end;
+
+procedure TMainWindow.RememberPanelWidth(Sender: TObject);
+begin
+  if Sender = FToolsSplit then FPreferredTools := ScaleFormTo96(FTools.Width)
+  else FPreferredInspector := ScaleFormTo96(FInspector.Width);
+end;
+
+procedure TMainWindow.FitSidePanels(Sender: TObject);
+var
+  Available, ToolsWidth, InspectorWidth, Excess, Reduced: Integer;
+begin
+  if (FPreferredTools <= 0) or (FPreferredInspector <= 0) then Exit;
+  ToolsWidth := FPreferredTools;
+  InspectorWidth := FPreferredInspector;
+  // Keep a readable column when the window narrows. The user's preferred
+  // widths stay available when the window grows or the other panel closes.
+  if FTools.Visible and FInspector.Visible then
+  begin
+    Available := ScaleFormTo96(FBody.ClientWidth - FInspectorRail.Width) - 360;
+    Excess := Max(0, ToolsWidth + InspectorWidth - Available);
+    Reduced := Min(Excess, Max(0, ToolsWidth - 182));
+    Dec(ToolsWidth, Reduced);
+    InspectorWidth := Max(Min(InspectorWidth, 200), InspectorWidth - (Excess - Reduced));
+  end;
+  FTools.Width := Scale96ToForm(ToolsWidth);
+  FInspector.Width := Scale96ToForm(InspectorWidth);
+end;
+
+procedure TMainWindow.LayoutNotice(Sender: TObject);
+var
+  TextArea: TRect;
+  X, Y, Gap, RowHeight, Available: Integer;
+  Value: UnicodeString;
+  B: TChromeButton;
+begin
+  if (FHighlightButton = nil) or (FFormNotice.Caption = '') then Exit;
+  Gap := Scale96ToForm(6);
+  Available := FFormBand.ClientWidth - Scale96ToForm(42);
+  FFormNotice.Width := Max(Scale96ToForm(36), Available - FFormNotice.Left);
+  Canvas.Font.Assign(FFormNotice.Font);
+  Value := UTF8Decode(FFormNotice.Caption);
+  TextArea := Types.Rect(0, 0, FFormNotice.Width, 0);
+  Windows.DrawTextW(Canvas.Handle, PWideChar(Value), Length(Value), TextArea,
+    DT_CALCRECT or DT_WORDBREAK or DT_NOPREFIX);
+  FFormNotice.Height := Max(Scale96ToForm(20), TextArea.Height);
+  RowHeight := Scale96ToForm(32);
+  Y := FFormNotice.Top + FFormNotice.Height + Gap;
+  X := Scale96ToForm(10);
+  for B in TChromeButtonArray.Create(FUnlockButton, FSecurityButton, FHighlightButton) do
+    if B.Visible then
+    begin
+      if (X > Scale96ToForm(10)) and (X + B.Width > FFormBand.ClientWidth - Gap) then
+      begin
+        X := Scale96ToForm(10);
+        Inc(Y, RowHeight + Gap);
+      end;
+      B.SetBounds(X, Y, B.Width, RowHeight);
+      Inc(X, B.Width + Gap);
+    end;
+  FFormBand.Height := Max(Scale96ToForm(72), Y + RowHeight + Gap);
+  if FQuickTools.Visible then FQuickTools.Top := FFormBand.Height + Scale96ToForm(22);
 end;
 
 procedure TMainWindow.ResizeCommands(Sender: TObject);
@@ -1419,6 +1500,7 @@ begin
       FQuickTools.BringToFront;
     end;
     FHomeButton.Selected := not HasDocument;
+    FitSidePanels(Self);
   finally
     EnableAlign;
   end;
@@ -2117,13 +2199,7 @@ begin
           FNoticeIcon.AccessibleName := 'Form fields';
           FNoticeIcon.OnClick := @ToggleFieldHighlight;
         end;
-        FFormBand.Height := Scale96ToForm(84);
-        FSecurityButton.Top := Scale96ToForm(46);
-        FUnlockButton.Top := FSecurityButton.Top;
-        FHighlightButton.Top := FSecurityButton.Top;
-        if FSecurityButton.Visible then
-          FHighlightButton.Left := FSecurityButton.Left + FSecurityButton.Width + Scale96ToForm(4)
-        else FHighlightButton.Left := Scale96ToForm(10);
+        LayoutNotice(Self);
       end;
       FindChanged(Self);
     end;
@@ -2476,6 +2552,9 @@ begin
     FBookmarksCurrent := True;
     FOutlineSession := S.Id;
     FOutlineQuery := Filter;
+    FOutlineEmpty.Visible := FBookmarkTree.Items.Count = 0;
+    if Filter = '' then FOutlineEmpty.Caption := 'This document has no bookmarks.'
+    else FOutlineEmpty.Caption := 'No matching bookmarks.';
   end
   else if FInspectorActive = FCommentTab then RefreshComments
   else if FInspectorActive = FFormTab then
@@ -4395,9 +4474,9 @@ begin
   RememberView;
   FSettings.Data.Booleans['tools_open'] := FToolsShown;
   FSettings.Data.Booleans['inspector_open'] := FInspectorShown;
-  FSettings.Data.Integers['panel_ppi'] := PixelsPerInch;
-  FSettings.Data.Integers['tools_width'] := FTools.Width;
-  FSettings.Data.Integers['inspector_width'] := FInspector.Width;
+  FSettings.Data.Integers['panel_ppi'] := 96;
+  FSettings.Data.Integers['tools_width'] := FPreferredTools;
+  FSettings.Data.Integers['inspector_width'] := FPreferredInspector;
   FSettings.Data.Booleans['dark'] := FDark;
   FSettings.Data.Integers['layout'] := Ord(FDefaultLayout);
   FSettings.Data.Integers['scroll_speed'] := Ord(FViewer.ScrollSpeed);
@@ -5214,7 +5293,16 @@ begin
     W := Params.Get('width', Panel.Width);
     EnabledValue := Params.Get('open', EnabledValue);
     Panel.Width := EnsureRange(W, Panel.Constraints.MinWidth, Panel.Constraints.MaxWidth);
-    if Panel = FTools then FToolsShown := EnabledValue else FInspectorShown := EnabledValue;
+    if Panel = FTools then
+    begin
+      FToolsShown := EnabledValue;
+      if Params.Find('width') <> nil then FPreferredTools := ScaleFormTo96(Panel.Width);
+    end
+    else
+    begin
+      FInspectorShown := EnabledValue;
+      if Params.Find('width') <> nil then FPreferredInspector := ScaleFormTo96(Panel.Width);
+    end;
     ChangeVisibility;
     UpdateCommands;
     Exit(ControlState);
@@ -5223,8 +5311,8 @@ begin
   begin
     FToolsShown := True;
     FInspectorShown := True;
-    FTools.Width := Scale96ToForm(FirstToolsWidth);
-    FInspector.Width := Scale96ToForm(FirstInspectorWidth);
+    FPreferredTools := FirstToolsWidth;
+    FPreferredInspector := FirstInspectorWidth;
     ChangeVisibility;
     UpdateCommands;
     Exit(ControlState);
