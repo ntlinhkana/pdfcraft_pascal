@@ -86,7 +86,9 @@ type
     FCaptionButtons: array[0..2] of TChromeButton;
     FLayoutMenu, FPageMenu, FArtworkMenu, FReviewMenu: TPopupMenu;
     FHeader, FBar, FFindBar, FReplaceBar, FOrganizerBar, FBody, FContentArea, FTools, FInspector: TPanel;
-    FStatusBand, FInspectorRail, FInspectorPages, FInspectorHeader, FRailNavigation: TPanel;
+    FStatusBand, FInspectorRail, FInspectorPages, FInspectorHeader, FRailNavigation, FRailContent: TPanel;
+    FRailScroll: TScrollBox;
+    FRailWheelRemainder: Integer;
     FReader, FFormBand, FCommandsTray, FBarSeparator, FHome, FHomeGreeting, FStartCard, FHomeCard,
       FRecentPanel, FRecentHeader: TPanel;
     FQuickTools: TQuickToolbar;
@@ -144,8 +146,13 @@ type
     procedure SetTheme;
     procedure ChangeVisibility;
     procedure ResizeCommands(Sender: TObject);
+    procedure ApplyPanelDocking;
     procedure FitSidePanels(Sender: TObject);
     procedure RememberPanelWidth(Sender: TObject);
+    procedure FitNavigationRail(Sender: TObject);
+    procedure RevealRailControl(Sender: TObject);
+    procedure ScrollNavigationRail(Sender: TObject; Shift: TShiftState; WheelDelta: Integer;
+      MousePos: TPoint; var Handled: Boolean);
     procedure LayoutNotice(Sender: TObject);
     procedure LayoutToolbar(Sender: TObject);
     procedure LoadToolbar;
@@ -320,7 +327,7 @@ function ParseLayout(const Value: string): TViewLayout;
 
 implementation
 
-uses Windows, Math, StrUtils, LCLProc, Registry, Clipbrd, ShellApi, LCLIntf, Base64, pcpages, pcocr, pcocrview,
+uses Windows, Math, StrUtils, LCLProc, Registry, Clipbrd, ShellApi, LCLIntf, Win32Int, Base64, pcpages, pcocr, pcocrview,
   pcwindowframe, pcprinting, pcextradialogs, pcforms, pcicons, pcgeometry, pcredactview, pcinitialview, pcprintview, pcsource,
   pcpreferences,
   pcfillmarks, pcfilldialog, pcscanclean, pcscancleanview, pcmpedittext;
@@ -549,8 +556,11 @@ begin
   FPreferredTools := ScaleFormTo96(FTools.Width);
   FPreferredInspector := ScaleFormTo96(FInspector.Width);
   FBody.OnResize := @FitSidePanels;
+  FInspectorRail.OnResize := @FitNavigationRail;
   FToolsSplit.OnMoved := @RememberPanelWidth;
   FInspectorSplit.OnMoved := @RememberPanelWidth;
+  ApplyPanelDocking;
+  FitNavigationRail(Self);
   SetTheme;
   ChangeVisibility;
   UpdateCommands;
@@ -783,6 +793,7 @@ var
   begin
     Result := ButtonAt(Self, Parent, ActionLabels[A], X, 5, W, nil, Glyph, IconOnly);
     Result.Action := FActions[A];
+    if Parent = FRailNavigation then Result.OnEnter := @RevealRailControl;
     if ShortName <> '' then
     begin
       Result.Caption := ShortName;
@@ -982,14 +993,23 @@ begin
 
     FInspectorRail := AddPanel(Self, FBody, alRight, 52);
     FInspectorRail.Left := FBody.Width;
+    FRailScroll := TScrollBox.Create(Self);
+    FRailScroll.Parent := FInspectorRail;
+    FRailScroll.Align := alClient;
+    FRailScroll.BorderStyle := bsNone;
+    FRailScroll.HorzScrollBar.Visible := False;
+    FRailScroll.AccessibleName := 'Navigation rail';
+    FRailScroll.OnMouseWheel := @ScrollNavigationRail;
+    FRailContent := AddPanel(Self, FRailScroll, alTop, 0);
     for Section := Low(TInspectorSection) to High(TInspectorSection) do
     begin
-      FInspectorButtons[Section] := ButtonAt(Self, FInspectorRail, SectionLabels[Section],
+      FInspectorButtons[Section] := ButtonAt(Self, FRailContent, SectionLabels[Section],
         7, 9 + Ord(Section) * 41, 38, @ChooseInspector, SectionGlyphs[Section], True);
       FInspectorButtons[Section].Height := 36;
       FInspectorButtons[Section].Tag := Ord(Section);
+      FInspectorButtons[Section].OnEnter := @RevealRailControl;
     end;
-    FRailNavigation := AddPanel(Self, FInspectorRail, alBottom, 336);
+    FRailNavigation := AddPanel(Self, FRailContent, alBottom, 336);
     X := 4;
     Button := ActionButton(FRailNavigation, daPreviousView, 20);
     Button.SetBounds(4, 2, 20, 26);
@@ -1003,6 +1023,7 @@ begin
     FPageBox.SetBounds(7, 37, 38, 24);
     FPageBox.AccessibleName := 'Go to page number or label';
     FPageBox.OnKeyDown := @PageKey;
+    FPageBox.OnEnter := @RevealRailControl;
     FPageCount := AddLabel(Self, FRailNavigation, '', 6, 37);
     FPageCount.AutoSize := False;
     FPageCount.SetBounds(6, 65, 40, 17);
@@ -1018,9 +1039,11 @@ begin
     FZoomBox.Font.Height := -12;
     FZoomBox.AccessibleName := 'Zoom percentage';
     FZoomBox.OnKeyDown := @PageKey;
+    FZoomBox.OnEnter := @RevealRailControl;
     Button := ButtonAt(Self, FRailNavigation, 'Page display', 8, 182, 36, @ShowPageLayouts,
       IconLayout, True);
     Button.Height := 28;
+    Button.OnEnter := @RevealRailControl;
     RailAction(daViewRotate, 216, IconRotate);
     RailAction(daZoomIn, 254, IconZoomIn);
     RailAction(daZoomOut, 291, IconZoomOut);
@@ -1302,6 +1325,57 @@ begin
   else FPreferredInspector := ScaleFormTo96(FInspector.Width);
 end;
 
+procedure TMainWindow.ApplyPanelDocking;
+var
+  ToolsSide, RailSide: TAlign;
+  ToolsEdge: Integer;
+
+  procedure DockPanel(Panel: TPanel; Divider: TSplitter; Side: TAlign; Edge: Integer);
+  begin
+    Panel.Align := Side;
+    Divider.Align := Side;
+    if Side = alLeft then
+    begin
+      Panel.Left := Edge;
+      Divider.Left := Edge + Panel.Width;
+    end
+    else
+    begin
+      Panel.Left := Edge - Panel.Width;
+      Divider.Left := Panel.Left - Divider.Width;
+    end;
+  end;
+
+begin
+  ToolsSide := alLeft;
+  if FSettings.Data.Get('tools_side', 0) = 1 then ToolsSide := alRight;
+  RailSide := alRight;
+  if FSettings.Data.Get('rail_side', 1) = 0 then RailSide := alLeft;
+  FBody.DisableAlign;
+  FContentArea.DisableAlign;
+  try
+    FInspectorRail.Align := RailSide;
+    if RailSide = alLeft then FInspectorRail.Left := 0
+    else FInspectorRail.Left := FBody.ClientWidth - FInspectorRail.Width;
+    if ToolsSide = alLeft then
+    begin
+      ToolsEdge := 0;
+      if ToolsSide = RailSide then Inc(ToolsEdge, FInspectorRail.Width);
+    end
+    else
+    begin
+      ToolsEdge := FBody.ClientWidth;
+      if ToolsSide = RailSide then Dec(ToolsEdge, FInspectorRail.Width);
+    end;
+    DockPanel(FTools, FToolsSplit, ToolsSide, ToolsEdge);
+    if RailSide = alLeft then DockPanel(FInspector, FInspectorSplit, RailSide, 0)
+    else DockPanel(FInspector, FInspectorSplit, RailSide, FContentArea.ClientWidth);
+  finally
+    FContentArea.EnableAlign;
+    FBody.EnableAlign;
+  end;
+end;
+
 procedure TMainWindow.FitSidePanels(Sender: TObject);
 var
   Available, ToolsWidth, InspectorWidth, Excess, Reduced: Integer;
@@ -1321,6 +1395,43 @@ begin
   end;
   FTools.Width := Scale96ToForm(ToolsWidth);
   FInspector.Width := Scale96ToForm(InspectorWidth);
+end;
+
+procedure TMainWindow.FitNavigationRail(Sender: TObject);
+var
+  MinimumHeight, WidthAtDpi: Integer;
+begin
+  MinimumHeight := FInspectorButtons[High(TInspectorSection)].BoundsRect.Bottom +
+    Scale96ToForm(8) + FRailNavigation.Height;
+  WidthAtDpi := Scale96ToForm(52);
+  if FInspectorRail.ClientHeight < MinimumHeight then
+    Inc(WidthAtDpi, Win32Int.GetSystemMetricsForDpi(SM_CXVSCROLL, PixelsPerInch));
+  FInspectorRail.Width := WidthAtDpi;
+  FRailContent.Height := Max(FInspectorRail.ClientHeight, MinimumHeight);
+  FRailScroll.UpdateScrollbars;
+end;
+
+procedure TMainWindow.RevealRailControl(Sender: TObject);
+begin
+  FRailScroll.ScrollInView(TControl(Sender));
+end;
+
+procedure TMainWindow.ScrollNavigationRail(Sender: TObject; Shift: TShiftState;
+  WheelDelta: Integer; MousePos: TPoint; var Handled: Boolean);
+var
+  Steps: Integer;
+begin
+  Handled := True;
+  if not FRailScroll.VertScrollBar.IsScrollBarVisible then
+  begin
+    FRailWheelRemainder := 0;
+    Exit;
+  end;
+  Inc(FRailWheelRemainder, WheelDelta);
+  Steps := FRailWheelRemainder div WHEEL_DELTA;
+  FRailWheelRemainder := FRailWheelRemainder mod WHEEL_DELTA;
+  if Steps <> 0 then FRailScroll.VertScrollBar.Position :=
+    FRailScroll.VertScrollBar.Position - Steps * Scale96ToForm(41);
 end;
 
 procedure TMainWindow.LayoutNotice(Sender: TObject);
@@ -1544,6 +1655,7 @@ begin
       FSettings.Data.Elements[Changes.Names[I]] := Changes.Items[I].Clone;
     FToolsShown := FSettings.Data.Get('tools_open', True);
     FInspectorShown := FSettings.Data.Get('inspector_open', True);
+    if (Changes.Find('tools_side') <> nil) or (Changes.Find('rail_side') <> nil) then ApplyPanelDocking;
     ApplyDocumentPreferences(Changes);
     ApplyThemePreference;
     if (Changes.Find('system_title_bar') <> nil) and HandleAllocated then RecreateWnd(Self);
@@ -1697,6 +1809,8 @@ begin
     FHomeCards[I].GlyphTone := ToolTone(HomeCards[I], FDark);
   FToolsSplit.Color := FTheme.Border;
   FInspectorSplit.Color := FTheme.Border;
+  FRailScroll.Color := FTheme.Surface;
+  SetNativeTheme(FRailScroll, FDark);
   FBookmarkTree.UseTheme(FTheme);
   FTabs.UseTheme(FTheme);
   FViewer.UseTheme(FTheme.Workspace, clWhite, FTheme.Border, FTheme.Text, FTheme.Accent);
@@ -5053,10 +5167,11 @@ begin
     Result.Add('active', ActiveInfo);
   end;
   Result.Add('tools', TJSONObject.Create(['open', FToolsShown, 'width', FTools.Width,
-    'mode', ModeLabels[FToolMode]]));
+    'mode', ModeLabels[FToolMode], 'edge', IfThen(FTools.Align = alLeft, 'left', 'right')]));
   Result.Add('inspector', TJSONObject.Create(['open', FInspectorShown, 'width', FInspector.Width,
     'panel', FInspectorTitle.Caption, 'comment_threads', FCommentList.ThreadCount,
     'visible_comments', FCommentList.VisibleCount]));
+  Result.Add('rail_side', IfThen(FInspectorRail.Align = alLeft, 'left', 'right'));
   Result.Add('window', TJSONObject.Create(['width', ClientWidth, 'height', ClientHeight,
     'maximized', WindowState = wsMaximized, 'fullscreen', FFull,
     'pixels_per_point', PixelsPerInch / 96]));
@@ -5537,11 +5652,27 @@ var
   Panel: TPanel;
   Target: TWinControl;
   RequestedName, Value: string;
-  I, W, H: Integer;
+  I, W, H, ToolsSide, RailSide: Integer;
   NeedsSave, EnabledValue: Boolean;
   NewLayout: TViewLayout;
   Zoom: Double;
   SettingValue: TJSONData;
+
+  function DockSide(const Key: string; Current: Integer): Integer;
+  var
+    Side: TJSONData;
+  begin
+    Side := Params.Find(Key);
+    if Side = nil then Exit(Current);
+    if Side.JSONType = jtString then
+      case Side.AsString of
+        'left': Exit(0);
+        'right': Exit(1);
+        'toggle': if Key = 'rail_side' then Exit(1 - Current);
+      end;
+    raise EPdf.Create(Key + ' must be left or right');
+  end;
+
 begin
   if Method = 'ui.state' then Exit(ControlState);
   if Method = 'ui.inspect' then Exit(TJSONObject.Create(['widgets', ControlInspect(Params)]));
@@ -5571,10 +5702,13 @@ begin
   end;
   if Method = 'ui.type' then
   begin
+    SettingValue := Params.Find('text');
+    if (SettingValue = nil) or (SettingValue.JSONType <> jtString) then
+      raise EPdf.Create('The text argument must be a string');
     Target := ControlForm.ActiveControl;
     if not (Target is TCustomEdit) or TCustomEdit(Target).ReadOnly then
       raise EPdf.Create('Focus an editable text field first');
-    Value := Params.Get('text', '');
+    Value := SettingValue.AsString;
     TCustomEdit(Target).SelText := Value;
     Exit(TJSONObject.Create(['typed', Length(UTF8Decode(Value))]));
   end;
@@ -5637,23 +5771,51 @@ begin
   if Method = 'ui.panel' then
   begin
     RequestedName := Params.Get('panel', '');
+    ToolsSide := Ord(FTools.Align = alRight);
+    RailSide := DockSide('rail_side', Ord(FInspectorRail.Align = alRight));
     case RequestedName of
-      'tools': begin Panel := FTools; EnabledValue := FToolsShown; end;
-      'side', 'inspector': begin Panel := FInspector; EnabledValue := FInspectorShown; end;
+      'tools':
+        begin
+          Panel := FTools;
+          EnabledValue := FToolsShown;
+          ToolsSide := DockSide('edge', ToolsSide);
+        end;
+      'side', 'inspector':
+        begin
+          Panel := FInspector;
+          EnabledValue := FInspectorShown;
+          RailSide := DockSide('edge', RailSide);
+        end;
+      '':
+        begin
+          if (Params.Find('rail_side') = nil) or (Params.Count <> 1) then
+            raise EPdf.Create('Choose tools, side or the navigation rail');
+          Panel := nil;
+          EnabledValue := False;
+        end;
       else raise EPdf.Create('Panel must be tools or side');
     end;
-    W := Params.Get('width', Panel.Width);
-    EnabledValue := Params.Get('open', EnabledValue);
-    Panel.Width := EnsureRange(W, Panel.Constraints.MinWidth, Panel.Constraints.MaxWidth);
-    if Panel = FTools then
+    if Panel <> nil then
     begin
-      FToolsShown := EnabledValue;
-      if Params.Find('width') <> nil then FPreferredTools := ScaleFormTo96(Panel.Width);
-    end
-    else
+      W := Params.Get('width', Panel.Width);
+      EnabledValue := Params.Get('open', EnabledValue);
+      Panel.Width := EnsureRange(W, Panel.Constraints.MinWidth, Panel.Constraints.MaxWidth);
+      if Panel = FTools then
+      begin
+        FToolsShown := EnabledValue;
+        if Params.Find('width') <> nil then FPreferredTools := ScaleFormTo96(Panel.Width);
+      end
+      else
+      begin
+        FInspectorShown := EnabledValue;
+        if Params.Find('width') <> nil then FPreferredInspector := ScaleFormTo96(Panel.Width);
+      end;
+    end;
+    if (ToolsSide <> Ord(FTools.Align = alRight)) or (RailSide <> Ord(FInspectorRail.Align = alRight)) then
     begin
-      FInspectorShown := EnabledValue;
-      if Params.Find('width') <> nil then FPreferredInspector := ScaleFormTo96(Panel.Width);
+      FSettings.Data.Integers['tools_side'] := ToolsSide;
+      FSettings.Data.Integers['rail_side'] := RailSide;
+      ApplyPanelDocking;
     end;
     ChangeVisibility;
     UpdateCommands;
@@ -5665,6 +5827,8 @@ begin
     FInspectorShown := True;
     FPreferredTools := FirstToolsWidth;
     FPreferredInspector := FirstInspectorWidth;
+    FSettings.Data.Integers['tools_side'] := 0;
+    ApplyPanelDocking;
     ChangeVisibility;
     UpdateCommands;
     Exit(ControlState);

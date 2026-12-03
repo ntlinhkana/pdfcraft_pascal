@@ -37,7 +37,8 @@ uses pccommands, sha1;
 function DefaultDesktopPreferences: TJSONObject;
 begin
   Result := TJSONObject.Create(['theme', 'system', 'layout', 0, 'scroll_speed', 1,
-    'tools_open', True, 'inspector_open', True, 'reopen_last_session', False,
+    'tools_open', True, 'inspector_open', True, 'tools_side', 0, 'rail_side', 1,
+    'reopen_last_session', False,
     'restore_last_view', True, 'reload_changed_files', True, 'show_secured_notice', True,
     'recent_limit', DefaultRecentFiles, 'comment_author', '', 'fill_lock_on_save', False,
     'fill_date_format', 'm/d/yyyy', 'fill_date_language', 'auto', 'highlight_fields', False,

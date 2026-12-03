@@ -256,7 +256,7 @@ var
     Before, Degrees, Key, Pair, Value, S: string;
   Compact, Report, Fonts, InPlace: Boolean;
   Obj, Metadata: TJSONObject;
-  Data: TJSONData;
+  Data, Argument: TJSONData;
   Arr, Texts: TJSONArray;
   I, P, Port: Integer;
 begin
@@ -332,7 +332,14 @@ begin
           if P < 2 then raise EPdf.Create('Control arguments use key=value syntax');
           Key := Copy(Positional[I], 1, P - 1);
           if Obj.Find(Key) <> nil then raise EPdf.Create('Repeated control argument ' + Key);
-          Obj.Add(Key, TextArg(Copy(Positional[I], P + 1, MaxInt)));
+          Value := Copy(Positional[I], P + 1, MaxInt);
+          Argument := TextArg(Value);
+          if (Action = 'ui.type') and (Key = 'text') and (Argument.JSONType <> jtString) then
+          begin
+            Argument.Free;
+            Argument := TJSONString.Create(Value);
+          end;
+          Obj.Add(Key, Argument);
         end;
         Data := CallControl(Port, Root, Action, Obj);
         if Output <> '' then

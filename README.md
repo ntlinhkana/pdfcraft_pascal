@@ -20,6 +20,8 @@ Open the desktop command palette with `Ctrl+K`. Use `F4` for the Tools panel, `S
 
 Use the caption gear or **File → Preferences** to search and change the theme, opening and page display settings, scroll speed, form highlights, comment author and Fill & Sign defaults. **OK** saves the settings. **Cancel** discards changes made in the dialog.
 
+Under **General & Interface**, set **Tools panel side** and **Navigation rail side** independently. The inspector follows the navigation rail. Scroll over the rail to reach its lower controls in a short window.
+
 Use **View → Scroll speed** to choose Slow, Normal, or Fast for the mouse wheel and arrow keys. By default, wheel animation follows the Windows animation setting and the display refresh rate.
 
 Use the gear at the bottom of **Quick tools** to open **Edit Toolbar**. Search for a command and drag it onto the toolbar or select **Pin tool**. Drag pinned commands to reorder them or drop them back in the list to remove them. The move buttons and **Remove tool** work from the keyboard. **Restore Defaults** clears your pins.

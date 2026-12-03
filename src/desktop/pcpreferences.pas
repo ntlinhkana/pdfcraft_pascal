@@ -16,7 +16,7 @@ uses Classes, SysUtils, Math, Graphics, Controls, StdCtrls, ExtCtrls, Windows,
 
 type
   TSection = (psGeneral, psAppearance, psDocuments, psComment, psFillSign);
-  TPreference = (prSystemTitleBar, prScrollAnimation, prReopen, prRestoreView, prReload,
+  TPreference = (prSystemTitleBar, prToolsSide, prRailSide, prScrollAnimation, prReopen, prRestoreView, prReload,
     prSecuredNotice, prRecentFiles, prTheme, prHighlightFields, prLayout, prPageGaps,
     prDefaultZoom, prCustomZoom, prAlwaysDefaultView, prScrollSpeed, prTools, prInspector,
     prCommentAuthor, prLockFillSign, prDatePattern, prDateLanguage);
@@ -28,6 +28,7 @@ type
   end;
 
 const
+  SettingRowHeight = 40;
   SectionNames: array[TSection] of string = ('General & Interface', 'Appearance',
     'Documents and view', 'Comment', 'Fill & Sign');
   Specs: array[TPreference] of record
@@ -37,6 +38,10 @@ const
   end = (
     (Section:psGeneral; Kind:pkCheck; Key:'system_title_bar';
       Caption:'Use the Windows title bar'; Detail:''),
+    (Section:psGeneral; Kind:pkChoice; Key:'tools_side';
+      Caption:'Tools panel side'; Detail:''),
+    (Section:psGeneral; Kind:pkChoice; Key:'rail_side';
+      Caption:'Navigation rail side'; Detail:''),
     (Section:psGeneral; Kind:pkChoice; Key:'scroll_animation';
       Caption:'Animation effects'; Detail:''),
     (Section:psGeneral; Kind:pkCheck; Key:'reopen_last_session';
@@ -68,7 +73,7 @@ const
     (Section:psDocuments; Kind:pkCheck; Key:'tools_open';
       Caption:'Show the Tools panel'; Detail:''),
     (Section:psDocuments; Kind:pkCheck; Key:'inspector_open';
-      Caption:'Show the navigation rail'; Detail:''),
+      Caption:'Show the inspector panel'; Detail:''),
     (Section:psComment; Kind:pkText; Key:'comment_author';
       Caption:'Name on new comments'; Detail:''),
     (Section:psFillSign; Kind:pkCheck; Key:'fill_lock_on_save';
@@ -95,6 +100,7 @@ type
     function MakeButton(ParentControl: TWinControl; const LabelText: string;
       X, Y, W: Integer; Style: TChromeButtonStyle; Handler: TNotifyEvent): TChromeButton;
     procedure MakeRow(Preference: TPreference);
+    procedure RevealFocusedSetting(Sender: TObject);
     procedure SetValues(Values: TJSONObject);
     procedure RefreshRows(Sender: TObject);
     procedure UpdateDate(Sender: TObject);
@@ -171,6 +177,7 @@ begin
       if Specs[Preference].Kind = pkEditableChoice then Choice.Style := csDropDown;
       case Preference of
         prTheme: Choice.Items.AddStrings(['System', 'Light', 'Dark']);
+        prToolsSide, prRailSide: Choice.Items.AddStrings(['Left', 'Right']);
         prScrollAnimation: Choice.Items.AddStrings(['Use system setting', 'On', 'Off']);
         prLayout: Choice.Items.AddStrings(['Continuous', 'Single page', 'Two-page view',
           'Two-page view, continuous', 'Two-page view with cover', 'Two-page view with cover, continuous']);
@@ -205,12 +212,18 @@ begin
     Prompt.FocusControl := FRows[Preference].Editor;
   end;
   FRows[Preference].Editor.AccessibleName := StringReplace(LabelText, '&&', '&', [rfReplaceAll]);
+  TWinControl(FRows[Preference].Editor).OnEnter := @RevealFocusedSetting;
   if Specs[Preference].Detail <> '' then
   begin
     Detail := MakeLabel(Row, Specs[Preference].Detail, 7, 38);
     Detail.Font.Color := FTheme.Muted;
     FRows[Preference].Editor.AccessibleDescription := Detail.Caption;
   end;
+end;
+
+procedure TPreferencesForm.RevealFocusedSetting(Sender: TObject);
+begin
+  FBody.ScrollInView(TWinControl(Sender));
 end;
 
 constructor TPreferencesForm.CreatePreferences(AOwner: TForm; const Theme: TChromeTheme;
@@ -350,6 +363,7 @@ begin
   FBody.DisableAlign;
   try
     FBody.VertScrollBar.Position := 0;
+    FBody.VertScrollBar.Increment := Scale96ToForm(SettingRowHeight div 2);
     Y := 0;
     Gap := Scale96ToForm(12);
     W := FBody.Width - Scale96ToForm(18);
@@ -366,7 +380,7 @@ begin
         ShowRow := MatchSection or (Pos(Query, LowerCase(Entry)) > 0);
         FRows[Preference].Container.Visible := ShowRow;
         if not ShowRow then Continue;
-        if Specs[Preference].Detail <> '' then H := Scale96ToForm(62) else H := Scale96ToForm(40);
+        if Specs[Preference].Detail <> '' then H := Scale96ToForm(62) else H := Scale96ToForm(SettingRowHeight);
         FRows[Preference].Container.SetBounds(Gap, RowY, W - 2 * Gap, H);
         Inc(RowY, H);
       end;
@@ -441,7 +455,6 @@ begin
     begin
       FSearch.Clear;
       RefreshRows(nil);
-      FBody.ScrollInView(FRows[Preference].Editor);
       FRows[Preference].Editor.SetFocus;
       if FRows[Preference].Editor is TEdit then TEdit(FRows[Preference].Editor).SelectAll;
       FError.Caption := E.Message;
