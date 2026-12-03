@@ -46,6 +46,14 @@ $compiler = Join-Path $toolBin 'gcc.exe'
 $make = Join-Path $toolBin 'make.exe'
 $patchTool = Join-Path $toolBin 'patch.exe'
 $jbig2Patch = Join-Path $port 'src/native/patches/jbig2-intermediate-regions.patch'
+
+function Test-Jbig2Patch([string] $Direction) {
+    # An unapplied patch is expected to fail the reverse dry run.
+    $ErrorActionPreference = 'Continue'
+    & $patchTool --dry-run $Direction -p1 -i $jbig2Patch 2>$null | Out-Null
+    return $LASTEXITCODE -eq 0
+}
+
 if (!(Test-Path -LiteralPath (Join-Path $mupdf 'Makefile') -PathType Leaf)) {
     & tar.exe -xf $srcArchive -C $work
     if ($LASTEXITCODE -ne 0) { throw "Could not extract $srcArchive" }
@@ -88,10 +96,8 @@ $previousPath = $env:Path
 Push-Location -LiteralPath $mupdf
 try {
     $env:Path = $toolBin + ';' + $previousPath
-    & $patchTool --dry-run -R -p1 -i $jbig2Patch 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        & $patchTool --dry-run -N -p1 -i $jbig2Patch 2>$null | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'The cached MuPDF source does not match the pinned JBIG2 decoder patch.' }
+    if (!(Test-Jbig2Patch '-R')) {
+        if (!(Test-Jbig2Patch '-N')) { throw 'The cached MuPDF source does not match the pinned JBIG2 decoder patch.' }
         & $patchTool -N -p1 -i $jbig2Patch
         if ($LASTEXITCODE -ne 0) { throw 'Could not apply the JBIG2 decoder patch.' }
     }
