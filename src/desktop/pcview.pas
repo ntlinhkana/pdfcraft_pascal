@@ -140,7 +140,7 @@ type
     procedure PaintReadyTiles(var Message: TLMessage); message TileReadyMessage;
     procedure ScrollFrame(var Message: TLMessage); message ScrollFrameMessage;
     function WheelPixels(Delta: Integer; Horizontal: Boolean): Integer;
-    procedure AnimateWheel(X, Y: Integer; Smooth: Boolean);
+    procedure AnimateWheel(X, Y: Integer);
     procedure SetScrollSpeed(Value: TScrollSpeed);
     procedure StopWheelScroll;
     procedure ReadDimensions;
@@ -1981,7 +1981,7 @@ begin
   Remainder^ := Pending mod WHEEL_DELTA;
 end;
 
-procedure TPageView.AnimateWheel(X, Y: Integer; Smooth: Boolean);
+procedure TPageView.AnimateWheel(X, Y: Integer);
 var
   Started: Boolean;
 begin
@@ -1989,7 +1989,7 @@ begin
   Inc(FScrollStatistics.Inputs);
   Inc(FScrollStatistics.DeltaX, X);
   Inc(FScrollStatistics.DeltaY, Y);
-  if not FWheelAnimating and ((FScrollFrequency <= 0) or not Smooth or not ScrollAnimationAllowed) then
+  if not FWheelAnimating and ((FScrollFrequency <= 0) or not ScrollAnimationAllowed) then
   begin
     SetOffset(FOffsetX + X, FOffsetY + Y);
     Exit;
@@ -2063,19 +2063,19 @@ begin
   if ssCtrl in Shift then
     Zoom := FFit * Power(1.15, WheelDelta / 120)
   else if ssShift in Shift then
-    AnimateWheel(WheelPixels(-WheelDelta, True), 0, Abs(WheelDelta) >= WHEEL_DELTA)
+    AnimateWheel(WheelPixels(-WheelDelta, True), 0)
   else if not (FLayout in FlowLayouts) and (FDocH <= ClientHeight) then
   begin
     if WheelDelta < 0 then Page := SpreadEnd(SpreadStart(Page - 1)) + 2
     else if WheelDelta > 0 then Page := SpreadStart(Max(0, SpreadStart(Page - 1) - 1)) + 1;
   end
-  else AnimateWheel(0, WheelPixels(-WheelDelta, False), Abs(WheelDelta) >= WHEEL_DELTA);
+  else AnimateWheel(0, WheelPixels(-WheelDelta, False));
 end;
 
 function TPageView.DoMouseWheelHorz(Shift: TShiftState; WheelDelta: Integer; MousePos: TPoint): Boolean;
 begin
   Result := FSession <> nil;
-  if Result then AnimateWheel(WheelPixels(WheelDelta, True), 0, Abs(WheelDelta) >= WHEEL_DELTA);
+  if Result then AnimateWheel(WheelPixels(WheelDelta, True), 0);
 end;
 
 procedure TPageView.KeyDown(var Key: Word; Shift: TShiftState);
