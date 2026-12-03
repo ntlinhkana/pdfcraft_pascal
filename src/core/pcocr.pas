@@ -110,6 +110,8 @@ constructor TOcrEngine.Create(const Options: TOcrOptions; Cancel: TTessCancel;
   CancelState: Pointer; RenderCancel: THandle);
 var
   Lang, DataPath: UTF8String;
+  Requested: TStringArray;
+  Loaded, Model: PPAnsiChar;
   C: Char;
 begin
   inherited Create;
@@ -123,7 +125,8 @@ begin
     if not (C in ['A'..'Z', 'a'..'z', '0'..'9', '_', '+']) then
       raise EPdf.Create('Invalid OCR language identifier');
   DataPath := AppFolder + 'tessdata\';
-  for Lang in Options.Language.Split(['+']) do
+  Requested := Options.Language.Split(['+']);
+  for Lang in Requested do
     if (Lang = '') or (Lang = 'osd') or not FileExists(DataPath + Lang + '.traineddata') then
       raise EPdf.Create('OCR language is unavailable: ' + Lang);
   LoadTesseract;
@@ -131,6 +134,20 @@ begin
   if FApi = nil then raise EPdf.Create('Could not allocate the OCR engine');
   if TessBaseAPIInit3(FApi, PAnsiChar(DataPath), PAnsiChar(FOptions.Language)) <> 0 then
     raise EPdf.Create('Could not load OCR language ' + FOptions.Language);
+  // Tesseract can initialize successfully after loading only part of a language list.
+  Loaded := TessBaseAPIGetLoadedLanguagesAsVector(FApi);
+  if Loaded = nil then raise EPdf.Create('Could not verify the OCR language models');
+  try
+    for Lang in Requested do
+    begin
+      Model := Loaded;
+      while (Model^ <> nil) and not SameText(Lang, string(Model^)) do Inc(Model);
+      if Model^ = nil then
+        raise EPdf.Create('Could not load OCR model ' + Lang + '.traineddata. Replace it in the app''s tessdata folder.');
+    end;
+  finally
+    TessDeleteTextArray(Loaded);
+  end;
   if FOptions.AutoRotate then
   begin
     FOrientation := TessBaseAPICreate();

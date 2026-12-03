@@ -13,6 +13,7 @@ var
   TessBaseAPICreate: function: Pointer; cdecl;
   TessBaseAPIDelete: procedure(Api: Pointer); cdecl;
   TessBaseAPIInit3: function(Api: Pointer; Path, Language: PAnsiChar): LongInt; cdecl;
+  TessBaseAPIGetLoadedLanguagesAsVector: function(Api: Pointer): PPAnsiChar; cdecl;
   TessBaseAPISetPageSegMode: procedure(Api: Pointer; Mode: LongInt); cdecl;
   TessBaseAPISetImage: procedure(Api, Pixels: Pointer; Width, Height, BytesPerPixel, Stride: LongInt); cdecl;
   TessBaseAPISetSourceResolution: procedure(Api: Pointer; Dpi: LongInt); cdecl;
@@ -27,6 +28,7 @@ var
   TessPageIteratorBoundingBox: function(Iter: Pointer; Level: LongInt; L, T, R, B: PLongInt): LongInt; cdecl;
   TessPageIteratorIsAtBeginningOf: function(Iter: Pointer; Level: LongInt): LongInt; cdecl;
   TessDeleteText: procedure(Value: PAnsiChar); cdecl;
+  TessDeleteTextArray: procedure(Value: PPAnsiChar); cdecl;
   TessMonitorCreate: function: Pointer; cdecl;
   TessMonitorDelete: procedure(Monitor: Pointer); cdecl;
   TessMonitorSetDeadlineMSecs: procedure(Monitor: Pointer; Milliseconds: LongInt); cdecl;
@@ -57,6 +59,7 @@ begin
       Bind(TessBaseAPICreate, 'TessBaseAPICreate');
       Bind(TessBaseAPIDelete, 'TessBaseAPIDelete');
       Bind(TessBaseAPIInit3, 'TessBaseAPIInit3');
+      Bind(TessBaseAPIGetLoadedLanguagesAsVector, 'TessBaseAPIGetLoadedLanguagesAsVector');
       Bind(TessBaseAPISetPageSegMode, 'TessBaseAPISetPageSegMode');
       Bind(TessBaseAPISetImage, 'TessBaseAPISetImage');
       Bind(TessBaseAPISetSourceResolution, 'TessBaseAPISetSourceResolution');
@@ -71,6 +74,7 @@ begin
       Bind(TessPageIteratorBoundingBox, 'TessPageIteratorBoundingBox');
       Bind(TessPageIteratorIsAtBeginningOf, 'TessPageIteratorIsAtBeginningOf');
       Bind(TessDeleteText, 'TessDeleteText');
+      Bind(TessDeleteTextArray, 'TessDeleteTextArray');
       Bind(TessMonitorCreate, 'TessMonitorCreate');
       Bind(TessMonitorDelete, 'TessMonitorDelete');
       Bind(TessMonitorSetDeadlineMSecs, 'TessMonitorSetDeadlineMSecs');
