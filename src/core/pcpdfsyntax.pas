@@ -37,7 +37,8 @@ type
   public
     constructor Create(const Data: RawByteString);
     function Next(out Op: TPdfOperation): Boolean;
-    function TextShowOperand(const Token: TPdfToken; out BeforeText, AfterText: Double): RawByteString;
+    function TextShowOperand(const Token: TPdfToken; out BeforeText, AfterText: Double;
+      out SingleString: Boolean): RawByteString;
     procedure SkipInlineImage(Q: TQPdf; Page: TQObj; var Op: TPdfOperation);
     procedure SkipObjectStream(const Op: TPdfOperation);
   end;
@@ -276,13 +277,15 @@ begin
   Result := False;
 end;
 
-function TPdfProgramReader.TextShowOperand(const Token: TPdfToken; out BeforeText, AfterText: Double): RawByteString;
+function TPdfProgramReader.TextShowOperand(const Token: TPdfToken; out BeforeText, AfterText: Double;
+  out SingleString: Boolean): RawByteString;
 var
   SavedAt, First, After: SizeInt;
   Item: TPdfToken;
 begin
   BeforeText := 0;
   AfterText := 0;
+  SingleString := FData[Token.First] in ['(', '<'];
   if FData[Token.First] = '[' then
   begin
     SavedAt := FAt;
@@ -301,6 +304,7 @@ begin
         end
         else if FData[Item.First] in ['(', '<'] then
         begin
+          SingleString := First = 0;
           if First = 0 then First := Item.First;
           After := Item.After;
           AfterText := 0;

@@ -39,7 +39,6 @@ type
     Font: TQObj;
     FontName: RawByteString;
     Size, Scale, Leading, LetterSpace, WordSpace, Rise: Double;
-    FillGray, StrokeGray: Double;
     Mode: Integer;
     Clipped: Boolean;
   end;
@@ -52,7 +51,8 @@ type
     First, After: SizeInt;
     Advance, PaintedAdvance, FromLine: Double;
     Prefix: RawByteString;
-    JoinsPrevious, InterveningOps: Boolean;
+    JoinsPrevious, InterveningOps, SeparateRuns: Boolean;
+    StyledRunEnd: Integer;
   end;
   TTextShows = array of TTextShow;
 
@@ -99,14 +99,15 @@ var
   Op: TPdfOperation;
   State, Saved: TTextState;
   Stack: array of TTextState;
+  Marked: array of Boolean;
   Matrix, Line, PaintMatrix: TPdfAffine;
   Resources, Fonts, Graphics: TQObj;
   Prefix, Operand: RawByteString;
-  At, Used, Capacity, Serial, LastSerial: Integer;
+  At, Used, Capacity, Serial, LastSerial, StyleVersion, LastStyle: Integer;
   Metrics: TPdfTextMetrics;
   Content: UTF8String;
   Horizon, Followed, Advance, BeforeText, AfterText: Double;
-  InText, PlainShow, PreviousPlain, ContinuesPlain: Boolean;
+  InText, PlainShow, PreviousPlain, ContinuesPlain, SingleString: Boolean;
 
   procedure MoveLine(X, Y: Double);
   begin
@@ -115,12 +116,22 @@ var
     Followed := 0;
   end;
 
+  function NumericArgs(Count: Integer): Boolean;
+  var
+    Arg: TPdfToken;
+  begin
+    if Length(Op.Args) <> Count then Exit(False);
+    for Arg in Op.Args do if Arg.Kind <> ptNumber then Exit(False);
+    Result := True;
+  end;
+
 begin
   Result := nil;
   State := Default(TTextState);
   State.Ctm := Translation(0, 0);
   State.Scale := 1;
   Stack := nil;
+  Marked := nil;
   InText := False;
   PreviousPlain := False;
   Followed := 0;
@@ -130,6 +141,8 @@ begin
   Used := 0;
   Serial := 0;
   LastSerial := 0;
+  StyleVersion := 0;
+  LastStyle := 0;
   Resources := Q.InheritedKey(Page, '/Resources');
   Fonts := Q.Key(Resources, '/Font');
   Graphics := Q.Key(Resources, '/ExtGState');
@@ -180,26 +193,34 @@ begin
             InText := False;
             PreviousPlain := ContinuesPlain;
           end;
-        'g', 'G':
-          if (Length(Op.Args) = 1) and (Op.Args[0].Kind = ptNumber) then
+        'g', 'G', 'rg', 'RG', 'k', 'K':
+          if (((Op.Name = 'g') or (Op.Name = 'G')) and NumericArgs(1)) or
+            (((Op.Name = 'rg') or (Op.Name = 'RG')) and NumericArgs(3)) or
+            (((Op.Name = 'k') or (Op.Name = 'K')) and NumericArgs(4)) then
           begin
-            if Op.Name = 'g' then
-            begin
-              PreviousPlain := ContinuesPlain and (State.FillGray = Op.Args[0].Number);
-              State.FillGray := Op.Args[0].Number;
-            end
-            else begin
-              PreviousPlain := ContinuesPlain and (State.StrokeGray = Op.Args[0].Number);
-              State.StrokeGray := Op.Args[0].Number;
-            end;
+            Inc(StyleVersion);
+            PreviousPlain := ContinuesPlain;
           end;
-        'cs', 'sc', 'scn', 'rg', 'k': State.FillGray := -1;
-        'CS', 'SC', 'SCN', 'RG', 'K': State.StrokeGray := -1;
+        'BMC', 'BDC':
+          begin
+            if Length(Marked) >= 128 then raise EPdf.Create('Page marked content is nested too deeply');
+            SetLength(Marked, Length(Marked) + 1);
+            Marked[High(Marked)] := (Op.Name = 'BMC') and (Length(Op.Args) = 1) and
+              (Op.Args[0].Kind = ptName) and (Op.Args[0].Value = '/Span');
+            PreviousPlain := ContinuesPlain and Marked[High(Marked)];
+            Inc(StyleVersion);
+          end;
+        'EMC': if Length(Marked) > 0 then
+          begin
+            PreviousPlain := ContinuesPlain and Marked[High(Marked)];
+            SetLength(Marked, Length(Marked) - 1);
+            Inc(StyleVersion);
+          end;
         'Tf':
           if (Length(Op.Args) = 2) and (Op.Args[0].Kind = ptName) and (Op.Args[1].Kind = ptNumber) then
           begin
-            PreviousPlain := ContinuesPlain and (Op.Args[0].Value = State.FontName) and
-              (Op.Args[1].Number = State.Size);
+            if (Op.Args[0].Value <> State.FontName) or (Op.Args[1].Number <> State.Size) then Inc(StyleVersion);
+            PreviousPlain := ContinuesPlain;
             State.FontName := Op.Args[0].Value;
             State.Font := Q.Key(Fonts, Op.Args[0].Value);
             State.Size := Op.Args[1].Number;
@@ -268,7 +289,7 @@ begin
               Prefix := Prefix + 'T* ';
             end;
             try
-              Operand := Reader.TextShowOperand(Op.Args[At], BeforeText, AfterText);
+              Operand := Reader.TextShowOperand(Op.Args[At], BeforeText, AfterText, SingleString);
               Content := ConvertPdfFontText(Q.Handle, State.Font, Operand, False, Metrics);
             except
               on E: EPdf do
@@ -283,16 +304,21 @@ begin
             AfterText := AfterText * State.Size * State.Scale / 1000;
             PaintMatrix := Compose(Matrix, Translation(BeforeText, 0));
             if BeforeText <> 0 then Prefix := Prefix + AdvanceOnly(BeforeText, State) + ' ';
-            PlainShow := (Op.Name = 'Tj') and (Length(Op.Args) = 1) and
-              (ProgramData[Op.Args[0].First] in ['(', '<']) and (Advance > 0) and
+            PlainShow := ((Op.Name = 'Tj') or (Op.Name = 'TJ')) and (Length(Op.Args) = 1) and
+              SingleString and (Advance > 0) and
               not State.Clipped and (State.Mode in [0..2]);
             // A numeric-only TJ can print a word gap without a space glyph.
             if IncludeHidden and (Op.Name = 'TJ') and (Content = '') and (Metrics.Glyphs = 0) and
-              (Advance >= State.Size * State.Scale * 0.25) and (Advance <= State.Size * State.Scale) and
               not State.Clipped and (State.Mode in [0..2]) then
             begin
-              PlainShow := True;
-              Content := ' ';
+              PreviousPlain := ContinuesPlain;
+              if (Used > 0) and (Advance >= State.Size * State.Scale * 0.25) and
+                (Advance <= State.Size * State.Scale) and
+                SameValue(Result[Used - 1].Advance, Result[Used - 1].PaintedAdvance, 0.0001) then
+              begin
+                PlainShow := True;
+                Content := ' ';
+              end;
             end;
             if (Content <> '') and ((Trim(Content) <> '') or (IncludeHidden and PlainShow)) and
               (IncludeHidden or (State.Mode in [0..2])) then
@@ -314,9 +340,12 @@ begin
               Result[Used].FromLine := Followed + BeforeText;
               Result[Used].Prefix := Prefix;
               Result[Used].JoinsPrevious := ContinuesPlain and PlainShow and (Used > 0) and
-                SamePlacement(Matrix, Compose(Result[Used - 1].Matrix, Translation(Result[Used - 1].Advance, 0)));
+                SamePlacement(PaintMatrix, Compose(Result[Used - 1].Matrix, Translation(Result[Used - 1].PaintedAdvance, 0)));
               Result[Used].InterveningOps := Result[Used].JoinsPrevious and (Serial <> LastSerial + 1);
+              Result[Used].SeparateRuns := Result[Used].JoinsPrevious and ((StyleVersion <> LastStyle) or
+                (BeforeText <> 0) or (AfterText <> 0) or (Result[Used - 1].Advance <> Result[Used - 1].PaintedAdvance));
               LastSerial := Serial;
+              LastStyle := StyleVersion;
               PreviousPlain := PlainShow;
               Inc(Used);
             end;
@@ -380,7 +409,7 @@ type
   EMissingReplacementGlyph = class(EPdf);
 
 function BuildTextRewrite(Q: TQPdf; const Show: TTextShow; const Crop: TPdfRect;
-  const Value: string; out WrittenRows: TStringArray): RawByteString;
+  const Value: string; out WrittenRows: TStringArray; SingleLineWidth: PDouble = nil): RawByteString;
 var
   Style: TTextState;
   Bounds: TPdfRect;
@@ -475,6 +504,11 @@ begin
       Encoded := Encode(Text, Width);
       Bounds := TextBounds(Style, Show.Matrix, Width);
       NeedWrap := (Text <> '') and not Fits(Bounds);
+    end;
+    if SingleLineWidth <> nil then
+    begin
+      if NeedWrap then raise EPdf.Create('The replacement needs more than one line across styled text');
+      SingleLineWidth^ := Width;
     end;
     if not NeedWrap then
     begin
@@ -645,10 +679,11 @@ begin
   end;
 end;
 
-function FindShowMatches(const Shows: TTextShows; const Crop: TPdfRect;
+function FindShowMatches(var Shows: TTextShows; const Crop: TPdfRect;
   const Needle: TPCMSearchIndex; MatchCase, WholeWords: Boolean): TShowMatches;
 var
   First, Last, Bytes, J: Integer;
+  ContainsStyleChange: Boolean;
 
   function InsideCrop(const R: TPdfRect): Boolean;
   begin
@@ -706,14 +741,19 @@ begin
   begin
     Last := First;
     Bytes := Length(Shows[First].Content);
+    ContainsStyleChange := False;
     if InsideCrop(Shows[First].Bounds) then
       for J := First + 1 to High(Shows) do
       begin
         if not Shows[J].JoinsPrevious or not InsideCrop(Shows[J].Bounds) or
           (Bytes + Length(Shows[J].Content) > 65536) then Break;
         Inc(Bytes, Length(Shows[J].Content));
+        ContainsStyleChange := ContainsStyleChange or Shows[J].SeparateRuns;
         Last := J;
       end;
+    for J := First to Last do
+      if ContainsStyleChange then Shows[J].StyledRunEnd := Last
+      else Shows[J].StyledRunEnd := J;
     IndexRun;
     First := Last + 1;
   end;
@@ -858,7 +898,7 @@ var
     Data, Draft, Rewritten: RawByteString;
     Crop: TPdfRect;
     First, After, J, K, N, StartShow: Integer;
-    Replay: Boolean;
+    Replay, Styled: Boolean;
 
     procedure AssignHit(const Hit: TTextMatch);
     var
@@ -891,7 +931,7 @@ var
           if Range.Assigned then
           begin
             Inc(N);
-            LastShow := Max(LastShow, Range.LastShow);
+            LastShow := Max(LastShow, Max(Range.LastShow, Shows[I].StyledRunEnd));
           end;
         Inc(I);
       end;
@@ -912,6 +952,7 @@ var
       end;
       Show := Shows[NextShow];
       Replay := False;
+      Styled := (N > 0) and (Shows[NextShow].StyledRunEnd > NextShow);
       if LastShow > NextShow then
       begin
         // Rewrite the shows used by the assigned hits. Preserve the advance
@@ -922,11 +963,93 @@ var
         begin
           Show.Advance := Show.Advance + Shows[I].Advance;
           Replay := Replay or Shows[I].InterveningOps;
+          Styled := Styled or Shows[I].SeparateRuns;
         end;
         Show.Bounds := TextBounds(Show.FontState, Show.Matrix, Show.Advance);
         if Replay then Show.Advance := Shows[NextShow].Advance;
       end;
       NextShow := LastShow + 1;
+    end;
+
+    function RewriteRuns(FirstShow, StopShow: Integer): RawByteString;
+    var
+      Output, Part: TMemoryStream;
+      Piece: TTextShow;
+      Range: TReplacementRange;
+      Text, PieceDraft: RawByteString;
+      IgnoreRows: TStringArray;
+      StartByte, StopByte, Cursor, RangeIndex, I, Last: Integer;
+      Shift, Width: Double;
+    begin
+      // Each untouched fragment keeps its original font, colour and marked-
+      // content scope. Only the run where a match begins paints its replacement.
+      Output := TMemoryStream.Create;
+      Part := nil;
+      try
+        Part := TMemoryStream.Create;
+        StartByte := 1;
+        RangeIndex := 0;
+        Shift := 0;
+        for I := FirstShow to StopShow - 1 do
+        begin
+          Piece := Shows[I];
+          if I > FirstShow then
+          begin
+            Last := Shows[I - 1].After;
+            if Piece.First > Last then Output.WriteBuffer(Data[Last], Piece.First - Last);
+          end;
+          StopByte := StartByte + Length(Piece.Content);
+          Cursor := StartByte;
+          Part.Size := 0;
+          while RangeIndex < Length(Spans) do
+          begin
+            Range := Spans[RangeIndex];
+            if Range.First >= StopByte then Break;
+            if Range.First >= StartByte then
+            begin
+              if Range.First < Cursor then raise EPdf.Create('The matches share a single glyph');
+              if Range.First > Cursor then Part.WriteBuffer(Piece.Content[Cursor - StartByte + 1], Range.First - Cursor);
+              if Options.Replacement <> '' then Part.WriteBuffer(Options.Replacement[1], Length(Options.Replacement));
+            end;
+            Cursor := Min(Range.After, StopByte);
+            if Range.After > StopByte then Break;
+            Inc(RangeIndex);
+          end;
+          if Cursor < StopByte then Part.WriteBuffer(Piece.Content[Cursor - StartByte + 1], StopByte - Cursor);
+          SetString(Text, PAnsiChar(Part.Memory), Part.Size);
+          if Text = Piece.Content then
+          begin
+            // Move the surviving source bytes without recoding their glyphs.
+            Width := Piece.PaintedAdvance;
+            PieceDraft := Copy(Data, Piece.First, Piece.After - Piece.First);
+            if Shift <> 0 then
+              PieceDraft := AdvanceOnly(Shift, Piece.FontState) + ' ' + PieceDraft + ' ' +
+                AdvanceOnly(-Shift, Piece.FontState);
+          end
+          else if Text = '' then
+          begin
+            Width := 0;
+            PieceDraft := Piece.Prefix + AdvanceOnly(Piece.Advance, Piece.FontState);
+          end
+          else begin
+            if Shift <> 0 then
+            begin
+              Piece.Prefix := Piece.Prefix + AdvanceOnly(Shift, Piece.FontState) + ' ';
+              Piece.Matrix := Compose(Piece.Matrix, Translation(Shift, 0));
+              Piece.FromLine := Piece.FromLine + Shift;
+              Piece.Advance := Piece.Advance - Shift;
+            end;
+            PieceDraft := BuildTextRewrite(Q, Piece, Crop, Text, IgnoreRows, @Width);
+          end;
+          Output.WriteBuffer(PieceDraft[1], Length(PieceDraft));
+          Shift := Shift + Width - Shows[I].PaintedAdvance;
+          StartByte := StopByte;
+        end;
+        SetString(Result, PAnsiChar(Output.Memory), Output.Size);
+      finally
+        Part.Free;
+        Output.Free;
+      end;
     end;
 
   begin
@@ -991,7 +1114,13 @@ var
             Inc(Report.Replaced, N);
             Continue;
           end;
-          Draft := BuildTextRewrite(Q, Show, Crop, Rewritten, Written);
+          if Styled then
+          begin
+            Draft := RewriteRuns(StartShow, J);
+            if Trim(Rewritten) = '' then Written := nil
+            else Written := TStringArray.Create(Trim(Rewritten));
+          end
+          else Draft := BuildTextRewrite(Q, Show, Crop, Rewritten, Written);
         except
           on E: EMissingReplacementGlyph do
           begin
@@ -1009,7 +1138,7 @@ var
         Buffer.WriteBuffer(Draft[1], Length(Draft));
         // Retain the original line matrix, text settings and cursor at each
         // repositioning operation. A later relative Td or T* depends on them.
-        if Replay then
+        if Replay and not Styled then
           for K := StartShow + 1 to J - 1 do
           begin
             After := Shows[K - 1].After;
