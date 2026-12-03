@@ -5,7 +5,7 @@ unit pcdialogs;
 interface
 
 uses Classes, SysUtils, Types, Controls, Graphics, Forms, StdCtrls, ExtCtrls,
-  ComCtrls, fpjson, pcbase, pcchrome, pcdocument;
+  ComCtrls, fpjson, pcbase, pcchrome, pcdocument, pcsession;
 
 type
   TPaletteItem = record
@@ -36,6 +36,7 @@ function EditPdfTextDialog(Owner: TForm; const Theme: TChromeTheme; const Proble
 function PasswordDialog(Owner: TForm; const Title: string; out Password: string): Boolean;
 function ChooseSavePath(Owner: TForm; const Suggested, Filter, Extension, StartFolder: string;
   const Theme: TChromeTheme; out Target: string): Boolean;
+function WaitForPdfValidation(Owner: TForm; const Theme: TChromeTheme; Poll: TValidationPoll): Boolean;
 function RecoverChangesDialog(Owner: TForm; const DocumentTitle: string): Boolean;
 function ConfirmPdfAction(Owner: TForm; const Title, Detail, MainLabel, SecondLabel: string;
   IncludeCancel: Boolean; const Theme: TChromeTheme): Integer;
@@ -96,6 +97,19 @@ type
       const Theme: TChromeTheme);
   end;
 
+  TSaveValidationForm = class(TForm)
+  private
+    FPoll: TValidationPoll;
+    FTimer: TTimer;
+    FError: string;
+    procedure Check(Sender: TObject);
+    procedure CancelSave(Sender: TObject);
+  protected
+    procedure KeyDown(var Key: Word; Shift: TShiftState); override;
+  public
+    constructor CreateValidation(AOwner: TForm; const Theme: TChromeTheme; Poll: TValidationPoll);
+  end;
+
   TPaletteForm = class(TForm)
   private
     FItems: TPaletteItems;
@@ -126,6 +140,87 @@ type
 
 function DocumentsFolder(Owner: HWND; Kind: Integer; Token: THandle; Flags: DWORD; Path: PWideChar): HResult;
   stdcall; external 'shell32.dll' name 'SHGetFolderPathW';
+
+constructor TSaveValidationForm.CreateValidation(AOwner: TForm; const Theme: TChromeTheme;
+  Poll: TValidationPoll);
+var
+  Notice: TLabel;
+  CancelButton: TChromeButton;
+begin
+  inherited CreateNew(AOwner);
+  FPoll := Poll;
+  Caption := 'Saving PDF';
+  Position := poOwnerFormCenter;
+  BorderStyle := bsDialog;
+  ClientWidth := 390;
+  ClientHeight := 106;
+  KeyPreview := True;
+  Color := Theme.Surface;
+  Font.Assign(AOwner.Font);
+  Font.Color := Theme.Text;
+  Notice := TLabel.Create(Self);
+  Notice.Parent := Self;
+  Notice.SetBounds(16, 18, 358, 30);
+  Notice.Caption := 'Checking the PDF before replacing the file…';
+  CancelButton := TChromeButton.Create(Self);
+  CancelButton.Parent := Self;
+  CancelButton.UseTheme(Theme);
+  CancelButton.SetBounds(261, 56, 113, 32);
+  CancelButton.Caption := 'Cancel save';
+  CancelButton.AccessibleName := CancelButton.Caption;
+  CancelButton.Style := cbOutline;
+  CancelButton.OnClick := @CancelSave;
+  ActiveControl := CancelButton;
+  FTimer := TTimer.Create(Self);
+  FTimer.Interval := 25;
+  FTimer.OnTimer := @Check;
+  FTimer.Enabled := True;
+end;
+
+procedure TSaveValidationForm.Check(Sender: TObject);
+begin
+  try
+    if not FPoll() then Exit;
+    FTimer.Enabled := False;
+    ModalResult := mrOk;
+  except
+    on E: Exception do
+    begin
+      FTimer.Enabled := False;
+      FError := E.Message;
+      ModalResult := mrAbort;
+    end;
+  end;
+end;
+
+procedure TSaveValidationForm.CancelSave(Sender: TObject);
+begin
+  FTimer.Enabled := False;
+  ModalResult := mrCancel;
+end;
+
+procedure TSaveValidationForm.KeyDown(var Key: Word; Shift: TShiftState);
+begin
+  if Key <> VK_ESCAPE then inherited KeyDown(Key, Shift)
+  else
+  begin
+    Key := 0;
+    CancelSave(Self);
+  end;
+end;
+
+function WaitForPdfValidation(Owner: TForm; const Theme: TChromeTheme; Poll: TValidationPoll): Boolean;
+var
+  Dialog: TSaveValidationForm;
+begin
+  Dialog := TSaveValidationForm.CreateValidation(Owner, Theme, Poll);
+  try
+    Result := Dialog.ShowModal = mrOk;
+    if Dialog.FError <> '' then raise EPdf.Create(Dialog.FError);
+  finally
+    Dialog.Free;
+  end;
+end;
 
 constructor TSavePathForm.CreateSave(AOwner: TForm; const Suggested, Filter, Extension, StartFolder: string;
   const Theme: TChromeTheme);

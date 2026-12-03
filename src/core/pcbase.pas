@@ -52,6 +52,8 @@ function SamePath(const A, B: string): Boolean;
 procedure SplitOpenPath(const Source: string; out Path, Fragment: string);
 function DecodeOpenFragment(const Value: string): string;
 function RenameTarget(const Original, NewName: string): string;
+function OpenRegularFileRead(const Name: string; Limit: Int64; Restricted: Boolean;
+  out Size: DWORD): THandle;
 function ReadBytes(const Name: string; Limit: Int64 = MaxPdfBytes;
   Restricted: Boolean = False): TBytes;
 procedure WriteAtomic(const Name: string; const Data: TBytes; Overwrite: Boolean = True;
@@ -247,36 +249,49 @@ begin
   if Length(UTF8Decode(Result)) >= 32767 then raise EPdf.Create('The new file path is too long');
 end;
 
-function ReadBytes(const Name: string; Limit: Int64; Restricted: Boolean): TBytes;
+function OpenRegularFileRead(const Name: string; Limit: Int64; Restricted: Boolean;
+  out Size: DWORD): THandle;
 var
-  Handle: THandle;
   Info: TByHandleFileInformation;
-  Size: Int64;
-  Offset, Received: DWORD;
+  LengthOnDisk: Int64;
   Flags: DWORD;
 begin
-  Result := nil;
   Flags := FILE_FLAG_SEQUENTIAL_SCAN;
   if Restricted then Flags := Flags or OpenReparsePoint;
-  Handle := CreateFileW(PWideChar(UTF8Decode(Name)), GENERIC_READ, FILE_SHARE_READ,
+  Result := CreateFileW(PWideChar(UTF8Decode(Name)), GENERIC_READ, FILE_SHARE_READ,
     nil, OPEN_EXISTING, Flags, 0);
-  if Handle = INVALID_HANDLE_VALUE then RaiseLastOSError;
+  if Result = INVALID_HANDLE_VALUE then RaiseLastOSError;
   try
-    if not GetFileInformationByHandle(Handle, Info) then RaiseLastOSError;
-    if (GetFileType(Handle) <> FILE_TYPE_DISK) or
+    if not GetFileInformationByHandle(Result, Info) then RaiseLastOSError;
+    if (GetFileType(Result) <> FILE_TYPE_DISK) or
       ((Info.dwFileAttributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) or
       (Restricted and (((Info.dwFileAttributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0)
         or (Info.nNumberOfLinks <> 1))) then
       raise EPdf.Create('A regular file is required');
-    Size := (Int64(Info.nFileSizeHigh) shl 32) or Info.nFileSizeLow;
-    if (Size < 0) or (Size > Limit) or (Size > High(LongInt)) then
+    LengthOnDisk := (Int64(Info.nFileSizeHigh) shl 32) or Info.nFileSizeLow;
+    if (LengthOnDisk < 0) or (LengthOnDisk > Limit) or (LengthOnDisk > High(LongInt)) then
       raise EPdf.CreateFmt('File exceeds the %d MiB size limit', [Limit div (1024 * 1024)]);
+    Size := DWORD(LengthOnDisk);
+  except
+    CloseHandle(Result);
+    raise;
+  end;
+end;
+
+function ReadBytes(const Name: string; Limit: Int64; Restricted: Boolean): TBytes;
+var
+  Handle: THandle;
+  Size, Offset, Received: DWORD;
+begin
+  Result := nil;
+  Handle := OpenRegularFileRead(Name, Limit, Restricted, Size);
+  try
     SetLength(Result, Size);
     Offset := 0;
-    while Offset < DWORD(Size) do
+    while Offset < Size do
     begin
       Received := 0;
-      if not ReadFile(Handle, Result[Offset], DWORD(Size) - Offset, Received, nil) then
+      if not ReadFile(Handle, Result[Offset], Size - Offset, Received, nil) then
         RaiseLastOSError;
       if Received = 0 then raise EPdf.Create('File ended while reading');
       Inc(Offset, Received);

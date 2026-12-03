@@ -7,6 +7,10 @@ interface
 uses Classes, SysUtils, pcbase, pcdocument, pcqpdf;
 
 type
+  EPdfSaveCancelled = class(EPdf);
+  TValidationPoll = function: Boolean of object;
+  TValidationWait = function(Poll: TValidationPoll): Boolean of object;
+
   TRevision = record
     Bytes: TBytes;
     Password: UTF8String;
@@ -43,7 +47,7 @@ type
     procedure Undo;
     procedure Redo;
     procedure Save(const Target: string = ''; Restricted: Boolean = False; Full: Boolean = False;
-      const EditName: string = ''; const EditData: TBytes = nil);
+      const EditName: string = ''; const EditData: TBytes = nil; WaitForValidation: TValidationWait = nil);
     procedure RestoreBaseline(const Data: TBytes);
     procedure Unlock(const Password: UTF8String);
     procedure RenameTo(const Destination: string; Restricted: Boolean = False);
@@ -103,9 +107,19 @@ uses Math, Windows, Process;
 
 type
   TPdfOutputCheck = class
+  private
+    FJob: TProcess;
+    FOriginal: THandle;
+    FDeadline: QWord;
+    procedure ReleaseOriginal;
+    function Poll: Boolean;
+  public
     Password: UTF8String;
     HasWarnings: Boolean;
     ElapsedMs: Double;
+    WaitForValidation: TValidationWait;
+    destructor Destroy; override;
+    procedure HoldOriginal(const Path: string; const Expected: TBytes; Restricted: Boolean);
     procedure Check(const Path: string);
   end;
 
@@ -123,31 +137,87 @@ begin
   else Result := 0.0;
 end;
 
+procedure TPdfOutputCheck.ReleaseOriginal;
+begin
+  if FOriginal = 0 then Exit;
+  CloseHandle(FOriginal);
+  FOriginal := 0;
+end;
+
+destructor TPdfOutputCheck.Destroy;
+begin
+  ReleaseOriginal;
+  inherited Destroy;
+end;
+
+procedure TPdfOutputCheck.HoldOriginal(const Path: string; const Expected: TBytes; Restricted: Boolean);
+const
+  ReadChunkSize = 1024 * 1024;
+var
+  Buffer: TBytes;
+  Size, Offset, Received, Wanted: DWORD;
+
+  procedure Changed;
+  begin
+    raise EPdfSaveConflict.Create('The PDF changed on disk. Choose a different name to keep your work.');
+  end;
+
+begin
+  try
+    FOriginal := OpenRegularFileRead(Path, MaxPdfBytes, Restricted, Size);
+    if Size <> Length(Expected) then Changed;
+    SetLength(Buffer, Min(DWORD(ReadChunkSize), Size));
+    Offset := 0;
+    while Offset < Size do
+    begin
+      Wanted := Min(DWORD(Length(Buffer)), Size - Offset);
+      if not ReadFile(FOriginal, Buffer[0], Wanted, Received, nil) then RaiseLastOSError;
+      if (Received = 0) or not CompareMem(@Buffer[0], @Expected[Offset], Received) then Changed;
+      Inc(Offset, Received);
+    end;
+  except
+    on E: EOSError do
+      raise EPdfSaveConflict.Create('Could not read the original PDF before saving. ' + E.Message);
+  end;
+end;
+
+function TPdfOutputCheck.Poll: Boolean;
+var
+  PipeData: array[0..4095] of Byte;
+  Count: Integer;
+begin
+  Result := not FJob.Running;
+  if Result then Exit;
+  if GetTickCount64 >= FDeadline then
+    raise EPdf.Create('Checking the PDF before saving took too long. Try again.');
+  Count := Min(SizeOf(PipeData), FJob.Output.NumBytesAvailable);
+  if Count > 0 then FJob.Output.Read(PipeData[0], Count);
+end;
+
 procedure TPdfOutputCheck.Check(const Path: string);
 const
   PasswordDigits: string = '0123456789abcdef';
   CheckTimeout = 30000;
+  ShowProgressAfter = 125;
 var
-  Job: TProcess;
-  PipeData: array[0..4095] of Byte;
   Secret: RawByteString;
-  I, Count: Integer;
-  Deadline: QWord;
+  I: Integer;
+  ShowAfter: QWord;
   Started: Int64;
 begin
   Started := SaveCounter;
-  Job := TProcess.Create(nil);
+  FJob := TProcess.Create(nil);
   try
-    Job.CurrentDirectory := AppFolder;
-    Job.Options := [poNoConsole, poUsePipes, poStderrToOutput];
+    FJob.CurrentDirectory := AppFolder;
+    FJob.Options := [poNoConsole, poUsePipes, poStderrToOutput];
 
-    Job.Executable := AppFolder + 'pdfcraft-pas-cli.exe';
-    if not FileExists(Job.Executable) then
+    FJob.Executable := AppFolder + 'pdfcraft-pas-cli.exe';
+    if not FileExists(FJob.Executable) then
       raise EPdf.Create('Put pdfcraft-pas-cli.exe beside PdfCraft-Pas so the PDF can be checked before saving.');
-    Job.Parameters.Add(ValidationWorkerArgument);
-    Job.Parameters.Add(Path);
+    FJob.Parameters.Add(ValidationWorkerArgument);
+    FJob.Parameters.Add(Path);
 
-    Job.Execute;
+    FJob.Execute;
 
     begin
       SetLength(Secret, Length(Password) * 2 + 1);
@@ -158,22 +228,27 @@ begin
       end;
       Secret[Length(Secret)] := #10;
       try
-        Job.Input.WriteBuffer(Pointer(Secret)^, Length(Secret));
+        FJob.Input.WriteBuffer(Pointer(Secret)^, Length(Secret));
       finally
         FillChar(Pointer(Secret)^, Length(Secret), 0);
       end;
     end;
-    Job.CloseInput;
-    Deadline := GetTickCount64 + CheckTimeout;
-    while Job.Running do
+    FJob.CloseInput;
+    ShowAfter := GetTickCount64;
+    FDeadline := ShowAfter + CheckTimeout;
+    Inc(ShowAfter, ShowProgressAfter);
+    while not Poll do
     begin
-      if GetTickCount64 >= Deadline then
-        raise EPdf.Create('Checking the PDF before saving took too long. Try again.');
-      Count := Min(SizeOf(PipeData), Job.Output.NumBytesAvailable);
-      if Count > 0 then Job.Output.Read(PipeData[0], Count)
-      else Job.WaitOnExit(20);
+      if Assigned(WaitForValidation) and (GetTickCount64 >= ShowAfter) then
+      begin
+        if not WaitForValidation(@Poll) then
+          raise EPdfSaveCancelled.Create('Save cancelled before replacing the file.');
+        if not Poll then raise EPdf.Create('The validation process has not finished.');
+        Break;
+      end;
+      FJob.WaitOnExit(20);
     end;
-    case Job.ExitStatus of
+    case FJob.ExitStatus of
       0: HasWarnings := False;
       3: HasWarnings := True;
 
@@ -181,12 +256,14 @@ begin
 
     end;
   finally
-    if Job.Running then
+    if FJob.Running then
     begin
-      Job.Terminate(1);
-      Job.WaitOnExit(1000);
+      FJob.Terminate(1);
+      FJob.WaitOnExit(1000);
     end;
-    Job.Free;
+    FreeAndNil(FJob);
+    // Allow our own replacement only after validation has finished.
+    ReleaseOriginal;
     ElapsedMs := SaveMilliseconds(Started);
   end;
 end;
@@ -404,11 +481,11 @@ begin
 end;
 
 procedure TPdfSession.Save(const Target: string; Restricted: Boolean; Full: Boolean;
-  const EditName: string; const EditData: TBytes);
+  const EditName: string; const EditData: TBytes; WaitForValidation: TValidationWait);
 var
   Destination, Caption: string;
   InPlace, Signed, NeedsEdit: Boolean;
-  Bytes, Existing, Rebased: TBytes;
+  Bytes, Rebased: TBytes;
   Q: TQPdf;
   Method: string;
   SaveLock: THandle;
@@ -504,20 +581,11 @@ begin
     if InPlace and HasPdfPrefix(FSaved, Bytes) then Method := 'incremental';
     Verifier := TPdfOutputCheck.Create;
     Verifier.Password := Working.Password;
+    Verifier.WaitForValidation := WaitForValidation;
     Stage := SaveCounter;
     SaveLock := LockSave(Destination);
     try
-      if InPlace then
-      begin
-        try
-          Existing := ReadBytes(Destination, MaxPdfBytes, Restricted);
-        except
-          on E: EOSError do
-            raise EPdfSaveConflict.Create('Could not read the original PDF before saving. ' + E.Message);
-        end;
-        if not BytesEqual(Existing, FSaved) then
-          raise EPdfSaveConflict.Create('The PDF changed on disk. Choose a different name to keep your work.');
-      end;
+      if InPlace then Verifier.HoldOriginal(Destination, FSaved, Restricted);
       FSaveTiming.ConflictCheckMs := SaveMilliseconds(Stage);
       Stage := SaveCounter;
       try

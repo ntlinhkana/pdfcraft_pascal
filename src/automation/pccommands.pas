@@ -19,6 +19,7 @@ type
     FWorkspace: TPdfWorkspace;
     FRenderer: TPdfRenderClient;
     FCancelled: TRenderCancelled;
+    FWaitForSaveValidation: TValidationWait;
     FOcrBatchStopRequested: TOcrBatchStopRequested;
     FOcrReviews: TOcrReviewStore;
     FBaseRoot, FReadRoot, FWriteRoot: string;
@@ -56,6 +57,7 @@ type
     procedure ExportEditableOcr(Session: TPdfSession; const Pages: TOcrPages; const Destination: string);
     property Workspace: TPdfWorkspace read FWorkspace;
     property Cancelled: TRenderCancelled read FCancelled write FCancelled;
+    property WaitForSaveValidation: TValidationWait read FWaitForSaveValidation write FWaitForSaveValidation;
     // Use zero-based file indices. Once a file starts, it is recognized and saved as a unit.
     property OcrBatchStopRequested: TOcrBatchStopRequested
       read FOcrBatchStopRequested write FOcrBatchStopRequested;
@@ -832,11 +834,11 @@ begin
       Data := FlattenFillMarks(Session.Doc, AllPages(Session.Doc.PageCount), Count);
       if Count > 0 then
       begin
-        Session.Save(Name, Lease <> nil, Full, 'Lock Fill & Sign items', Data);
+        Session.Save(Name, Lease <> nil, Full, 'Lock Fill & Sign items', Data, FWaitForSaveValidation);
         Exit;
       end;
     end;
-    Session.Save(Name, Lease <> nil, Full);
+    Session.Save(Name, Lease <> nil, Full, '', nil, FWaitForSaveValidation);
   finally
     Lease.Free;
     Secondary.Free;

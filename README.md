@@ -20,7 +20,7 @@ Open the desktop command palette with `Ctrl+K`. Use `F4` for the Tools panel, `S
 
 Use **View → Scroll speed** to choose Slow, Normal, or Fast for the mouse wheel and arrow keys. Wheel animation follows the Windows animation setting and the display refresh rate.
 
-Save validates the temporary PDF in a separate process with the MuPDF bridge before replacing the destination. A validation failure keeps the pending edits in the editor.
+Save validates the temporary PDF in a separate process with the MuPDF bridge before replacing the destination. During a longer check, **Cancel save** keeps the previous file and the pending edits. Saving in place reserves the original file against other writers while validation runs.
 
 Open **Combine files** from Home or the command palette. Browse for files from one or more folders or paste a file path. Use **Move earlier** and **Move later** to set their order. **Combine** opens the result in a new tab, where **Save** gives it a filename.
 
@@ -29,6 +29,8 @@ Open **Compare files** with the older PDF active and choose a newer PDF. **Visua
 Use **Scan & OCR → Enhance scanned file** to reduce shadows or speckles in full-page scans without clearing their searchable text, links, or comments. Choose the pages and apply the cleanup. Undo restores the source scans.
 
 **Recognize text** supports Arabic, Chinese (Simplified), English, French, German, Hebrew, Japanese, vertical Japanese, Spanish and Vietnamese. Hold Ctrl when choosing languages for a multilingual scan. In automation, pass a language such as `eng+vie` to `ocr_recognize`.
+
+OCR skips pages that already contain text by default. Verify opens at the first page with recognized words and marks skipped pages in its page list. Use region OCR in Verify or set `allow_existing_text: true` in automation to recognize text on those pages. Each requested language model must load before recognition begins.
 
 **Cancel** in OCR Verify discards pending recognition and corrections. In folder OCR, **Cancel** finishes the current file and keeps completed outputs. Choose an output folder separate from the input folder.
 

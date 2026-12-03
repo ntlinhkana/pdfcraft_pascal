@@ -199,6 +199,7 @@ type
     procedure LargerThumbnails(Sender: TObject);
     function PickFile(Multi: Boolean; out Files: TStringArray): Boolean;
     function PickSave(const SuggestedName, Filter, Extension: string; out Target: string): Boolean;
+    function WaitForSaveValidation(Poll: TValidationPoll): Boolean;
     procedure OpenPath(const Path: string; Layout: TViewLayout; AskPassword: Boolean = True;
       UseDocumentLayout: Boolean = True);
     procedure OpenPaths(const Paths: TStringArray; Layout: TViewLayout; UseDocumentLayout: Boolean = True);
@@ -477,6 +478,7 @@ begin
   OnDropFiles := @DropFiles;
   FWorkspace := TPdfWorkspace.Create;
   FCommands := TPdfCommands.Create(FWorkspace);
+  FCommands.WaitForSaveValidation := @WaitForSaveValidation;
   FViews := TList.Create;
   FRecentFiles := TStringList.Create;
   FSettings := TDesktopSettings.Create;
@@ -2674,6 +2676,11 @@ begin
   Result := ChooseSavePath(Self, SuggestedName, Filter, Extension, Folder, FTheme, Target);
 end;
 
+function TMainWindow.WaitForSaveValidation(Poll: TValidationPoll): Boolean;
+begin
+  Result := WaitForPdfValidation(Self, FTheme, Poll);
+end;
+
 procedure TMainWindow.OpenPath(const Path: string; Layout: TViewLayout; AskPassword, UseDocumentLayout: Boolean);
 var
   Password, DocumentTitle: string;
@@ -2761,6 +2768,11 @@ begin
       end;
       Break;
     except
+      on E: EPdfSaveCancelled do
+      begin
+        UpdateStatus(E.Message);
+        Exit;
+      end;
       on E: EPdfSaveConflict do
       begin
         if ConfirmPdfAction(Self, 'Save failed', E.Message + LineEnding +
