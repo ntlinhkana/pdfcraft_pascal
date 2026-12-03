@@ -709,6 +709,7 @@ begin
     FPage := 1;
     FOffsetX := 0;
     FOffsetY := 0;
+    FLastWheelTime := 0;
     FWheelRemainderX := 0;
     FWheelRemainderY := 0;
   end;
