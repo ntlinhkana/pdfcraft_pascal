@@ -398,7 +398,7 @@ static void insert_page(pcmo_doc *doc, pcmo_doc *source, pdf_obj *object, int in
         fz_rethrow(ctx);
 }
 
-enum { VALIDATION_WORKERS = 4, VALIDATION_RANGE = 16 };
+enum { VALIDATION_WORKERS = 8, VALIDATION_RANGE = 16 };
 
 typedef struct pcmo_stream_checks {
     volatile LONG cursor;
@@ -483,7 +483,7 @@ static int use_stream_workers(pcmo_doc *doc, int len)
 {
     fz_context *ctx = doc->ctx;
     if (doc->source_length < PCMO_PARALLEL_MIN_BYTES || doc->pdf->crypt ||
-        pdf_has_unsaved_changes(ctx, doc->pdf) || len < VALIDATION_RANGE * VALIDATION_WORKERS)
+        pdf_has_unsaved_changes(ctx, doc->pdf) || len <= VALIDATION_RANGE + 1)
         return 0;
 
     /* Keep memory-intensive and parametrized filters on the serial path. */
@@ -520,7 +520,9 @@ static void validate_streams(pcmo_doc *doc)
     if (use_stream_workers(doc, checks.objects)) {
         SYSTEM_INFO system;
         GetSystemInfo(&system);
-        for (unsigned i = 1; i < VALIDATION_WORKERS && i < system.dwNumberOfProcessors; ++i) {
+        unsigned limit = system.dwNumberOfProcessors / 2;
+        unsigned ranges = ((unsigned)checks.objects - 1 + VALIDATION_RANGE - 1) / VALIDATION_RANGE;
+        for (unsigned i = 1; i < VALIDATION_WORKERS && i < limit && i < ranges; ++i) {
             pcmo_stream_worker *worker = &workers[children];
             worker->bytes = doc->source_bytes;
             worker->length = doc->source_length;
