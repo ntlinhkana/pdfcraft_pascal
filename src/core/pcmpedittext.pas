@@ -6,12 +6,32 @@ interface
 
 uses SysUtils, pcbase, pcdocument;
 
+type
+  TTextReplaceSkip = (trsSpansParagraphs, trsScannedText, trsMissingGlyphs, trsRefused, trsNotEditable);
+  TTextReplaceOptions = record
+    FindText, Replacement: string;
+    MatchCase, WholeWords, All: Boolean;
+    Page, Start: Integer;
+  end;
+  TTextReplaceReport = record
+    Replaced: Integer;
+    Pages: TIntArray;
+    Skipped: array[TTextReplaceSkip] of Integer;
+    Refusals: TStringArray;
+  end;
+
+const
+  TextReplaceSkipNames: array[TTextReplaceSkip] of string = ('spans_paragraphs', 'scanned_text',
+    'missing_glyphs', 'refused', 'not_editable');
+
 function PageTextObjects(Doc: TPdfDocument; Page: Integer): TTextObjects;
 function ReplacePageText(Doc: TPdfDocument; Page, Number: Integer; const Value: string): TBytes;
+function ReplaceTextMatches(Doc: TPdfDocument; const Pages: TIntArray;
+  const Options: TTextReplaceOptions; out Report: TTextReplaceReport; CancelEvent: THandle = 0): TBytes;
 
 implementation
 
-uses Classes, Math, pcgeometry, pcqpdf, pcqpdfapi, pcpdfsyntax;
+uses Windows, Classes, Math, pcgeometry, pcqpdf, pcqpdfapi, pcpdfsyntax, pcmptext;
 
 type
   TTextState = record
@@ -54,7 +74,8 @@ begin
   Result := MapBox(Compose(Font.Ctm, Matrix), TextSpace);
 end;
 
-function ReadPageShows(Q: TQPdf; Page: TQObj; const ProgramData: RawByteString): TTextShows;
+function ReadPageShows(Q: TQPdf; Page: TQObj; const ProgramData: RawByteString;
+  IncludeHidden: Boolean = False): TTextShows;
 var
   Reader: TPdfProgramReader;
   Op: TPdfOperation;
@@ -190,7 +211,7 @@ begin
               end;
             end;
             Advance := MeasureAdvance(State, Metrics);
-            if (Content <> '') and (Trim(Content) <> '') and (State.Mode in [0..2]) then
+            if (Content <> '') and (Trim(Content) <> '') and (IncludeHidden or (State.Mode in [0..2])) then
             begin
               if Used = Capacity then
               begin
@@ -264,16 +285,14 @@ begin
   Result[Length(Result)] := '>';
 end;
 
-function ReplacePageText(Doc: TPdfDocument; Page, Number: Integer; const Value: string): TBytes;
+type
+  EMissingReplacementGlyph = class(EPdf);
+
+function BuildTextRewrite(Q: TQPdf; const Show: TTextShow; const Crop: TPdfRect;
+  const Value: string; out WrittenRows: TStringArray): RawByteString;
 var
-  Q: TQPdf;
-  PageProgram: TPdfPageProgram;
-  PageRef: TQObj;
-  Shows: TTextShows;
-  Show: TTextShow;
   Style: TTextState;
-  NewPdf: TPdfDocument;
-  Crop, Bounds: TPdfRect;
+  Bounds: TPdfRect;
   Actual, RowMatrix: TPdfAffine;
   Draft, Text, Encoded, Line, WordText, Trial: RawByteString;
   Rows: TStringList;
@@ -285,7 +304,16 @@ var
   var
     Metrics: TPdfTextMetrics;
   begin
-    Result := ConvertPdfFontText(Q.Handle, Style.Font, Input, True, Metrics);
+    try
+      Result := ConvertPdfFontText(Q.Handle, Style.Font, Input, True, Metrics);
+    except
+      on E: EPdf do
+      begin
+        if Pos('The source font cannot encode U+', E.Message) > 0 then
+          raise EMissingReplacementGlyph.Create(E.Message);
+        raise;
+      end;
+    end;
     Extent := MeasureAdvance(Style, Metrics);
   end;
 
@@ -341,23 +369,11 @@ var
   end;
 
 begin
-  Doc.Require(pcModify);
-  Doc.Require(pcCopy);
-  if (Length(Value) > 65536) or (Pos(#0, Value) <> 0) or ((Value <> '') and (Trim(Value) = '')) then
-    raise EPdf.Create('Enter up to 64 KiB of text, or clear the text to remove it');
-  Q := Doc.OpenObjects;
-  PageProgram := nil;
+  if (Length(Value) > 65536) or (Pos(#0, Value) <> 0) then raise EPdf.Create('The rewritten text exceeds 64 KiB');
+  WrittenRows := nil;
   Rows := nil;
-  NewPdf := nil;
   try
-    PageRef := Q.Page(Page);
-    PageProgram := TPdfPageProgram.Create(Q, PageRef);
-    Shows := ReadPageShows(Q, PageRef, PageProgram.Data);
-    if (Number < 1) or (Number > Length(Shows)) then raise EPdf.Create('The selected object is no longer editable text');
-    Show := Shows[Number - 1];
-    if Show.Content = Value then Exit(Doc.Bytes);
     Style := Show.FontState;
-    Crop := Doc.PageBounds(Page);
     Text := StringReplace(Value, #13#10, #10, [rfReplaceAll]);
     Text := StringReplace(Text, #13, #10, [rfReplaceAll]);
     Text := StringReplace(Text, #9, ' ', [rfReplaceAll]);
@@ -370,7 +386,10 @@ begin
       NeedWrap := (Text <> '') and not Fits(Bounds);
     end;
     if not NeedWrap then
-      Draft := Draft + '[' + HexText(Encoded) + ' ' + ShiftArgument(Width - Show.Advance) + '] TJ'
+    begin
+      Draft := Draft + '[' + HexText(Encoded) + ' ' + ShiftArgument(Width - Show.Advance) + '] TJ';
+      if Trim(Text) <> '' then WrittenRows := TStringArray.Create(Trim(Text));
+    end
     else
     begin
       Actual := Compose(Style.Ctm, Show.Matrix);
@@ -381,6 +400,7 @@ begin
       Leading := Max(Style.Size * 1.2, Style.Leading);
       Rows := TStringList.Create;
       WrapRows;
+      SetLength(WrittenRows, Rows.Count);
       for I := 0 to Rows.Count - 1 do
       begin
         if Rows[I] = '' then Continue;
@@ -389,27 +409,477 @@ begin
         Bounds := TextBounds(Style, RowMatrix, Width);
         if not Fits(Bounds) then raise EPdf.Create('The replacement rows do not fit on the page');
         Draft := Draft + PdfMatrixOperands(RowMatrix) + ' Tm ' + HexText(Encoded) + ' Tj' + #10;
+        WrittenRows[I] := Rows[I];
       end;
       Draft := Draft + PdfMatrixOperands(Show.Line) + ' Tm [' +
         ShiftArgument(-Show.FromLine - Show.Advance) + '] TJ';
     end;
+    Result := Draft;
+  finally
+    Rows.Free;
+  end;
+end;
+
+procedure CheckWrittenRows(Doc: TPdfDocument; Page: Integer; const Rows: TStringArray);
+var
+  Text, Row: string;
+begin
+  if Length(Rows) = 0 then Exit;
+  Text := Doc.Text(Page);
+  for Row in Rows do
+    if (Row <> '') and (Pos(Row, Text) = 0) then
+      raise EPdf.Create('A replacement row did not round-trip through the source font');
+end;
+
+function ReplacePageText(Doc: TPdfDocument; Page, Number: Integer; const Value: string): TBytes;
+var
+  Q: TQPdf;
+  PageProgram: TPdfPageProgram;
+  PageRef: TQObj;
+  Shows: TTextShows;
+  Show: TTextShow;
+  Rows: TStringArray;
+  Draft: RawByteString;
+  NewPdf: TPdfDocument;
+begin
+  Doc.Require(pcModify);
+  Doc.Require(pcCopy);
+  if (Length(Value) > 65536) or (Pos(#0, Value) <> 0) or ((Value <> '') and (Trim(Value) = '')) then
+    raise EPdf.Create('Enter up to 64 KiB of text, or clear the text to remove it');
+  Q := Doc.OpenObjects;
+  PageProgram := nil;
+  NewPdf := nil;
+  try
+    PageRef := Q.Page(Page);
+    PageProgram := TPdfPageProgram.Create(Q, PageRef);
+    Shows := ReadPageShows(Q, PageRef, PageProgram.Data);
+    if (Number < 1) or (Number > Length(Shows)) then raise EPdf.Create('The selected object is no longer editable text');
+    Show := Shows[Number - 1];
+    if Show.Content = Value then Exit(Doc.Bytes);
+    Draft := BuildTextRewrite(Q, Show, Doc.PageBounds(Page), Value, Rows);
     PageProgram.Replace(Show.First, Show.After, Draft);
     Result := Q.Edited;
     NewPdf := TPdfDocument.Create(Result, Doc.Password);
     if NewPdf.PageCount <> Doc.PageCount then raise EPdf.Create('Changing text unexpectedly changed the page count');
-    if (Rows <> nil) and (Rows.Count > 0) then
-    begin
-      Text := NewPdf.Text(Page);
-      for I := 0 to Rows.Count - 1 do
-        if (Rows[I] <> '') and (Pos(Rows[I], Text) = 0) then
-          raise EPdf.Create('A replacement row did not round-trip through the source font');
-    end
-    else if (Text <> '') and (Pos(Text, NewPdf.Text(Page)) = 0) then
-      raise EPdf.Create('The replacement did not round-trip through the source font');
+    CheckWrittenRows(NewPdf, Page, Rows);
   finally
     NewPdf.Free;
-    Rows.Free;
     PageProgram.Free;
+    Q.Free;
+  end;
+end;
+
+type
+  TReplacementRange = record
+    First, After, Glyph, GlyphCount: Integer;
+    Assigned: Boolean;
+  end;
+  TReplacementRanges = array of TReplacementRange;
+  TShowMatches = array of TReplacementRanges;
+  TPageRows = array of TStringArray;
+  TTextPoint = record
+    X, Y: Double;
+  end;
+
+const
+  MaxMatchesPerPage = 100000;
+
+function FindRanges(const Text: string; const Needle: TPCMSearchIndex;
+  MatchCase, WholeWords: Boolean): TReplacementRanges;
+var
+  Chars: TPCMCharArray;
+  Positions: TIntArray;
+  Wide: UnicodeString;
+  Matches: TPCMTextRanges;
+  I, N, BytePos: Integer;
+  Code, LowCode: LongWord;
+begin
+  Result := nil;
+  Wide := UTF8Decode(Text);
+  SetLength(Chars, Length(Wide));
+  SetLength(Positions, Length(Wide) + 1);
+  I := 1;
+  N := 0;
+  BytePos := 1;
+  while I <= Length(Wide) do
+  begin
+    Code := Ord(Wide[I]);
+    if (Code >= $D800) and (Code <= $DBFF) and (I < Length(Wide)) then
+    begin
+      LowCode := Ord(Wide[I + 1]);
+      if (LowCode >= $DC00) and (LowCode <= $DFFF) then
+      begin
+        Code := $10000 + ((Code - $D800) shl 10) + LowCode - $DC00;
+        Inc(I);
+      end;
+    end;
+    Chars[N].Codepoint := Code;
+    Positions[N] := BytePos;
+    Inc(N);
+    Inc(I);
+    if Code < $80 then Inc(BytePos)
+    else if Code < $800 then Inc(BytePos, 2)
+    else if Code < $10000 then Inc(BytePos, 3)
+    else Inc(BytePos, 4);
+  end;
+  if BytePos <> Length(Text) + 1 then raise EPdf.Create('The page text did not decode as UTF-8');
+  Positions[N] := BytePos;
+  Matches := PCMSearchIndexed(PCMIndexText(Pointer(Chars), N, MatchCase), Needle,
+    MaxMatchesPerPage + 1, WholeWords);
+  if Length(Matches) > MaxMatchesPerPage then raise EPdf.Create('The page has too many matches to replace');
+  SetLength(Result, Length(Matches));
+  for I := 0 to High(Matches) do
+  begin
+    Result[I].First := Positions[Matches[I].Start];
+    Result[I].After := Positions[Matches[I].Start + Matches[I].Count];
+    Result[I].Glyph := Matches[I].Start;
+    Result[I].GlyphCount := N;
+  end;
+end;
+
+function ReplaceRanges(const Text, Value: string; const Ranges: TReplacementRanges): string;
+var
+  Output: TMemoryStream;
+  Range: TReplacementRange;
+  Cursor: Integer;
+begin
+  Cursor := 1;
+  Output := TMemoryStream.Create;
+  try
+    for Range in Ranges do
+    begin
+      if Range.First < Cursor then raise EPdf.Create('The matches share a single glyph');
+      if Range.First > Cursor then Output.WriteBuffer(Text[Cursor], Range.First - Cursor);
+      if Value <> '' then Output.WriteBuffer(Value[1], Length(Value));
+      if Output.Size > 65536 then raise EPdf.Create('The rewritten text exceeds 64 KiB');
+      Cursor := Range.After;
+    end;
+    if Cursor <= Length(Text) then Output.WriteBuffer(Text[Cursor], Length(Text) - Cursor + 1);
+    if Output.Size > 65536 then raise EPdf.Create('The rewritten text exceeds 64 KiB');
+    SetString(Result, PAnsiChar(Output.Memory), Output.Size);
+  finally
+    Output.Free;
+  end;
+end;
+
+function HoldsPoint(const Show: TTextShow; const Point: TTextPoint): Boolean;
+var
+  Pad: Double;
+begin
+  Pad := EnsureRange(Show.FontState.Size * 0.2, 1.0, 6.0);
+  Result := (Point.X >= Show.Bounds.Left - Pad) and (Point.X <= Show.Bounds.Right + Pad) and
+    (Point.Y >= Show.Bounds.Bottom - Pad) and (Point.Y <= Show.Bounds.Top + Pad);
+end;
+
+function MatchPoint(Doc: TPdfDocument; Page, Glyph: Integer; out Point: TTextPoint): Boolean;
+var
+  Boxes: TPdfRects;
+begin
+  Boxes := Doc.TextRectangles(Page, Glyph, 1);
+  Result := Length(Boxes) > 0;
+  if not Result then Exit;
+  Point.X := (Boxes[0].Left + Boxes[0].Right) / 2;
+  Point.Y := (Boxes[0].Bottom + Boxes[0].Top) / 2;
+end;
+
+function ChooseMatch(Doc: TPdfDocument; Page: Integer; const Hit: TTextMatch; const Shows: TTextShows;
+  const Matches: TShowMatches; out Index, Match: Integer): TTextReplaceSkip;
+var
+  A, B, Estimate: TTextPoint;
+  I, J: Integer;
+  Distance, Best: Double;
+  AtStart, AtEnd, SameShow, ContainsStart, ContainsEnd, Ambiguous: Boolean;
+  Matrix: TPdfAffine;
+begin
+  Index := -1;
+  Match := -1;
+  Result := trsNotEditable;
+  if not MatchPoint(Doc, Page, Hit.Start, A) or
+    not MatchPoint(Doc, Page, Hit.Start + Hit.Count - 1, B) then Exit;
+  AtStart := False;
+  AtEnd := False;
+  SameShow := False;
+  Ambiguous := False;
+  Best := MaxDouble;
+  for I := 0 to High(Shows) do
+  begin
+    ContainsStart := HoldsPoint(Shows[I], A);
+    ContainsEnd := HoldsPoint(Shows[I], B);
+    AtStart := AtStart or ContainsStart;
+    AtEnd := AtEnd or ContainsEnd;
+    if not (ContainsStart and ContainsEnd) then Continue;
+    SameShow := True;
+    Matrix := Compose(Shows[I].FontState.Ctm, Shows[I].Matrix);
+    for J := 0 to High(Matches[I]) do
+    begin
+      MapPoint(Matrix, Shows[I].Advance * (Matches[I][J].Glyph + 0.5) / Matches[I][J].GlyphCount,
+        Shows[I].FontState.Rise + Shows[I].FontState.Size * 0.3, Estimate.X, Estimate.Y);
+      Distance := Hypot(Estimate.X - A.X, Estimate.Y - A.Y);
+      if Abs(Distance - Best) < 0.2 then Ambiguous := True;
+      if Distance >= Best then Continue;
+      if Best - Distance >= 0.2 then Ambiguous := False;
+      Index := I;
+      Match := J;
+      Best := Distance;
+    end;
+  end;
+  if Ambiguous then
+  begin
+    Index := -1;
+    Exit(trsRefused);
+  end;
+  if (Index < 0) and AtStart and AtEnd and not SameShow then Result := trsSpansParagraphs;
+end;
+
+function ReplaceTextMatches(Doc: TPdfDocument; const Pages: TIntArray;
+  const Options: TTextReplaceOptions; out Report: TTextReplaceReport; CancelEvent: THandle): TBytes;
+var
+  Q: TQPdf;
+  NewPdf: TPdfDocument;
+  Needle: TPCMSearchIndex;
+  Selected: array of Boolean;
+  Rows: TPageRows;
+  Hits: TTextMatches;
+  Indexed: TPdfSearchPage;
+  Page, I, Changed, Limit: Integer;
+
+  procedure CheckCancel;
+  begin
+    if (CancelEvent <> 0) and (WaitForSingleObject(CancelEvent, 0) = WAIT_OBJECT_0) then
+      raise EPdfRenderCancelled.Create('Text replacement canceled');
+  end;
+
+  procedure Refuse(PageNumber, Count: Integer; const Reason: string);
+  var
+    N: Integer;
+  begin
+    Inc(Report.Skipped[trsRefused], Count);
+    N := Length(Report.Refusals);
+    if N < 10 then
+    begin
+      SetLength(Report.Refusals, N + 1);
+      Report.Refusals[N] := Format('Page %d: %s', [PageNumber, Reason]);
+    end;
+  end;
+
+  procedure RewritePage(PageNumber: Integer; const Found: TTextMatches; HitIndex: Integer);
+  var
+    ProgramData: TPdfPageProgram;
+    PageRef: TQObj;
+    Shows: TTextShows;
+    Matches: TShowMatches;
+    Spans: TReplacementRanges;
+    Written: TStringArray;
+    Buffer: TMemoryStream;
+    Data, Draft, Rewritten: RawByteString;
+    Crop: TPdfRect;
+    First, After, J, K, N: Integer;
+
+    procedure AssignHit(const Hit: TTextMatch);
+    var
+      Reason: TTextReplaceSkip;
+      ShowIndex, RangeIndex: Integer;
+    begin
+      Reason := ChooseMatch(Doc, PageNumber, Hit, Shows, Matches, ShowIndex, RangeIndex);
+      if ShowIndex < 0 then
+      begin
+        if Reason = trsRefused then Refuse(PageNumber, 1, 'The match overlaps more than one text location')
+        else Inc(Report.Skipped[Reason]);
+        Exit;
+      end;
+      if Matches[ShowIndex][RangeIndex].Assigned then
+        Refuse(PageNumber, 1, 'More than one search hit points to the same text range')
+      else Matches[ShowIndex][RangeIndex].Assigned := True;
+    end;
+
+  begin
+    PageRef := Q.Page(PageNumber);
+    ProgramData := nil;
+    Buffer := nil;
+    try
+      try
+        ProgramData := TPdfPageProgram.Create(Q, PageRef);
+        Data := ProgramData.Data;
+        Shows := ReadPageShows(Q, PageRef, Data, True);
+        SetLength(Matches, Length(Shows));
+        for J := 0 to High(Shows) do
+          Matches[J] := FindRanges(Shows[J].Content, Needle, Options.MatchCase, Options.WholeWords);
+      except
+        on E: EPdf do
+        begin
+          if HitIndex >= 0 then Refuse(PageNumber, 1, E.Message)
+          else Refuse(PageNumber, Length(Found), E.Message);
+          Exit;
+        end;
+      end;
+
+      // A content stream can contain text outside the display clip. Only a
+      // range reached by a real Find hit is eligible for replacement.
+      if HitIndex >= 0 then AssignHit(Found[HitIndex])
+      else
+        for J := 0 to High(Found) do
+        begin
+          CheckCancel;
+          AssignHit(Found[J]);
+        end;
+
+      Buffer := TMemoryStream.Create;
+      Crop := Doc.PageBounds(PageNumber);
+      First := 0;
+      After := 0;
+      for J := 0 to High(Shows) do
+      begin
+        if Length(Matches[J]) = 0 then Continue;
+        SetLength(Spans, Length(Matches[J]));
+        N := 0;
+        for K := 0 to High(Matches[J]) do
+          if Matches[J][K].Assigned then
+          begin
+            Spans[N] := Matches[J][K];
+            Inc(N);
+          end;
+        SetLength(Spans, N);
+        if N = 0 then Continue;
+        CheckCancel;
+        if Shows[J].FontState.Mode = 3 then
+        begin
+          Inc(Report.Skipped[trsScannedText], N);
+          Continue;
+        end;
+        if not (Shows[J].FontState.Mode in [0..2]) then
+        begin
+          Inc(Report.Skipped[trsNotEditable], N);
+          Continue;
+        end;
+        try
+          Rewritten := ReplaceRanges(Shows[J].Content, Options.Replacement, Spans);
+          if Rewritten = Shows[J].Content then
+          begin
+            Inc(Report.Replaced, N);
+            Continue;
+          end;
+          Draft := BuildTextRewrite(Q, Shows[J], Crop, Rewritten, Written);
+        except
+          on E: EMissingReplacementGlyph do
+          begin
+            Inc(Report.Skipped[trsMissingGlyphs], N);
+            Continue;
+          end;
+          on E: EPdf do
+          begin
+            Refuse(PageNumber, N, E.Message);
+            Continue;
+          end;
+        end;
+        if First = 0 then First := Shows[J].First
+        else if Shows[J].First > After then Buffer.WriteBuffer(Data[After], Shows[J].First - After);
+        Buffer.WriteBuffer(Draft[1], Length(Draft));
+        After := Shows[J].After;
+        K := Length(Rows[PageNumber]);
+        SetLength(Rows[PageNumber], K + Length(Written));
+        for Draft in Written do
+        begin
+          Rows[PageNumber][K] := Draft;
+          Inc(K);
+        end;
+        Inc(Report.Replaced, N);
+      end;
+      if First = 0 then Exit;
+      CheckCancel;
+      SetString(Draft, PAnsiChar(Buffer.Memory), Buffer.Size);
+      ProgramData.Replace(First, After, Draft);
+      Report.Pages[Changed] := PageNumber;
+      Inc(Changed);
+    finally
+      Buffer.Free;
+      ProgramData.Free;
+    end;
+  end;
+
+begin
+  Report := Default(TTextReplaceReport);
+  Doc.Require(pcModify);
+  Doc.Require(pcCopy);
+  if (Length(Options.FindText) > 4096) or (Pos(#0, Options.FindText) <> 0) then
+    raise EPdf.Create('Enter a find query up to 4,096 UTF-8 bytes');
+  Needle := PCMIndexQuery(Options.FindText, Options.MatchCase);
+  if Needle.Used = 0 then raise EPdf.Create('Enter text to find');
+  if (Length(Options.Replacement) > 65536) or (Pos(#0, Options.Replacement) <> 0) then
+    raise EPdf.Create('Enter replacement text up to 64 KiB without null bytes');
+  if (Options.Page < 0) or (Options.Page > Doc.PageCount) or
+    ((Options.Page > 0) and (Options.All or (Options.Start < 0))) then
+    raise EPdf.Create('The selected text match is invalid');
+  SetLength(Selected, Doc.PageCount + 1);
+  if Length(Pages) = 0 then
+    for I := 1 to Doc.PageCount do Selected[I] := True
+  else
+    for I in Pages do
+    begin
+      if (I < 1) or (I > Doc.PageCount) then raise EPdf.Create('Replacement page is out of range');
+      Selected[I] := True;
+    end;
+  if (Options.Page > 0) and not Selected[Options.Page] then
+    raise EPdf.Create('The selected match is outside the replacement pages');
+
+  CheckCancel;
+  SetLength(Rows, Doc.PageCount + 1);
+  SetLength(Report.Pages, Doc.PageCount);
+  Changed := 0;
+  Q := Doc.OpenObjects;
+  NewPdf := nil;
+  try
+    for Page := 1 to Doc.PageCount do
+    begin
+      if not Selected[Page] or ((Options.Page > 0) and (Options.Page <> Page)) then Continue;
+      CheckCancel;
+      try
+        Indexed := Doc.IndexSearchPage(Page, Options.MatchCase);
+        try
+          if not Options.All and (Options.Page = 0) then Limit := 1 else Limit := MaxMatchesPerPage + 1;
+          Hits := Indexed.Search(Needle, Limit, Options.WholeWords);
+        finally
+          Indexed.Free;
+        end;
+      except
+        on E: EPdf do
+        begin
+          Refuse(Page, 1, E.Message);
+          if not Options.All then Break;
+          Continue;
+        end;
+      end;
+      if Length(Hits) > MaxMatchesPerPage then raise EPdf.Create('The page has too many matches to replace');
+      if Options.All then
+      begin
+        if Length(Hits) > 0 then RewritePage(Page, Hits, -1);
+        Continue;
+      end;
+      if Options.Page > 0 then
+      begin
+        I := 0;
+        while (I < Length(Hits)) and (Hits[I].Start <> Options.Start) do Inc(I);
+        if I = Length(Hits) then raise EPdf.Create('The selected match is no longer on the page');
+        RewritePage(Page, Hits, I);
+        Break;
+      end;
+      if Length(Hits) = 0 then Continue;
+      RewritePage(Page, Hits, 0);
+      Break;
+    end;
+    SetLength(Report.Pages, Changed);
+    CheckCancel;
+    if Changed = 0 then Exit(Doc.Bytes);
+    Result := Q.Edited;
+    CheckCancel;
+    NewPdf := TPdfDocument.Create(Result, Doc.Password);
+    if NewPdf.PageCount <> Doc.PageCount then raise EPdf.Create('Changing text unexpectedly changed the page count');
+    for Page in Report.Pages do
+    begin
+      CheckCancel;
+      CheckWrittenRows(NewPdf, Page, Rows[Page]);
+    end;
+  finally
+    NewPdf.Free;
     Q.Free;
   end;
 end;

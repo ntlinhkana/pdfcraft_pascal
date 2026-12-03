@@ -74,7 +74,7 @@ implementation
 uses Math, Types, StrUtils, JSONParser, JSONScanner, Base64, pcpages, pcedits, pccontent, pcraster,
   pcstructure, pcprinting, pcsign, pcforms, pcrevisions, pcgeometry, pcartwork, pcformdata,
   pcredact, pcinitialview, pcoffice, pcfieldedit, pcqpdf, pcqpdfapi, pcannotdata, pcxfa, pcsource,
-  pcredactsearch, pcfillmarks, pcscanclean, pcdecorative, pcformtags;
+  pcredactsearch, pcfillmarks, pcscanclean, pcdecorative, pcformtags, pcmpedittext;
 
 const
   ToolSpecs: array[0..37] of TToolSpec = (
@@ -202,12 +202,15 @@ const
       Description:'Clean the scanned images on selected pages in place while preserving recognized text, comments and links.';
       Arguments:'doc:i pages:p level:i edge_shadows:b despeckle:b'; ReadOnly:False; Compact:False)
   );
-  ContentSpecs: array[0..19] of TToolSpec = (
+  ContentSpecs: array[0..20] of TToolSpec = (
     (Name:'content_list'; Title:'Page text objects'; Description:'List editable PDF text objects on a page.';
       Arguments:'doc:i page:i'; ReadOnly:True; Compact:False),
     (Name:'text_edit'; Title:'Replace existing text';
       Description:'Replace the text of a page object using its original font.';
       Arguments:'doc:i page:i object:i! text:s!'; ReadOnly:False; Compact:False),
+    (Name:'text_replace'; Title:'Find and replace text';
+      Description:'Replace the first or all matches in editable page text using its original font. Reports matches skipped. Undoable.';
+      Arguments:'doc:i find:s! replace:s! pages:p case_sensitive:b whole_words:b all:b'; ReadOnly:False; Compact:False),
     (Name:'page_add_text'; Title:'Add page text';
       Description:'Add editable text using a standard PDF font and PDF user-space coordinates.';
       Arguments:'doc:i page:i x:n! y:n! text:s! size:n font:s color:s'; ReadOnly:False; Compact:False),
@@ -1829,6 +1832,13 @@ var
   Spec: TPageDecoration;
   Pages: TIntArray;
   Info: TJSONObject;
+  Replacement: TTextReplaceOptions;
+  ReplaceReport: TTextReplaceReport;
+  Skip: TTextReplaceSkip;
+  Refusal: string;
+  Skipped: TJSONObject;
+  ChangedPages, Refusals: TJSONArray;
+  SkipCount, Version: Integer;
 
   function ReadImage(const Input: string): TPixelFrames;
   begin
@@ -1881,6 +1891,36 @@ begin
   case Tool of
     'text_edit':
       S.Change('Edit page text', Doc.EditTextObject(P, IntArg(Args, 'object', 1, 1, MaxInt), Args.Strings['text']));
+    'text_replace':
+      begin
+        Replacement := Default(TTextReplaceOptions);
+        Replacement.FindText := Args.Strings['find'];
+        Replacement.Replacement := Args.Strings['replace'];
+        Replacement.MatchCase := Args.Get('case_sensitive', False);
+        Replacement.WholeWords := Args.Get('whole_words', False);
+        Replacement.All := Args.Get('all', True);
+        Pages := JobPages(Args.Find('pages'), Doc.PageCount);
+        Name := 'Replace text';
+        if Replacement.All then Name := 'Replace all';
+        Version := S.Version;
+        S.Change(Name, ReplaceTextMatches(Doc, Pages, Replacement, ReplaceReport));
+        ChangedPages := TJSONArray.Create;
+        Refusals := TJSONArray.Create;
+        Skipped := TJSONObject.Create;
+        Info := TJSONObject.Create(['pages', ChangedPages, 'refusals', Refusals, 'skipped_by', Skipped]);
+        for P in ReplaceReport.Pages do ChangedPages.Add(P);
+        for Refusal in ReplaceReport.Refusals do Refusals.Add(Refusal);
+        SkipCount := 0;
+        for Skip := Low(TTextReplaceSkip) to High(TTextReplaceSkip) do
+        begin
+          Skipped.Add(TextReplaceSkipNames[Skip], ReplaceReport.Skipped[Skip]);
+          Inc(SkipCount, ReplaceReport.Skipped[Skip]);
+        end;
+        Info.Add('replaced', ReplaceReport.Replaced);
+        Info.Add('skipped', SkipCount);
+        Info.Add('changed', Version <> S.Version);
+        Exit(Info);
+      end;
     'page_add_text':
       begin
         Style := DefaultTextStyle;
@@ -3261,7 +3301,7 @@ begin
         if Session.OpenPage > 0 then Info.Add('open_page', Session.OpenPage);
         Exit(Info);
       end;
-    'doc_create', 'content_list', 'text_edit', 'page_add_text', 'page_add_image',
+    'doc_create', 'content_list', 'text_edit', 'text_replace', 'page_add_text', 'page_add_image',
     'page_add_link', 'page_crop', 'page_flatten_annotations', 'doc_decorate',
     'doc_reduce', 'doc_export_text', 'doc_export_office':
       Exit(Content(Tool, Args));

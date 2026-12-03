@@ -4,7 +4,7 @@ unit pcextradialogs;
 
 interface
 
-uses SysUtils, Windows, Forms, fpjson, pcsession, pcprinting;
+uses SysUtils, Windows, Forms, fpjson, pcsession, pcprinting, pcchrome, pcmpedittext;
 
 type
   TCompareOutput = (coClosed, coMarked, coPdfReport);
@@ -15,12 +15,14 @@ function ChooseAccessibilityFix(Owner: TForm; Report: TJSONObject; CanFix: Boole
 procedure ShowPlainText(Owner: TForm; const Title, Content: string);
 function CompareDocuments(Owner: TForm; First, Second: TPdfSession;
   out OutputPdf: TBytes; out CommentCount, FirstMarkedPage: Integer): TCompareOutput;
+function RunTextReplacement(Owner: TForm; const Theme: TChromeTheme; Session: TPdfSession;
+  const Options: TTextReplaceOptions; out OutputPdf: TBytes; out Report: TTextReplaceReport): Boolean;
 procedure SendToPrinter(Owner: TForm; Session: TPdfSession; Device: HDC; const Config: TPrintConfig);
 
 implementation
 
 uses Classes, Math, Controls, StdCtrls, ExtCtrls, Dialogs, ComCtrls, Graphics, pcbase,
-  pcdocument, pcview, pcstructure, pccomparecomments, pccomparereport;
+  pcdocument, pcview, pcstructure, pccomparecomments, pccomparereport, pcdialogs;
 
 type
   TCompareTaskKind = (ctCompare, ctMark, ctReport);
@@ -61,6 +63,23 @@ type
   public
     Problem: string;
     constructor Create(Session: TPdfSession; Device: HDC; const Config: TPrintConfig);
+  end;
+
+  TTextReplaceTask = class(TThread)
+  private
+    FData, FOutput: TBytes;
+    FPassword: UTF8String;
+    FOptions: TTextReplaceOptions;
+    FReport: TTextReplaceReport;
+    FCancel: THandle;
+    FProblem: string;
+    FCancelled: Boolean;
+    function Poll: Boolean;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(Session: TPdfSession; const Options: TTextReplaceOptions);
+    destructor Destroy; override;
   end;
 
   TReportForm = class(TForm)
@@ -978,6 +997,73 @@ begin
     if Progress.FTask.Problem <> '' then raise EPdf.Create(Progress.FTask.Problem);
   finally
     Progress.Free;
+  end;
+end;
+
+constructor TTextReplaceTask.Create(Session: TPdfSession; const Options: TTextReplaceOptions);
+begin
+  inherited Create(True);
+  FData := Session.Doc.Bytes;
+  FPassword := Session.Doc.Password;
+  FOptions := Options;
+  FCancel := CreateEventW(nil, True, False, nil);
+  if FCancel = 0 then RaiseLastOSError;
+  Start;
+end;
+
+destructor TTextReplaceTask.Destroy;
+begin
+  Terminate;
+  if FCancel <> 0 then SetEvent(FCancel);
+  inherited Destroy;
+  if FCancel <> 0 then CloseHandle(FCancel);
+end;
+
+function TTextReplaceTask.Poll: Boolean;
+begin
+  Result := Finished;
+end;
+
+procedure TTextReplaceTask.Execute;
+var
+  Doc: TPdfDocument;
+begin
+  InitWorker;
+  Doc := nil;
+  try
+    try
+      Doc := TPdfDocument.Create(FData, FPassword);
+      FOutput := ReplaceTextMatches(Doc, nil, FOptions, FReport, FCancel);
+    except
+      on E: EPdfRenderCancelled do FCancelled := True;
+      on E: Exception do FProblem := E.Message;
+    end;
+  finally
+    Doc.Free;
+  end;
+end;
+
+function RunTextReplacement(Owner: TForm; const Theme: TChromeTheme; Session: TPdfSession;
+  const Options: TTextReplaceOptions; out OutputPdf: TBytes; out Report: TTextReplaceReport): Boolean;
+var
+  Task: TTextReplaceTask;
+begin
+  Result := False;
+  OutputPdf := nil;
+  Report := Default(TTextReplaceReport);
+  Task := TTextReplaceTask.Create(Session, Options);
+  try
+    if WaitForSingleObject(Task.Handle, 40) <> WAIT_OBJECT_0 then
+      if not WaitForPdfWork(Owner, Theme, @Task.Poll, 'Replacing text',
+        'Checking and updating editable page text…', 'Cancel') then Exit;
+    Task.WaitFor;
+    if Task.FProblem <> '' then raise EPdf.Create(Task.FProblem);
+    if Task.FCancelled then Exit;
+    OutputPdf := Task.FOutput;
+    Report := Task.FReport;
+    Result := True;
+  finally
+    Task.Free;
   end;
 end;
 

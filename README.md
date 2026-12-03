@@ -52,6 +52,8 @@ Open **Accessibility properties** to review the document checks. Select a failed
 
 **Edit a PDF → Edit text and images** selects artwork on the page. Drag it or a corner, or press `Shift+F10` for transforms, reversible cropping, export and other actions. **Choose artwork** reaches the same menu from the keyboard. **Document properties → Initial View** controls how the saved PDF opens.
 
+Press `Ctrl+Shift+H` to open **Find and replace**. Select a match with `Ctrl+G` or choose **Replace all**. Replacement uses the original text object's font. The result counts skipped matches, including text saved as scanned overlays or matches spanning unsupported text objects. Undo restores one replacement or the entire batch. Automation exposes the operation as `text_replace`.
+
 **Export a PDF** writes editable DOCX text, HTML with inline images, Markdown, RTF, or a PowerPoint presentation with one page image per slide. **Redact a PDF** marks rectangles or text matches. **Export redacted copy → Preserve unmarked text** removes marked content from a new file and retains text outside those areas. Choose **Image-only copy** when the source uses shared or partly covered graphics that cannot be removed without changing surrounding content. Image-only copies contain page pixels.
 
 ## Automation

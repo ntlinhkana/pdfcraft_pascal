@@ -30,7 +30,7 @@ type
     daCommentLock, daCommentHistory, daCommentImport, daCommentExport, daCommentExportSelected,
     daCommentAuthor, daFillInitials, daFillText, daFillDate, daFillCheck, daFillCross,
     daFillDot, daFillLine, daFillLock, daFillPreferences, daFillMove, daPrintArea, daPreviousView,
-    daNextView, daEnhanceScan, daScrollSpeed, daA11yAlt);
+    daNextView, daEnhanceScan, daScrollSpeed, daA11yAlt, daFindReplace);
   TToolMode = (tmAll, tmRead, tmEdit, tmConvert, tmSign);
   TInspectorSection = (isPages, isBookmarks, isComments, isFields, isLayers, isAttachments);
 
@@ -71,7 +71,7 @@ type
     FMenu: TPopupMenu;
     FTabPopup: TPopupMenu;
     FLayoutMenu, FPageMenu, FArtworkMenu, FReviewMenu: TPopupMenu;
-    FHeader, FBar, FFindBar, FOrganizerBar, FBody, FTools, FInspector: TPanel;
+    FHeader, FBar, FFindBar, FReplaceBar, FOrganizerBar, FBody, FTools, FInspector: TPanel;
     FStatusBand, FInspectorRail, FInspectorPages, FInspectorHeader, FRailNavigation: TPanel;
     FReader, FFormBand, FQuickTools, FCommandsTray, FBarSeparator, FHome, FHomeGreeting, FStartCard, FHomeCard,
       FRecentPanel, FRecentHeader: TPanel;
@@ -81,7 +81,7 @@ type
     FTabs: TDocumentStrip;
     FThemeButton, FHomeButton, FPaletteButton, FInfoButton, FSaveButton, FSaveAsButton, FPrintButton: TChromeButton;
     FHighlightButton, FSelectButton, FHandButton, FToolsBack: TChromeButton;
-    FFindCaseButton, FFindWordButton: TChromeButton;
+    FFindCaseButton, FFindWordButton, FReplaceOne, FReplaceAll: TChromeButton;
     FHomeCards: array[0..5] of TChromeButton;
     FStartButtons: array[0..3] of TChromeButton;
     FModeButtons: array[TToolMode] of TChromeButton;
@@ -99,7 +99,7 @@ type
     FCommentStamp: string;
     FToolList, FFields, FLayers, FAttachments, FRecentList: TListBox;
     FRecentFiles: TStringList;
-    FPageBox, FZoomBox, FFind, FOutlineFind, FCommentFind: TEdit;
+    FPageBox, FZoomBox, FFind, FReplaceText, FOutlineFind, FCommentFind: TEdit;
     FUpdateTimer, FAutoSave, FWatchTimer: TTimer;
     FFindWorker: TPdfFindWorker;
     FMatches: TTextMatches;
@@ -114,7 +114,7 @@ type
     FFindInputAt, FFindStartedAt, FFindFirstAt: QWord;
     FFindFollowing, FFindPending: Boolean;
     FInitialized, FChanging, FNeedsInspector, FDark, FOrganizing, FReading, FFull: Boolean;
-    FToolsShown, FInspectorShown, FFindShown: Boolean;
+    FToolsShown, FInspectorShown, FFindShown, FReplaceShown: Boolean;
     FNormalBounds: TRect;
     FNormalState: TWindowState;
     FDefaultLayout: TViewLayout;
@@ -188,6 +188,8 @@ type
     procedure ChooseArtwork;
     procedure RedactionAction(CommandAction: TDesktopAction);
     procedure FindChanged(Sender: TObject);
+    procedure UpdateReplaceButtons;
+    procedure ReplaceFound(Sender: TObject);
     procedure FindOption(Sender: TObject);
     procedure FindReady(var Message: TLMessage); message FindReadyMessage;
     procedure FindKey(Sender: TObject; var Key: Word; Shift: TShiftState);
@@ -278,7 +280,7 @@ implementation
 
 uses Windows, Math, StrUtils, Clipbrd, ShellApi, LCLIntf, Base64, pcpages, pcocr, pcocrview,
   pcprinting, pcextradialogs, pcforms, pcicons, pcgeometry, pcredactview, pcinitialview, pcprintview, pcsource,
-  pcfillmarks, pcfilldialog, pcscanclean, pcscancleanview;
+  pcfillmarks, pcfilldialog, pcscanclean, pcscancleanview, pcmpedittext;
 
 type
   TArtworkMenuAction = (amMove, amRotate, amRotateAngle, amFlipHorizontal, amFlipVertical,
@@ -315,7 +317,7 @@ const
     'Import comments…', 'Export comments…', 'Export selected comments…', 'Comment author…',
     'Place initials…', 'Type form text…', 'Place date', 'Place checkmark', 'Place cross', 'Place dot',
     'Place line', 'Lock Fill & Sign items', 'Fill & Sign settings…', 'Move or resize placed item…', 'Print selected area',
-    'Previous view', 'Next view', 'Enhance scanned file…', 'Scroll speed…', 'Add alternate text…');
+    'Previous view', 'Next view', 'Enhance scanned file…', 'Scroll speed…', 'Add alternate text…', 'Find and replace');
 
   HomeTools: array[0..18] of TDesktopAction = (
     daExportText, daTypedSignature, daEditContent, daNew, daCombine, daOrganize,
@@ -325,8 +327,8 @@ const
     daFind, daFitPage, daFitWidth, daContinuous, daSingle, daTwoUp, daViewRotate,
     daHand, daSelect, daAccessibleText, daRead, daFull, daPrint, daPrintArea, daTwoUpContinuous,
     daTwoUpCover, daTwoUpContinuousCover, daFitHeight);
-  EditorTools: array[0..23] of TDesktopAction = (
-    daEditContent, daChooseArtwork, daEditText, daAddText, daAddImage, daAddLink, daDecorate, daOrganize, daCrop,
+  EditorTools: array[0..24] of TDesktopAction = (
+    daEditContent, daChooseArtwork, daEditText, daFindReplace, daAddText, daAddImage, daAddLink, daDecorate, daOrganize, daCrop,
     daRotatePages, daDeletePages, daInsertBlank, daInsertPdf, daNote, daHighlight,
     daUnderline, daStrikeout, daLine, daSquare, daCircle, daInk, daTextBox, daLayer, daSanitize);
   ConvertTools: array[0..12] of TDesktopAction = (
@@ -378,7 +380,8 @@ const
     'comment.lock', 'comment.history', 'comment.import', 'comment.export', 'comment.export-selected',
     'comment.author', 'sign.fill.initials', 'sign.fill.text', 'sign.fill.date', 'sign.fill.check',
     'sign.fill.cross', 'sign.fill.dot', 'sign.fill.line', 'sign.fill.lock', 'sign.fill.preferences', 'sign.fill.move',
-    'doc.print-area', 'view.previous_view', 'view.next_view', 'ocr.enhance', 'view.scroll_speed', 'a11y.alt_text');
+    'doc.print-area', 'view.previous_view', 'view.next_view', 'ocr.enhance', 'view.scroll_speed', 'a11y.alt_text',
+    'edit.replace');
   LayoutNames: array[TViewLayout] of string = ('continuous', 'single', 'two-up', 'two-up-continuous',
     'two-up-cover', 'two-up-continuous-cover');
   ScrollSpeedNames: array[TScrollSpeed] of string = ('Slow', 'Normal', 'Fast');
@@ -581,6 +584,7 @@ begin
   Key(daRedo, VK_Y, [ssCtrl]);
   Key(daCopy, VK_C, [ssCtrl]);
   Key(daFind, VK_F, [ssCtrl]);
+  Key(daFindReplace, VK_H, [ssCtrl, ssShift]);
   Key(daFindNext, VK_G, [ssCtrl]);
   Key(daFindPrevious, VK_G, [ssCtrl, ssShift]);
   Key(daPalette, VK_K, [ssCtrl]);
@@ -595,7 +599,7 @@ begin
   Put('&File', [daOpen, daNew, daFromText, daFromImage, daFromClipboard, daSave, daSaveAs,
     daClose, daCloseAll, daReopen, daReveal, daRenameTab, daReloadFile, daRevisions,
     daProperties, daPrint, daPrintArea, daQuit]);
-  Put('&Edit', [daUndo, daRedo, daCopy, daFind, daFindNext, daFindPrevious, daPalette,
+  Put('&Edit', [daUndo, daRedo, daCopy, daFind, daFindReplace, daFindNext, daFindPrevious, daPalette,
     daEditContent, daChooseArtwork, daAddText, daEditText, daAddImage, daAddLink, daDecorate]);
   Put('&View', [daContinuous, daSingle, daTwoUp, daTwoUpContinuous, daTwoUpCover, daTwoUpContinuousCover,
     daFitPage, daFitWidth, daFitHeight, daZoomIn, daZoomOut,
@@ -776,6 +780,19 @@ begin
     FFindWordButton.Style := cbOutline;
     FFindCount := AddLabel(Self, FFindBar, '', X + 123, 13);
     FFindCount.AccessibleName := 'Search results';
+
+    FReplaceBar := AddPanel(Self, Self, alTop, 43);
+    FReplaceBar.Top := 139;
+    AddLabel(Self, FReplaceBar, 'Replace with', 14, 13, True);
+    FReplaceText := TEdit.Create(Self);
+    FReplaceText.Parent := FReplaceBar;
+    FReplaceText.SetBounds(137, 8, 253, 28);
+    FReplaceText.AccessibleName := 'Replace with';
+    FReplaceText.OnKeyDown := @FindKey;
+    FReplaceOne := ButtonAt(Self, FReplaceBar, 'Replace match', 397, 5, 125, @ReplaceFound);
+    FReplaceOne.Style := cbOutline;
+    FReplaceAll := ButtonAt(Self, FReplaceBar, 'Replace all', 530, 5, 111, @ReplaceFound);
+    FReplaceAll.Style := cbOutline;
 
     FBody := AddPanel(Self, Self, alClient, 0);
     FTools := AddPanel(Self, FBody, alLeft, EnsureRange(FSettings.Data.Get('tools_width',
@@ -1236,6 +1253,8 @@ begin
     FStatusBand.Visible := ((FLastError <> '') or (FStatusUntil > GetTickCount64) or
       (FViewer.Mode = 'fill-sign') or (FViewer.Mode = 'print area')) and not FReading;
     FFindBar.Visible := HasDocument and FFindShown;
+    FReplaceBar.Visible := FFindBar.Visible and FReplaceShown and AllowAction(daFindReplace);
+    UpdateReplaceButtons;
     FOrganizerBar.Visible := HasDocument and FOrganizing and not FReading;
     FGrid.Visible := FOrganizerBar.Visible;
     FViewer.Visible := HasDocument and not FGrid.Visible;
@@ -1644,6 +1663,7 @@ end;
 procedure TMainWindow.HideFind(Sender: TObject);
 begin
   FFindShown := False;
+  FReplaceShown := False;
   FindChanged(Self);
   ChangeVisibility;
   if FViewer.CanFocus then FViewer.SetFocus;
@@ -1964,7 +1984,7 @@ begin
     daAddText, daAddImage, daAddLink, daDecorate, daAddAttachment, daDeleteAttachment, daLanguage,
     daSanitize, daReduce, daEditContent, daChooseArtwork, daFillLock, daEnhanceScan, daA11yAlt:
       Result := pcModify in S.Doc.Access.Allowed;
-    daEditText: Result := [pcCopy, pcModify] <= S.Doc.Access.Allowed;
+    daEditText, daFindReplace: Result := [pcCopy, pcModify] <= S.Doc.Access.Allowed;
     daFlatten: Result := [pcModify, pcForm, pcComment] <= S.Doc.Access.Allowed;
     daPrint, daPrintArea: Result := pcPrint in S.Doc.Access.Allowed;
     daCompare: Result := pcCopy in S.Doc.Access.Allowed;
@@ -2505,6 +2525,7 @@ begin
   FFindAt := -1;
   FFindFollowing := True;
   FFindCount.Caption := '';
+  UpdateReplaceButtons;
   Session := ActiveSession;
   if (FQuery = '') or not FFindShown or (Session = nil) then
   begin
@@ -2538,6 +2559,59 @@ begin
   Option.Selected := not Option.Selected;
   FindChanged(Self);
   if FFind.CanFocus then FFind.SetFocus;
+end;
+
+procedure TMainWindow.UpdateReplaceButtons;
+var
+  Available: Boolean;
+begin
+  if FReplaceOne = nil then Exit;
+  Available := FFindShown and FReplaceShown and AllowAction(daFindReplace);
+  FReplaceOne.Enabled := Available and (FFindAt >= 0) and (FFindAt < Length(FMatches));
+  FReplaceAll.Enabled := Available and (Length(FMatches) > 0);
+end;
+
+procedure TMainWindow.ReplaceFound(Sender: TObject);
+var
+  Session: TPdfSession;
+  Options: TTextReplaceOptions;
+  Report: TTextReplaceReport;
+  OutputPdf: TBytes;
+  Skip: TTextReplaceSkip;
+  SkipCount, Version: Integer;
+  Operation, Notice: string;
+begin
+  Session := ActiveSession;
+  if (Session = nil) or not AllowAction(daFindReplace) then Exit;
+  Options := Default(TTextReplaceOptions);
+  Options.FindText := FQuery;
+  Options.Replacement := FReplaceText.Text;
+  Options.MatchCase := FFindCaseButton.Selected;
+  Options.WholeWords := FFindWordButton.Selected;
+  Options.All := Sender = FReplaceAll;
+  if Options.All then Operation := 'Replace all'
+  else
+  begin
+    if (FFindAt < 0) or (FFindAt >= Length(FMatches)) then Exit;
+    Options.Page := FMatches[FFindAt].Page;
+    Options.Start := FMatches[FFindAt].Start;
+    Operation := 'Replace text';
+  end;
+  Version := Session.Version;
+  try
+    if not RunTextReplacement(Self, FTheme, Session, Options, OutputPdf, Report) then Exit;
+    if (ActiveSession <> Session) or (Session.Version <> Version) then
+      raise EPdf.Create('The document changed while preparing text replacement. Run the search again.');
+    Session.Change(Operation, OutputPdf);
+    if Session.Version <> Version then SyncView;
+    SkipCount := 0;
+    for Skip := Low(TTextReplaceSkip) to High(TTextReplaceSkip) do Inc(SkipCount, Report.Skipped[Skip]);
+    Notice := Format('%d replaced, %d skipped', [Report.Replaced, SkipCount]);
+    if Length(Report.Refusals) > 0 then Notice := Notice + UTF8String(' · ') + Report.Refusals[0];
+    UpdateStatus(Notice);
+  except
+    on E: Exception do ShowError(E.Message);
+  end;
 end;
 
 procedure TMainWindow.FindReady(var Message: TLMessage);
@@ -2584,6 +2658,7 @@ begin
     FFindCount.Caption := FFindCount.Caption + UTF8String('  ·  Result limit');
   if Progress.Unreadable <> 0 then FFindCount.Caption := FFindCount.Caption +
     Format('  ·  %d unreadable', [Progress.Unreadable]);
+  UpdateReplaceButtons;
 end;
 
 procedure TMainWindow.StepMatch(Delta: Integer);
@@ -2604,10 +2679,7 @@ begin
     else if Sender = FCommentFind then FCommentFind.Clear
     else
     begin
-      FFindShown := False;
-      FindChanged(Self);
-      ChangeVisibility;
-      if FViewer.CanFocus then FViewer.SetFocus;
+      HideFind(Self);
     end;
     Key := 0;
   end
@@ -2620,6 +2692,10 @@ begin
     else if Sender = FCommentFind then
     begin
       if FCommentList.CanFocus then FCommentList.SetFocus;
+    end
+    else if Sender = FReplaceText then
+    begin
+      if FReplaceOne.Enabled then ReplaceFound(FReplaceOne);
     end
     else if ssShift in Shift then StepMatch(-1)
     else StepMatch(1);
@@ -3749,9 +3825,10 @@ begin
         Clipboard.AsText := FViewer.SelectedText;
         UpdateStatus('Copied selected text');
       end;
-    daFind:
+    daFind, daFindReplace:
       begin
         FFindShown := True;
+        FReplaceShown := CommandAction = daFindReplace;
         FOrganizing := False;
         ChangeVisibility;
         FFind.SetFocus;

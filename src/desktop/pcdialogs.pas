@@ -38,6 +38,8 @@ function PasswordDialog(Owner: TForm; const Title: string; out Password: string)
 function ChooseSavePath(Owner: TForm; const Suggested, Filter, Extension, StartFolder: string;
   const Theme: TChromeTheme; out Target: string): Boolean;
 function WaitForPdfValidation(Owner: TForm; const Theme: TChromeTheme; Poll: TValidationPoll): Boolean;
+function WaitForPdfWork(Owner: TForm; const Theme: TChromeTheme; Poll: TValidationPoll;
+  const Title, Detail, CancelText: string): Boolean;
 function RecoverChangesDialog(Owner: TForm; const DocumentTitle: string): Boolean;
 function ConfirmPdfAction(Owner: TForm; const Title, Detail, MainLabel, SecondLabel: string;
   IncludeCancel: Boolean; const Theme: TChromeTheme): Integer;
@@ -105,17 +107,18 @@ type
       const Theme: TChromeTheme);
   end;
 
-  TSaveValidationForm = class(TForm)
+  TPdfWorkForm = class(TForm)
   private
     FPoll: TValidationPoll;
     FTimer: TTimer;
     FError: string;
     procedure Check(Sender: TObject);
-    procedure CancelSave(Sender: TObject);
+    procedure CancelWork(Sender: TObject);
   protected
     procedure KeyDown(var Key: Word; Shift: TShiftState); override;
   public
-    constructor CreateValidation(AOwner: TForm; const Theme: TChromeTheme; Poll: TValidationPoll);
+    constructor CreateProgress(AOwner: TForm; const Theme: TChromeTheme; Poll: TValidationPoll;
+      const Title, Detail, CancelText: string);
   end;
 
   TPaletteForm = class(TForm)
@@ -149,15 +152,15 @@ type
 function DocumentsFolder(Owner: HWND; Kind: Integer; Token: THandle; Flags: DWORD; Path: PWideChar): HResult;
   stdcall; external 'shell32.dll' name 'SHGetFolderPathW';
 
-constructor TSaveValidationForm.CreateValidation(AOwner: TForm; const Theme: TChromeTheme;
-  Poll: TValidationPoll);
+constructor TPdfWorkForm.CreateProgress(AOwner: TForm; const Theme: TChromeTheme; Poll: TValidationPoll;
+  const Title, Detail, CancelText: string);
 var
   Notice: TLabel;
   CancelButton: TChromeButton;
 begin
   inherited CreateNew(AOwner);
   FPoll := Poll;
-  Caption := 'Saving PDF';
+  Caption := Title;
   Position := poOwnerFormCenter;
   BorderStyle := bsDialog;
   ClientWidth := 390;
@@ -169,15 +172,15 @@ begin
   Notice := TLabel.Create(Self);
   Notice.Parent := Self;
   Notice.SetBounds(16, 18, 358, 30);
-  Notice.Caption := 'Checking the PDF before replacing the file…';
+  Notice.Caption := Detail;
   CancelButton := TChromeButton.Create(Self);
   CancelButton.Parent := Self;
   CancelButton.UseTheme(Theme);
   CancelButton.SetBounds(261, 56, 113, 32);
-  CancelButton.Caption := 'Cancel save';
+  CancelButton.Caption := CancelText;
   CancelButton.AccessibleName := CancelButton.Caption;
   CancelButton.Style := cbOutline;
-  CancelButton.OnClick := @CancelSave;
+  CancelButton.OnClick := @CancelWork;
   ActiveControl := CancelButton;
   FTimer := TTimer.Create(Self);
   FTimer.Interval := 25;
@@ -185,7 +188,7 @@ begin
   FTimer.Enabled := True;
 end;
 
-procedure TSaveValidationForm.Check(Sender: TObject);
+procedure TPdfWorkForm.Check(Sender: TObject);
 begin
   try
     if not FPoll() then Exit;
@@ -201,27 +204,34 @@ begin
   end;
 end;
 
-procedure TSaveValidationForm.CancelSave(Sender: TObject);
+procedure TPdfWorkForm.CancelWork(Sender: TObject);
 begin
   FTimer.Enabled := False;
   ModalResult := mrCancel;
 end;
 
-procedure TSaveValidationForm.KeyDown(var Key: Word; Shift: TShiftState);
+procedure TPdfWorkForm.KeyDown(var Key: Word; Shift: TShiftState);
 begin
   if Key <> VK_ESCAPE then inherited KeyDown(Key, Shift)
   else
   begin
     Key := 0;
-    CancelSave(Self);
+    CancelWork(Self);
   end;
 end;
 
 function WaitForPdfValidation(Owner: TForm; const Theme: TChromeTheme; Poll: TValidationPoll): Boolean;
-var
-  Dialog: TSaveValidationForm;
 begin
-  Dialog := TSaveValidationForm.CreateValidation(Owner, Theme, Poll);
+  Result := WaitForPdfWork(Owner, Theme, Poll, 'Saving PDF',
+    'Checking the PDF before replacing the file…', 'Cancel save');
+end;
+
+function WaitForPdfWork(Owner: TForm; const Theme: TChromeTheme; Poll: TValidationPoll;
+  const Title, Detail, CancelText: string): Boolean;
+var
+  Dialog: TPdfWorkForm;
+begin
+  Dialog := TPdfWorkForm.CreateProgress(Owner, Theme, Poll, Title, Detail, CancelText);
   try
     Result := Dialog.ShowModal = mrOk;
     if Dialog.FError <> '' then raise EPdf.Create(Dialog.FError);
