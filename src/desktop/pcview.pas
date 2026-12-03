@@ -150,6 +150,7 @@ type
     procedure SetOffset(X, Y: Integer; TrackPage: Boolean = True; FromWheel: Boolean = False);
     procedure SetPage(Value: Integer);
     procedure NavigatePage(Value: Integer);
+    function TurnAtVerticalEdge(Direction: Integer): Boolean;
     procedure SetZoom(Value: Double);
     procedure SetLayout(Value: TViewLayout);
     procedure SetRightBinding(Value: Boolean);
@@ -1056,6 +1057,31 @@ procedure TPageView.NavigatePage(Value: Integer);
 begin
   if Assigned(FOnNavigate) then FOnNavigate(Self, Value)
   else Page := Value;
+end;
+
+function TPageView.TurnAtVerticalEdge(Direction: Integer): Boolean;
+var
+  First, Next: Integer;
+begin
+  Result := False;
+  if (FLayout in FlowLayouts) or (Direction = 0) then Exit;
+  First := SpreadStart(FPage - 1);
+  if Direction > 0 then
+  begin
+    if FOffsetY < FDocH - ClientHeight then Exit;
+    Next := SpreadEnd(First) + 1;
+    if Next >= Length(FSize) then Exit;
+  end
+  else
+  begin
+    if (FOffsetY > 0) or (First = 0) then Exit;
+    Next := SpreadStart(First - 1);
+  end;
+  NavigatePage(Next + 1);
+  // Going backwards returns to the reading edge of the previous spread.
+  if Direction < 0 then SetOffset(FOffsetX, FDocH - ClientHeight, False);
+  FLastWheelTime := 0;
+  Result := True;
 end;
 
 procedure TPageView.SetZoom(Value: Double);
@@ -2099,12 +2125,8 @@ begin
     Zoom := FFit * Power(1.15, WheelDelta / 120)
   else if ssShift in Shift then
     AnimateWheel(WheelPixels(-WheelDelta, True), 0)
-  else if not (FLayout in FlowLayouts) and (FDocH <= ClientHeight) then
-  begin
-    if WheelDelta < 0 then Page := SpreadEnd(SpreadStart(Page - 1)) + 2
-    else if WheelDelta > 0 then Page := SpreadStart(Max(0, SpreadStart(Page - 1) - 1)) + 1;
-  end
-  else AnimateWheel(0, WheelPixels(-WheelDelta, False));
+  else if not TurnAtVerticalEdge(-Sign(WheelDelta)) then
+    AnimateWheel(0, WheelPixels(-WheelDelta, False));
 end;
 
 function TPageView.DoMouseWheelHorz(Shift: TShiftState; WheelDelta: Integer; MousePos: TPoint): Boolean;
@@ -2177,8 +2199,8 @@ begin
       VK_NEXT: NavigatePage(Page + 1);
       VK_HOME: NavigatePage(1);
       VK_END: NavigatePage(FSession.Doc.PageCount);
-      VK_UP: SetOffset(FOffsetX, FOffsetY - Distance);
-      VK_DOWN: SetOffset(FOffsetX, FOffsetY + Distance);
+      VK_UP: if not TurnAtVerticalEdge(-1) then SetOffset(FOffsetX, FOffsetY - Distance);
+      VK_DOWN: if not TurnAtVerticalEdge(1) then SetOffset(FOffsetX, FOffsetY + Distance);
       VK_LEFT: SetOffset(FOffsetX - Distance, FOffsetY);
       VK_RIGHT: SetOffset(FOffsetX + Distance, FOffsetY);
       else
