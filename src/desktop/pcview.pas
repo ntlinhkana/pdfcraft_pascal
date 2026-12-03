@@ -95,7 +95,7 @@ type
     FScrollClock: TScrollFrameClock;
     FScrollTime, FScrollFrequency, FLastWheelTime: Int64;
     FScrollSequence: WParam;
-    FScrollTarget: TPoint;
+    FScrollTarget, FPendingWheel: TPoint;
     FScrollX, FScrollY: Double;
     FLayoutWidth, FLayoutHeight, FDisplayPPI: Integer;
     FWheelBurst: Integer;
@@ -143,6 +143,7 @@ type
     procedure ScrollFrame(var Message: TLMessage); message ScrollFrameMessage;
     function WheelPixels(Delta: Integer; Horizontal: Boolean): Integer;
     procedure AnimateWheel(X, Y: Integer);
+    procedure ApplyWheelInput(Current: Int64);
     procedure SetScrollSpeed(Value: TScrollSpeed);
     procedure StopWheelScroll;
     procedure ReadDimensions;
@@ -1988,6 +1989,7 @@ begin
   if not FWheelAnimating then Exit;
   if (FOffsetX <> FScrollTarget.X) or (FOffsetY <> FScrollTarget.Y) then
     Inc(FScrollStatistics.Interruptions);
+  FPendingWheel := Types.Point(0, 0);
   FWheelAnimating := False;
   if FScrollClock <> nil then FScrollClock.Disable;
 end;
@@ -2016,10 +2018,47 @@ end;
 
 procedure TPageView.AnimateWheel(X, Y: Integer);
 var
-  Started: Boolean;
   Current: Int64;
+begin
+  if (X = 0) and (Y = 0) then Exit;
+  Inc(FScrollStatistics.Inputs);
+  if not FWheelAnimating then
+  begin
+    if (FScrollFrequency <= 0) or not ScrollAnimationAllowed then
+    begin
+      Inc(FScrollStatistics.DeltaX, X);
+      Inc(FScrollStatistics.DeltaY, Y);
+      SetOffset(FOffsetX + X, FOffsetY + Y);
+      Exit;
+    end;
+    if FScrollClock = nil then
+      try
+        FScrollClock := TScrollFrameClock.Create;
+      except
+        on EOSError do
+        begin
+          SetOffset(FOffsetX + X, FOffsetY + Y);
+          Exit;
+        end;
+      end;
+    FScrollTarget := Types.Point(FOffsetX, FOffsetY);
+    FScrollX := FOffsetX;
+    FScrollY := FOffsetY;
+    QueryPerformanceCounter(Current);
+    FScrollTime := Current - FScrollFrequency div 60;
+    FWheelAnimating := True;
+    FScrollSequence := FScrollClock.Enable(Handle, MonitorRefreshRate(Handle));
+  end;
+  // A precision wheel may divide a single detent among several messages in
+  // one frame. Preserve the distance, then classify the combined gesture.
+  FPendingWheel.X := EnsureRange(Int64(FPendingWheel.X) + X, Low(Integer), High(Integer));
+  FPendingWheel.Y := EnsureRange(Int64(FPendingWheel.Y) + Y, Low(Integer), High(Integer));
+end;
+
+procedure TPageView.ApplyWheelInput(Current: Int64);
+var
+  X, Y, PendingLimit: Integer;
   Elapsed, Gain: Double;
-  PendingLimit: Integer;
 
   function NewTarget(Target, Offset, Delta, Maximum: Integer): Integer;
   var
@@ -2031,17 +2070,10 @@ var
     Result := EnsureRange(Int64(Offset) + Pending, 0, Max(0, Maximum));
   end;
 begin
+  X := FPendingWheel.X;
+  Y := FPendingWheel.Y;
   if (X = 0) and (Y = 0) then Exit;
-  Inc(FScrollStatistics.Inputs);
-  if not FWheelAnimating and ((FScrollFrequency <= 0) or not ScrollAnimationAllowed) then
-  begin
-    Inc(FScrollStatistics.DeltaX, X);
-    Inc(FScrollStatistics.DeltaY, Y);
-    SetOffset(FOffsetX + X, FOffsetY + Y);
-    Exit;
-  end;
-  Started := not FWheelAnimating;
-  QueryPerformanceCounter(Current);
+  FPendingWheel := Types.Point(0, 0);
   Elapsed := (Current - FLastWheelTime) / FScrollFrequency;
   if (FLastWheelTime = 0) or (Elapsed >= 0.30) or
     (Sign(X) * FLastWheelDirection.X < 0) or (Sign(Y) * FLastWheelDirection.Y < 0) then
@@ -2054,33 +2086,8 @@ begin
   PendingLimit := MulDiv(16384, FDisplayPPI, 96);
   Inc(FScrollStatistics.DeltaX, Round(X * Gain));
   Inc(FScrollStatistics.DeltaY, Round(Y * Gain));
-  if Started then FScrollTarget := Types.Point(FOffsetX, FOffsetY);
   FScrollTarget.X := NewTarget(FScrollTarget.X, FOffsetX, X, FDocW - ClientWidth);
   FScrollTarget.Y := NewTarget(FScrollTarget.Y, FOffsetY, Y, FDocH - ClientHeight);
-  if (FScrollTarget.X = FOffsetX) and (FScrollTarget.Y = FOffsetY) then
-  begin
-    StopWheelScroll;
-    Exit;
-  end;
-  if Started then
-  begin
-    if FScrollClock = nil then
-      try
-        FScrollClock := TScrollFrameClock.Create;
-      except
-        on EOSError do
-        begin
-          SetOffset(FScrollTarget.X, FScrollTarget.Y);
-          Exit;
-        end;
-      end;
-    FScrollX := FOffsetX;
-    FScrollY := FOffsetY;
-    // The reference pays one nominal frame of motion when the wheel starts.
-    FScrollTime := Current - FScrollFrequency div 60;
-    FWheelAnimating := True;
-    FScrollSequence := FScrollClock.Enable(Handle, MonitorRefreshRate(Handle));
-  end;
 end;
 
 procedure TPageView.ScrollFrame(var Message: TLMessage);
@@ -2096,6 +2103,7 @@ begin
   if not FWheelAnimating or (Message.WParam <> FScrollSequence) then Exit;
   try
     QueryPerformanceCounter(Current);
+    ApplyWheelInput(Current);
     Step := 1 - Exp(-Min(0.1, (Current - FScrollTime) / FScrollFrequency) / ResponseTime);
     FScrollTime := Current;
     FScrollX := FScrollX + (FScrollTarget.X - FScrollX) * Step;
