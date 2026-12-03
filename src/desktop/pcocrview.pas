@@ -14,32 +14,9 @@ function RunOcrFolder(Owner: TForm; const Source, Destination: string;
 implementation
 
 uses Windows, Types, Math, StrUtils, Controls, Graphics, StdCtrls, ExtCtrls, ComCtrls, Dialogs,
-  LCLType, fpjson, pcdocument, pcedits, pcdialogs, pcview;
+  LCLType, fpjson, pcdocument, pcedits, pcdialogs, pcview, pcocrjobs;
 
 type
-  TOcrTask = class(TThread)
-  private
-    FData: TBytes;
-    FPassword: UTF8String;
-    FPages: TIntArray;
-    FOptions: TOcrOptions;
-    FHasRegion: Boolean;
-    FRegion: TPdfRect;
-    FCompleted: LongInt;
-    FCancelEvent: THandle;
-  protected
-    procedure Execute; override;
-  public
-    Recognized: TOcrPages;
-    Problem: string;
-    constructor Create(Doc: TPdfDocument; const Pages: TIntArray;
-      const Options: TOcrOptions; HasRegion: Boolean; const Region: TPdfRect);
-    destructor Destroy; override;
-    procedure Cancel;
-    function AbortRequested: Boolean;
-    function Completed: Integer;
-  end;
-
   TFolderTask = class(TThread)
   private
     FSource, FDestination: string;
@@ -94,7 +71,7 @@ type
     FDestination: string;
     FOptions: TOcrOptions;
     FInitialPages: TIntArray;
-    FTask: TOcrTask;
+    FJob: QWord;
     FTimer: TTimer;
     FPreview: TOcrPreview;
     FPageList: TComboBox;
@@ -103,9 +80,11 @@ type
     FStatus: TLabel;
     FApply, FNext, FRegion, FUpdate, FCancel, FDictionaryButton: TButton;
     FPages: TOcrPages;
-    FUpdatingRegion, FClosing: Boolean;
+    FUpdatingRegion: Boolean;
     FPageIndex, FWordIndex: Integer;
     FSelectedRegion: TPdfRect;
+    procedure CancelWork;
+    procedure StartWork(const Pages: TIntArray; HasRegion: Boolean; const Region: TPdfRect);
     procedure BeginWork(Sender: TObject);
     procedure Poll(Sender: TObject);
     procedure FillWords;
@@ -146,82 +125,8 @@ type
     destructor Destroy; override;
   end;
 
-function CancelOcr(State: Pointer; Words: LongInt): LongBool; cdecl;
-begin
-  Result := TOcrTask(State).AbortRequested;
-end;
-
-constructor TOcrTask.Create(Doc: TPdfDocument; const Pages: TIntArray;
-  const Options: TOcrOptions; HasRegion: Boolean; const Region: TPdfRect);
-begin
-  inherited Create(True);
-  FData := Doc.Bytes;
-  FPassword := Doc.Password;
-  FPages := Pages;
-  FOptions := Options;
-  FHasRegion := HasRegion;
-  FRegion := Region;
-  FCancelEvent := CreateEventW(nil, True, False, nil);
-  if FCancelEvent = 0 then RaiseLastOSError;
-  Start;
-end;
-
-destructor TOcrTask.Destroy;
-begin
-  Cancel;
-  inherited Destroy;
-  if FCancelEvent <> 0 then CloseHandle(FCancelEvent);
-end;
-
-procedure TOcrTask.Cancel;
-begin
-  Terminate;
-  if FCancelEvent <> 0 then SetEvent(FCancelEvent);
-end;
-
-function TOcrTask.AbortRequested: Boolean;
-begin
-  Result := Terminated;
-end;
-
-function TOcrTask.Completed: Integer;
-begin
-  Result := InterlockedCompareExchange(FCompleted, 0, 0);
-end;
-
-procedure TOcrTask.Execute;
 var
-  Doc: TPdfDocument;
-  Engine: TOcrEngine;
-  I, N: Integer;
-begin
-  InitWorker;
-  Doc := nil;
-  Engine := nil;
-  try
-    try
-      Doc := TPdfDocument.Create(FData, FPassword);
-      Doc.Require(pcCopy);
-      Doc.Require(pcModify);
-      Engine := TOcrEngine.Create(FOptions, @CancelOcr, Self, FCancelEvent);
-      SetLength(Recognized, Length(FPages));
-      N := 0;
-      for I := 0 to High(FPages) do
-      begin
-        if Terminated then Exit;
-        Recognized[I] := Engine.Recognize(Doc, FPages[I], FRegion, FHasRegion);
-        Inc(N, Length(Recognized[I].Words));
-        if N > 400000 then raise EPdf.Create('This OCR review exceeds the word limit');
-        InterlockedIncrement(FCompleted);
-      end;
-    except
-      on E: Exception do Problem := E.Message;
-    end;
-  finally
-    Engine.Free;
-    Doc.Free;
-  end;
-end;
+  OcrWorker: TOcrWorker;
 
 constructor TFolderTask.Create(const Source, Destination: string; const Options: TOcrOptions);
 begin
@@ -581,23 +486,33 @@ end;
 
 destructor TOcrVerify.Destroy;
 begin
-  if FTimer <> nil then FTimer.Enabled := False;
-  if FTask <> nil then
-  begin
-    FTask.Cancel;
-    FTask.WaitFor;
-    FreeAndNil(FTask);
-  end;
+  CancelWork;
   FDictionary.Free;
   inherited Destroy;
+end;
+
+procedure TOcrVerify.CancelWork;
+begin
+  if FTimer <> nil then FTimer.Enabled := False;
+  if FJob <> 0 then
+  begin
+    OcrWorker.Cancel(FJob);
+    FJob := 0;
+  end;
+end;
+
+procedure TOcrVerify.StartWork(const Pages: TIntArray; HasRegion: Boolean; const Region: TPdfRect);
+begin
+  if OcrWorker = nil then OcrWorker := TOcrWorker.Create;
+  FJob := OcrWorker.Submit(FSession.Doc, Pages, FOptions, HasRegion, Region);
+  SetBusy(True);
+  FTimer.Enabled := True;
 end;
 
 procedure TOcrVerify.BeginWork(Sender: TObject);
 begin
   OnShow := nil;
-  FTask := TOcrTask.Create(FSession.Doc, FInitialPages, FOptions, False, Default(TPdfRect));
-  SetBusy(True);
-  FTimer.Enabled := True;
+  StartWork(FInitialPages, False, Default(TPdfRect));
 end;
 
 procedure TOcrVerify.SetStatus(const Value: string);
@@ -636,32 +551,29 @@ var
   RevisedWords: TOcrWords;
   Region: TPdfRect;
   X, Y: Double;
-  I, N: Integer;
+  I, N, Total: Integer;
   LabelText: string;
+  Value: TOcrResult;
 begin
-  if FTask = nil then Exit;
-  if not FTask.Finished then
+  if FJob = 0 then Exit;
+  if not OcrWorker.TakeResult(FJob, Value) then
   begin
-    SetStatus(Format('Recognizing  %d / %d', [FTask.Completed, Length(FTask.FPages)]));
+    if FUpdatingRegion then Total := 1 else Total := Length(FInitialPages);
+    SetStatus(Format('Recognizing  %d / %d', [OcrWorker.Completed(FJob), Total]));
     Exit;
   end;
-  FTask.WaitFor;
+  FJob := 0;
   FTimer.Enabled := False;
   try
-    if FTask.AbortRequested then
+    if Value.Problem <> '' then
     begin
-      SetStatus('OCR canceled');
-      Exit;
-    end;
-    if FTask.Problem <> '' then
-    begin
-      SetStatus(FTask.Problem);
+      SetStatus(Value.Problem);
       Exit;
     end;
     if FUpdatingRegion then
     begin
       Region := FSelectedRegion;
-      P := FTask.Recognized[0];
+      P := Value.Pages[0];
       if Length(P.Words) = 0 then
       begin
         SetStatus('No words found in this region');
@@ -691,7 +603,7 @@ begin
     end
     else
     begin
-      FPages := FTask.Recognized;
+      FPages := Value.Pages;
       FPageList.Items.BeginUpdate;
       try
         FPageList.Clear;
@@ -711,10 +623,8 @@ begin
     end;
     FillWords;
   finally
-    FreeAndNil(FTask);
     SetBusy(False);
     FUpdatingRegion := False;
-    if FClosing then ModalResult := mrCancel;
   end;
 end;
 
@@ -767,7 +677,7 @@ begin
   if FWordIndex > High(FPages[FPageIndex].Words) then Exit;
   FEdit.Text := FPages[FPageIndex].Words[FWordIndex].Value;
   FPreview.WordIndex := FWordIndex;
-  if FTask = nil then SetBusy(False);
+  if FJob = 0 then SetBusy(False);
 end;
 
 procedure TOcrVerify.PickPreview(Sender: TObject);
@@ -917,24 +827,16 @@ end;
 
 procedure TOcrVerify.ReadRegion(Sender: TObject);
 begin
-  if FTask <> nil then Exit;
+  if FJob <> 0 then Exit;
   if Sender = FPreview then FSelectedRegion := FPreview.Region;
   FUpdatingRegion := True;
-  FTask := TOcrTask.Create(FSession.Doc, TIntArray.Create(FPages[FPageIndex].Page), FOptions,
-    True, FSelectedRegion);
-  SetBusy(True);
-  FTimer.Enabled := True;
+  StartWork(TIntArray.Create(FPages[FPageIndex].Page), True, FSelectedRegion);
 end;
 
 procedure TOcrVerify.AllowClose(Sender: TObject; var CanClose: Boolean);
 begin
-  CanClose := FTask = nil;
-  if not CanClose then
-  begin
-    FClosing := True;
-    FTask.Cancel;
-    SetStatus('Canceling OCR…');
-  end;
+  CancelWork;
+  CanClose := True;
 end;
 
 procedure TOcrVerify.Accept(Sender: TObject);
@@ -1105,5 +1007,8 @@ begin
     Form.Free;
   end;
 end;
+
+finalization
+  OcrWorker.Free;
 
 end.

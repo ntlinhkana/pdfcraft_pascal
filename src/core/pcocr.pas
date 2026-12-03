@@ -441,11 +441,13 @@ begin
   finally
     TessMonitorDelete(Monitor);
   end;
+  CheckCancelled;
   Iterator := TessBaseAPIGetIterator(FApi);
   if Iterator = nil then Exit;
   try
     N := 0;
     repeat
+      if (N and 1023) = 0 then CheckCancelled;
       Value := TessResultIteratorGetUTF8Text(Iterator, RilWord);
       if Value = nil then Continue;
       try
