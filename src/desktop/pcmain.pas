@@ -4033,6 +4033,7 @@ var
   Saved, Row: TJSONObject;
   V: TDocumentView;
   ViewLayout: TViewLayout;
+  Recovered: TPdfSession;
 begin
   FInitialized := True;
   Item := FSettings.Data.Find('recent');
@@ -4044,6 +4045,7 @@ begin
   end;
   if DefaultGiven then FDefaultLayout := DefaultLayout;
   RestoreRecoveries;
+  Recovered := ActiveSession;
   if FSettings.Data.Find('tabs') <> nil then
   begin
     Saved := nil;
@@ -4079,6 +4081,11 @@ begin
   if TwoPaged then ViewLayout := vlTwoUp;
   if LayoutGiven then ViewLayout := Layout;
   OpenPaths(Files, ViewLayout, not (TwoPaged or LayoutGiven));
+  if (Length(Files) = 0) and (Recovered <> nil) then
+  begin
+    FWorkspace.Active := Recovered;
+    SyncView;
+  end;
   if LayoutGiven and (Length(Files) = 0) and (ActiveSession <> nil) then FViewer.Layout := Layout;
   RememberView;
   UpdateCommands;
