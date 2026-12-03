@@ -8,12 +8,18 @@ uses SysUtils, Windows, Forms, fpjson, pcsession, pcprinting, pcchrome, pcmpedit
 
 type
   TCompareOutput = (coClosed, coMarked, coPdfReport);
+  TComparisonSource = record
+    Session: TPdfSession;
+    Path: string;
+  end;
 
 procedure ShowReport(Owner: TForm; const Title: string; Report: TJSONData);
 function ChooseAccessibilityFix(Owner: TForm; Report: TJSONObject; CanFix: Boolean;
   out Rule: string): Boolean;
 procedure ShowPlainText(Owner: TForm; const Title, Content: string);
-function CompareDocuments(Owner: TForm; First, Second: TPdfSession;
+function ChooseComparisonSources(Owner: TForm; Workspace: TPdfWorkspace;
+  const Theme: TChromeTheme; out Older, Newer: TComparisonSource; out Pages: string): Boolean;
+function CompareDocuments(Owner: TForm; First, Second: TPdfSession; const Pages: string;
   out OutputPdf: TBytes; out CommentCount, FirstMarkedPage: Integer): TCompareOutput;
 function RunTextReplacement(Owner: TForm; const Theme: TChromeTheme; Session: TPdfSession;
   const Options: TTextReplaceOptions; out OutputPdf: TBytes; out Report: TTextReplaceReport): Boolean;
@@ -101,6 +107,21 @@ type
     constructor CreateChecks(AOwner: TForm; Report: TJSONObject; CanFix: Boolean);
   end;
 
+  TCompareSetupForm = class(TModalLayoutForm)
+  private
+    FOlder, FNewer: TComboBox;
+    FPages: TEdit;
+    FStatus: TLabel;
+    FStart: TButton;
+    FOlderChoice, FNewerChoice: TComparisonSource;
+    procedure Browse(Sender: TObject);
+    procedure Changed(Sender: TObject);
+    procedure Confirm(Sender: TObject);
+    function ReadSource(Input: TComboBox; out Source: TComparisonSource): Boolean;
+  public
+    constructor CreateSetup(AOwner: TForm; Workspace: TPdfWorkspace; const Theme: TChromeTheme);
+  end;
+
   TCompareForm = class(TForm)
   private
     FLeft, FRight: TPdfSession;
@@ -131,7 +152,7 @@ type
     procedure FitSides(Sender: TObject);
     procedure CanFinish(Sender: TObject; var CanClose: Boolean);
   public
-    constructor CreateCompare(AOwner: TForm; First, Second: TPdfSession);
+    constructor CreateCompare(AOwner: TForm; First, Second: TPdfSession; const Pages: string);
     destructor Destroy; override;
   end;
 
@@ -492,7 +513,186 @@ begin
   end;
 end;
 
-constructor TCompareForm.CreateCompare(AOwner: TForm; First, Second: TPdfSession);
+constructor TCompareSetupForm.CreateSetup(AOwner: TForm; Workspace: TPdfWorkspace;
+  const Theme: TChromeTheme);
+var
+  I, Current: Integer;
+  Session: TPdfSession;
+  Suffix: string;
+  CancelButton, BrowseButton: TButton;
+  LabelText: TLabel;
+
+  procedure LabelFor(const Value: string; Y: Integer; FocusControl: TWinControl);
+  var
+    Prompt: TLabel;
+  begin
+    Prompt := TLabel.Create(Self);
+    Prompt.Parent := Self;
+    Prompt.Caption := Value;
+    Prompt.SetBounds(18, Y, 482, 20);
+    Prompt.FocusControl := FocusControl;
+  end;
+
+  function SourceInput(const Title: string; Y: Integer): TComboBox;
+  begin
+    Result := TComboBox.Create(Self);
+    Result.Parent := Self;
+    Result.Style := csDropDown;
+    Result.AutoComplete := False;
+    Result.Color := Theme.Surface;
+    Result.AccessibleName := Title;
+    Result.AccessibleDescription := 'Choose an open tab, enter a PDF path, or use Browse.';
+    Result.SetBounds(18, Y + 22, 482, 30);
+    Result.OnChange := @Changed;
+    LabelFor(Title, Y, Result);
+    BrowseButton := Button(Self, Self, 'Browse…', 514, Y + 22, 88, @Browse);
+    BrowseButton.AccessibleName := 'Browse for ' + LowerCase(Title);
+    BrowseButton.Tag := PtrInt(Result);
+  end;
+
+begin
+  inherited CreateNew(AOwner);
+  Caption := 'Compare files';
+  BorderStyle := bsDialog;
+  Position := poOwnerFormCenter;
+  ClientWidth := 620;
+  ClientHeight := 320;
+  Color := Theme.Surface;
+  Font.Color := Theme.Text;
+  FOlder := SourceInput('Older PDF', 16);
+  FNewer := SourceInput('Newer PDF', 79);
+  FPages := TEdit.Create(Self);
+  FPages.Parent := Self;
+  FPages.SetBounds(18, 164, 482, 30);
+  FPages.Color := Theme.Surface;
+  FPages.AccessibleName := 'Pages to compare';
+  FPages.TextHint := 'All pages';
+  LabelFor('Pages in the newer PDF', 142, FPages);
+  FPages.OnChange := @Changed;
+  LabelText := TLabel.Create(Self);
+  LabelText.Parent := Self;
+  LabelText.SetBounds(18, 203, 584, 23);
+  LabelText.Caption := 'Choose open tabs or files. Page ranges use the newer PDF.';
+  LabelText.Font.Color := Theme.Muted;
+  FStatus := TLabel.Create(Self);
+  FStatus.Parent := Self;
+  FStatus.SetBounds(18, 228, 584, 41);
+  FStatus.AutoSize := False;
+  FStatus.WordWrap := True;
+  FStatus.AccessibleName := 'Comparison setup status';
+  FStart := Button(Self, Self, 'Compare', 392, 273, 102, @Confirm);
+  FStart.Default := True;
+  CancelButton := Button(Self, Self, 'Cancel', 500, 273, 102, nil);
+  CancelButton.Cancel := True;
+  CancelButton.ModalResult := mrCancel;
+  Current := -1;
+  for I := 0 to Workspace.Count - 1 do
+  begin
+    Session := Workspace[I];
+    Suffix := Session.Path;
+    if Suffix = '' then Suffix := Format('Unsaved tab %d', [Session.Number]);
+    FOlder.Items.AddObject(Session.Title + UTF8String('  ·  ') + Suffix, Session);
+    FNewer.Items.AddObject(FOlder.Items[I], Session);
+    if Session = Workspace.Active then Current := I;
+  end;
+  FNewer.ItemIndex := Current;
+  if FOlder.Items.Count > 1 then
+    if Current = 0 then FOlder.ItemIndex := 1 else FOlder.ItemIndex := 0;
+  ActiveControl := FOlder;
+  Changed(Self);
+end;
+
+procedure TCompareSetupForm.Browse(Sender: TObject);
+var
+  Dialog: TOpenDialog;
+  Input: TComboBox;
+begin
+  Input := TComboBox(Pointer(TButton(Sender).Tag));
+  Dialog := TOpenDialog.Create(Self);
+  try
+    Dialog.Title := 'Choose the ' + LowerCase(Input.AccessibleName);
+    Dialog.Filter := 'PDF files|*.pdf';
+    Dialog.Options := [ofFileMustExist, ofPathMustExist, ofEnableSizing, ofNoChangeDir];
+    if (Input.ItemIndex < 0) and FileExists(Input.Text) then
+      Dialog.InitialDir := ExtractFileDir(Input.Text);
+    if Dialog.Execute then
+    begin
+      Input.ItemIndex := -1;
+      Input.Text := Dialog.FileName;
+      Changed(Input);
+    end;
+  finally
+    Dialog.Free;
+  end;
+  ActiveControl := Input;
+end;
+
+procedure TCompareSetupForm.Changed(Sender: TObject);
+begin
+  if FStart = nil then Exit;
+  FStatus.Caption := '';
+  FStart.Enabled := (Trim(FOlder.Text) <> '') and (Trim(FNewer.Text) <> '');
+end;
+
+function TCompareSetupForm.ReadSource(Input: TComboBox; out Source: TComparisonSource): Boolean;
+var
+  Value: string;
+begin
+  Source := Default(TComparisonSource);
+  if (Input.ItemIndex >= 0) and (Input.Text = Input.Items[Input.ItemIndex]) then
+    Source.Session := TPdfSession(Input.Items.Objects[Input.ItemIndex])
+  else
+  begin
+    Value := Trim(Input.Text);
+    if (Length(Value) >= 2) and (Value[1] = '"') and (Value[Length(Value)] = '"') then
+      Value := Copy(Value, 2, Length(Value) - 2);
+    if Value <> '' then Source.Path := AbsolutePath(Value);
+  end;
+  Result := (Source.Session <> nil) or FileExists(Source.Path);
+  if not Result then
+  begin
+    FStatus.Caption := 'Choose an existing file for ' + LowerCase(Input.AccessibleName) + '.';
+    ActiveControl := Input;
+  end;
+end;
+
+procedure TCompareSetupForm.Confirm(Sender: TObject);
+begin
+  if not ReadSource(FOlder, FOlderChoice) or not ReadSource(FNewer, FNewerChoice) then Exit;
+  try
+    if (FNewerChoice.Session <> nil) and (Trim(FPages.Text) <> '') then
+      ParsePages(Trim(FPages.Text), FNewerChoice.Session.Doc.PageCount);
+  except
+    on E: EPdf do
+    begin
+      FStatus.Caption := E.Message;
+      ActiveControl := FPages;
+      Exit;
+    end;
+  end;
+  ModalResult := mrOk;
+end;
+
+function ChooseComparisonSources(Owner: TForm; Workspace: TPdfWorkspace;
+  const Theme: TChromeTheme; out Older, Newer: TComparisonSource; out Pages: string): Boolean;
+var
+  Dialog: TCompareSetupForm;
+begin
+  Dialog := TCompareSetupForm.CreateSetup(Owner, Workspace, Theme);
+  try
+    Result := Dialog.ShowModal = mrOk;
+    if Result then
+    begin
+      Older := Dialog.FOlderChoice;
+      Newer := Dialog.FNewerChoice;
+      Pages := Trim(Dialog.FPages.Text);
+    end;
+  finally
+    Dialog.Free;
+  end;
+end;
+
+constructor TCompareForm.CreateCompare(AOwner: TForm; First, Second: TPdfSession; const Pages: string);
 var
   Header, RightPanel, ResultsPanel: TPanel;
   CloseButton: TButton;
@@ -530,6 +730,7 @@ begin
   FPages.SetBounds(65, 44, 192, 26);
   FPages.AccessibleName := 'Pages to compare';
   FPages.TextHint := 'All pages';
+  FPages.Text := Pages;
   LabelText := TLabel.Create(Self);
   LabelText.Parent := Header;
   LabelText.Left := 12;
@@ -910,7 +1111,7 @@ begin
   if FOutput <> nil then ShowReport(Self, 'PDF comparison report', FOutput);
 end;
 
-function CompareDocuments(Owner: TForm; First, Second: TPdfSession;
+function CompareDocuments(Owner: TForm; First, Second: TPdfSession; const Pages: string;
   out OutputPdf: TBytes; out CommentCount, FirstMarkedPage: Integer): TCompareOutput;
 var
   Dialog: TCompareForm;
@@ -918,7 +1119,7 @@ begin
   OutputPdf := nil;
   CommentCount := 0;
   FirstMarkedPage := 0;
-  Dialog := TCompareForm.CreateCompare(Owner, First, Second);
+  Dialog := TCompareForm.CreateCompare(Owner, First, Second, Pages);
   try
     case Dialog.ShowModal of
       mrOk: Result := coMarked;

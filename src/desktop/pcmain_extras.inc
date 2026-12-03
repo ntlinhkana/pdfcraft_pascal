@@ -802,29 +802,29 @@ procedure TMainWindow.CompareFiles;
 var
   PriorSession, Older, Newer, Target: TPdfSession;
   OlderDetached, NewerDetached: Boolean;
+  OlderSource, NewerSource: TComparisonSource;
+  Pages: string;
   OutputPdf: TBytes;
   CommentCount, FirstMarkedPage: Integer;
 
-  function ChoosePdf(const Prompt: string; out Session: TPdfSession; out Detached: Boolean): Boolean;
+  function OpenComparisonSource(const Source: TComparisonSource; out Session: TPdfSession;
+    out Detached: Boolean): Boolean;
   var
-    Paths: TStringArray;
-    Path, Password: string;
+    Password: string;
     Data: TBytes;
   begin
     Result := False;
-    Session := nil;
+    Session := Source.Session;
     Detached := False;
-    if not PickSourceFiles(False, Paths, Prompt, 'PDF files|*.pdf') then Exit;
-    Path := AbsolutePath(Paths[0]);
-    Session := FWorkspace.FindPath(Path);
+    if Session = nil then Session := FWorkspace.FindPath(Source.Path);
     Detached := Session = nil;
     if Detached then
     begin
-      Data := ReadBytes(Path);
+      Data := ReadBytes(Source.Path);
       Password := '';
       repeat
         try
-          Session := TPdfSession.Create(Data, Password, Path);
+          Session := TPdfSession.Create(Data, Password, Source.Path);
         except
           on E: EPdfPassword do
             if not PasswordDialog(Self, 'Unlock comparison PDF', Password) then Exit;
@@ -836,16 +836,17 @@ var
 
 begin
   PriorSession := ActiveSession;
-  Older := PriorSession;
+  if not ChooseComparisonSources(Self, FWorkspace, FTheme, OlderSource, NewerSource, Pages) then Exit;
+  Older := nil;
   Newer := nil;
   OlderDetached := False;
   NewerDetached := False;
   try
-    if (Older = nil) and not ChoosePdf('Choose the older PDF', Older, OlderDetached) then Exit;
+    if not OpenComparisonSource(OlderSource, Older, OlderDetached) then Exit;
     Older.Doc.Require(pcCopy);
-    if not ChoosePdf('Choose the newer PDF', Newer, NewerDetached) then Exit;
+    if not OpenComparisonSource(NewerSource, Newer, NewerDetached) then Exit;
     Newer.Doc.Require(pcCopy);
-    case CompareDocuments(Self, Older, Newer, OutputPdf, CommentCount, FirstMarkedPage) of
+    case CompareDocuments(Self, Older, Newer, Pages, OutputPdf, CommentCount, FirstMarkedPage) of
       coClosed: Exit;
       coPdfReport:
         begin
