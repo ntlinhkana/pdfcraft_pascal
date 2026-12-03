@@ -107,6 +107,7 @@ type
     FStatusUntil: QWord;
     FFindAt, FSearchPage, FSnapshotVersion, FPopupIndex: Integer;
     FSearchFailures: Integer;
+    FFindInputAt, FFindStartedAt, FFindFirstAt: QWord;
     FInitialized, FChanging, FNeedsInspector, FDark, FOrganizing, FReading, FFull: Boolean;
     FToolsShown, FInspectorShown, FFindShown: Boolean;
     FNormalBounds: TRect;
@@ -177,6 +178,7 @@ type
     procedure ViewerArtwork(Sender: TObject; const Operation: string; const Bounds: TPdfRect);
     procedure ViewerArtworkMenu(Sender: TObject; const Point: TPoint);
     procedure ViewerEditText(Sender: TObject; Page, Number: Integer);
+    procedure EditExistingText(Page: Integer; const Item: TTextObject);
     procedure ArtworkMenuAction(Sender: TObject);
     procedure ChooseArtwork;
     procedure RedactionAction(CommandAction: TDesktopAction);
@@ -2422,6 +2424,9 @@ end;
 
 procedure TMainWindow.FindChanged(Sender: TObject);
 begin
+  FFindInputAt := GetTickCount64;
+  FFindStartedAt := 0;
+  FFindFirstAt := 0;
   FFindTimer.Enabled := False;
   FQuery := Trim(FFind.Text);
   FMatches := nil;
@@ -2461,10 +2466,12 @@ begin
     Exit;
   end;
   Started := GetTickCount64;
+  if FFindStartedAt = 0 then FFindStartedAt := Started;
   repeat
     try
       Batch := Session.Doc.SearchPage(FSearchPage, FQuery, 3000 - Length(FMatches),
         FFindCaseButton.Selected, FFindWordButton.Selected);
+      if (FFindFirstAt = 0) and (Length(Batch) > 0) then FFindFirstAt := GetTickCount64;
       M := Length(FMatches);
       SetLength(FMatches, M + Length(Batch));
       for I := 0 to High(Batch) do FMatches[M + I] := Batch[I];
@@ -4134,6 +4141,13 @@ var
   Viewport: TRect;
   Origin: TPoint;
   S: TPdfSession;
+
+  function FindElapsed(Timestamp: QWord): Int64;
+  begin
+    if (FFindInputAt = 0) or (Timestamp < FFindInputAt) then Exit(-1);
+    Result := Timestamp - FFindInputAt;
+  end;
+
 begin
   Result := TJSONObject.Create;
   S := ActiveSession;
@@ -4157,6 +4171,11 @@ begin
     ActiveInfo.Add('thumbnail_zoom', FThumbs.ThumbnailZoom);
     ActiveInfo.Add('highlight_fields', FViewer.HighlightFields);
     ActiveInfo.Add('render_quality', FViewer.PageRenderQuality);
+    if FFindShown and (FQuery <> '') then
+      ActiveInfo.Add('find', TJSONObject.Create(['matches', Length(FMatches),
+        'complete', not FFindTimer.Enabled, 'start_ms', FindElapsed(FFindStartedAt),
+        'first_match_ms', FindElapsed(FFindFirstAt),
+        'highlight_painted_ms', FindElapsed(FViewer.FirstMatchPaintAt)]));
     Viewport := FViewer.ViewportPageBounds;
     Origin := ScreenToClient(FViewer.ClientToScreen(Types.Point(0, 0)));
     ActiveInfo.Add('page_viewport', TJSONObject.Create(['x', Origin.X + Viewport.Left,
@@ -4253,6 +4272,7 @@ begin
   Result := '';
   if (Control is TEdit) and (TEdit(Control).PasswordChar = #0) then
     Result := TEdit(Control).Text
+  else if Control is TMemo then Result := TMemo(Control).Text
   else if Control is TComboBox then Result := TComboBox(Control).Text
   else if Control is TLabel then Result := TLabel(Control).Caption
   else if Control is TStatusBar then Result := TStatusBar(Control).SimpleText;

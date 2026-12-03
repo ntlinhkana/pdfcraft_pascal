@@ -90,6 +90,7 @@ type
     FZoom, FFit: Double;
     FBackground, FPaper, FBorder, FTextColor, FAccent: TColor;
     FMatches: TTextMatches;
+    FFirstMatchPaintAt: QWord;
     FMatchPage, FSelectionPage, FAnchor, FLastChar: Integer;
     FSelectionRects: TPdfRects;
     FSelectedText, FMode: string;
@@ -129,7 +130,7 @@ type
     procedure QueueTile(const Key: TTileKey; const Area: TRect; Priority: Integer);
     procedure QueuePreview(Page, Priority: Integer);
     procedure QueueAdjacentPage(Page: Integer);
-    procedure PaintRects(Index: Integer; const Rects: TPdfRects; OverlayColor: TColor);
+    function PaintRects(Index: Integer; const Rects: TPdfRects; OverlayColor: TColor): Boolean;
     function ScreenBox(Index: Integer; const Bounds: TPdfRect): TRect;
     procedure PaintArtwork;
     procedure ClearArtwork;
@@ -176,6 +177,7 @@ type
     function ViewportPageBounds: TRect;
     function PageRenderQuality: string;
     property Page: Integer read FPage write SetPage;
+    property FirstMatchPaintAt: QWord read FFirstMatchPaintAt;
     property Zoom: Double read FZoom write SetZoom;
     property EffectiveZoom: Double read FFit;
     property Layout: TViewLayout read FLayout write SetLayout;
@@ -1074,13 +1076,14 @@ begin
   end;
 end;
 
-procedure TPageView.PaintRects(Index: Integer; const Rects: TPdfRects; OverlayColor: TColor);
+function TPageView.PaintRects(Index: Integer; const Rects: TPdfRects; OverlayColor: TColor): Boolean;
 var
   Box: TPdfRect;
   S: TPagePlacement;
   A, B: TPoint;
   R: TRect;
 begin
+  Result := False;
   if Length(Rects) = 0 then Exit;
   S := FSize[Index - 1];
   Canvas.Brush.Style := bsClear;
@@ -1093,7 +1096,9 @@ begin
       B := FSession.Doc.PageToPixel(Index, S.Width, S.Height, FRotation, Box.Right, Box.Top);
       R := Types.Rect(Min(A.X, B.X), Min(A.Y, B.Y), Max(A.X, B.X), Max(A.Y, B.Y));
       Types.OffsetRect(R, S.Left - FOffsetX, S.Top - FOffsetY);
+      if not Windows.RectVisible(Canvas.Handle, R) then Continue;
       Canvas.Rectangle(R);
+      Result := True;
     end;
   finally
     Canvas.Brush.Style := bsSolid;
@@ -1176,7 +1181,11 @@ begin
   for I := 0 to High(FMatches) do
     if FMatches[I].Page = Index then
     begin
-      if I = FMatchPage then PaintRects(Index, FMatches[I].Rects, RGBToColor(180, 95, 0))
+      if I = FMatchPage then
+      begin
+        if PaintRects(Index, FMatches[I].Rects, RGBToColor(180, 95, 0)) and (FFirstMatchPaintAt = 0) then
+          FFirstMatchPaintAt := GetTickCount64;
+      end
       else PaintRects(Index, FMatches[I].Rects, RGBToColor(209, 156, 18));
     end;
   if FSelectionPage = Index then PaintRects(Index, FSelectionRects, RGBToColor(36, 103, 218));
@@ -1583,6 +1592,7 @@ procedure TPageView.MatchOverlay(const Items: TTextMatches; Current: Integer);
 begin
   FMatches := Items;
   FMatchPage := Current;
+  if Current < 0 then FFirstMatchPaintAt := 0;
   Invalidate;
 end;
 

@@ -139,6 +139,8 @@ var
   FPDFPageObj_GetBounds: function(Obj: Pointer; Left, Bottom, Right, Top: PSingle): LongInt; stdcall;
   FPDFPageObj_GetMatrix: function(Obj: Pointer; Matrix: PFPDFMatrix): LongInt; stdcall;
   FPDFPageObj_SetMatrix: function(Obj: Pointer; Matrix: PFPDFMatrix): LongInt; stdcall;
+  FPDFPageObj_GetFillColor: function(Obj: Pointer; R, G, B, A: PLongWord): LongInt; stdcall;
+  FPDFPageObj_SetFillColor: function(Obj: Pointer; R, G, B, A: LongWord): LongInt; stdcall;
   FPDFPage_RemoveObject: function(Page, Obj: Pointer): LongInt; stdcall;
   FPDFPage_InsertObjectAtIndex: function(Page, Obj: Pointer; Index: SizeUInt): LongInt; stdcall;
   FPDFPageObj_Destroy: procedure(Obj: Pointer); stdcall;
@@ -153,6 +155,10 @@ var
   FPDFImageObj_GetImageFilter: function(Obj: Pointer; Index: LongInt; Buffer: Pointer; Size: LongWord): LongWord; stdcall;
   FPDFImageObj_GetImageDataRaw: function(Obj, Buffer: Pointer; Size: LongWord): LongWord; stdcall;
   FPDFTextObj_GetText: function(Obj, TextPage: Pointer; Buffer: Pointer; Size: LongWord): LongWord; stdcall;
+  FPDFTextObj_GetFont: function(Obj: Pointer): Pointer; stdcall;
+  FPDFTextObj_GetFontSize: function(Obj: Pointer; Size: PSingle): LongInt; stdcall;
+  FPDFTextObj_GetTextRenderMode: function(Obj: Pointer): LongInt; stdcall;
+  FPDFPageObj_CreateTextObj: function(Doc, Font: Pointer; Size: Single): Pointer; stdcall;
   FPDFText_SetText: function(Obj: Pointer; Value: PWideChar): LongInt; stdcall;
   FPDFPage_GenerateContent: function(Page: Pointer): LongInt; stdcall;
   FPDFPage_Flatten: function(Page: Pointer; Flags: LongInt): LongInt; stdcall;
@@ -288,6 +294,8 @@ begin
     Bind(FPDFPageObj_GetBounds, 'FPDFPageObj_GetBounds');
     Bind(FPDFPageObj_GetMatrix, 'FPDFPageObj_GetMatrix');
     Bind(FPDFPageObj_SetMatrix, 'FPDFPageObj_SetMatrix');
+    Bind(FPDFPageObj_GetFillColor, 'FPDFPageObj_GetFillColor');
+    Bind(FPDFPageObj_SetFillColor, 'FPDFPageObj_SetFillColor');
     Bind(FPDFPage_RemoveObject, 'FPDFPage_RemoveObject');
     Bind(FPDFPage_InsertObjectAtIndex, 'FPDFPage_InsertObjectAtIndex');
     Bind(FPDFPageObj_Destroy, 'FPDFPageObj_Destroy');
@@ -302,6 +310,10 @@ begin
     Bind(FPDFImageObj_GetImageFilter, 'FPDFImageObj_GetImageFilter');
     Bind(FPDFImageObj_GetImageDataRaw, 'FPDFImageObj_GetImageDataRaw');
     Bind(FPDFTextObj_GetText, 'FPDFTextObj_GetText');
+    Bind(FPDFTextObj_GetFont, 'FPDFTextObj_GetFont');
+    Bind(FPDFTextObj_GetFontSize, 'FPDFTextObj_GetFontSize');
+    Bind(FPDFTextObj_GetTextRenderMode, 'FPDFTextObj_GetTextRenderMode');
+    Bind(FPDFPageObj_CreateTextObj, 'FPDFPageObj_CreateTextObj');
     Bind(FPDFText_SetText, 'FPDFText_SetText');
     Bind(FPDFPage_GenerateContent, 'FPDFPage_GenerateContent');
     Bind(FPDFPage_Flatten, 'FPDFPage_Flatten');

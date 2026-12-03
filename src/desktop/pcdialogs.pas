@@ -31,6 +31,8 @@ function ChooseValue(Owner: TForm; const Title, LabelText, Current: string;
 function ChooseValues(Owner: TForm; const Title, LabelText: string; const Options: TStringArray;
   const Initial: TIntArray; out Values: TStringArray): Boolean;
 function EditLongText(Owner: TForm; const Title, LabelText: string; var Text: string): Boolean;
+function EditPdfTextDialog(Owner: TForm; const Theme: TChromeTheme; const Problem: string;
+  var Text: string; out SaveAfter: Boolean): Boolean;
 function PasswordDialog(Owner: TForm; const Title: string; out Password: string): Boolean;
 function ChooseSavePath(Owner: TForm; const Suggested, Filter, Extension, StartFolder: string;
   const Theme: TChromeTheme; out Target: string): Boolean;
@@ -51,6 +53,16 @@ implementation
 uses LCLType, StrUtils, Math, Windows, Dialogs;
 
 type
+  TPdfTextMemo = class(TMemo)
+  public
+    property AutoSelect;
+  end;
+
+  TPdfTextEditForm = class(TForm)
+  protected
+    procedure KeyDown(var Key: Word; Shift: TShiftState); override;
+  end;
+
   TCombineFilesForm = class(TForm)
   private
     FFiles: TListBox;
@@ -595,6 +607,79 @@ begin
     AddButton(Dialog, 'Apply', 126, mrOk);
     Dialog.ActiveControl := Memo;
     Result := Dialog.ShowModal = mrOk;
+    if Result then Text := Memo.Text;
+  finally
+    Dialog.Free;
+  end;
+end;
+
+procedure TPdfTextEditForm.KeyDown(var Key: Word; Shift: TShiftState);
+begin
+  if Shift = [ssCtrl] then
+    case Key of
+      VK_A:
+        if ActiveControl is TMemo then
+        begin
+          TMemo(ActiveControl).SelectAll;
+          Key := 0;
+        end;
+      VK_S:
+        begin
+          ModalResult := mrYes;
+          Key := 0;
+        end;
+      VK_RETURN:
+        begin
+          ModalResult := mrOk;
+          Key := 0;
+        end;
+    end;
+  if Key <> 0 then inherited KeyDown(Key, Shift);
+end;
+
+function EditPdfTextDialog(Owner: TForm; const Theme: TChromeTheme; const Problem: string;
+  var Text: string; out SaveAfter: Boolean): Boolean;
+var
+  Dialog: TPdfTextEditForm;
+  Memo: TPdfTextMemo;
+  Status: TLabel;
+  Choice: Integer;
+begin
+  Dialog := TPdfTextEditForm.CreateNew(Owner);
+  try
+    Dialog.Caption := 'Edit existing text';
+    Dialog.Position := poOwnerFormCenter;
+    Dialog.BorderStyle := bsDialog;
+    Dialog.ClientWidth := 582;
+    Dialog.ClientHeight := 323;
+    Dialog.KeyPreview := True;
+    Dialog.Color := Theme.Surface;
+    Dialog.Font.Assign(Owner.Font);
+    Dialog.Font.Color := Theme.Text;
+    Memo := TPdfTextMemo.Create(Dialog);
+    Memo.Parent := Dialog;
+    Memo.SetBounds(16, 41, 550, 190);
+    Memo.ScrollBars := ssAutoVertical;
+    Memo.AutoSelect := True;
+    Memo.Color := Theme.Surface;
+    Memo.Font.Color := Theme.Text;
+    Memo.AccessibleName := 'Replacement text';
+    Memo.AccessibleDescription := 'Control+Enter applies changes. Control+S applies and saves the PDF.';
+    Memo.Text := Text;
+    AddLabel(Dialog, Dialog, 'Replacement text', 16, 16, Memo);
+    Status := TLabel.Create(Dialog);
+    Status.Parent := Dialog;
+    Status.SetBounds(16, 237, 550, 37);
+    Status.AutoSize := False;
+    Status.WordWrap := True;
+    Status.Caption := Problem;
+    AddButton(Dialog, 'Cancel', 16, mrCancel);
+    AddButton(Dialog, 'Apply', 126, mrOk);
+    AddButton(Dialog, 'Save PDF', 236, mrYes);
+    Dialog.ActiveControl := Memo;
+    Choice := Dialog.ShowModal;
+    Result := Choice in [mrOk, mrYes];
+    SaveAfter := Choice = mrYes;
     if Result then Text := Memo.Text;
   finally
     Dialog.Free;

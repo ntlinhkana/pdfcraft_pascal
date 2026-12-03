@@ -92,7 +92,7 @@ type
     function TryRepair: Boolean;
     function CopyText(Handle: Pointer; Start, Count: Integer): string;
     function RangeRects(Handle: Pointer; Start, Count: Integer): TPdfRects;
-    function SaveNative: TBytes;
+    function SaveNative(Incremental: Boolean = False): TBytes;
     function RequireArtwork(Page: Pointer; Number: Integer; out ObjectIndex: Integer): Pointer;
     function ReadArtworkBitmap(Page, Obj: Pointer): TPixels;
   public
@@ -1026,17 +1026,20 @@ begin
   end;
 end;
 
-function TPdfDocument.SaveNative: TBytes;
+function TPdfDocument.SaveNative(Incremental: Boolean): TBytes;
 var
   Writer: TNativeWriter;
   CheckDoc: TPdfDocument;
+  SaveFlags: Integer;
 begin
   Result := nil;
   Writer.Base.Version := 1;
   Writer.Base.WriteBlock := @WriteNative;
   Writer.Destination := TMemoryStream.Create;
   try
-    if FPDF_SaveAsCopy(FHandle, @Writer.Base, 2) = 0 then
+    SaveFlags := 2;
+    if Incremental and (Length(FRepairedBytes) = 0) then SaveFlags := 1;
+    if FPDF_SaveAsCopy(FHandle, @Writer.Base, SaveFlags) = 0 then
       raise EPdf.Create('PDFium could not serialize the edited PDF');
     SetLength(Result, Writer.Destination.Size);
     if Writer.Destination.Size > 0 then Move(Writer.Destination.Memory^, Result[0], Length(Result));
@@ -1162,51 +1165,215 @@ begin
   end;
 end;
 
+procedure SetNativeText(Obj: Pointer; const Value: string);
+var
+  W: UnicodeString;
+begin
+  W := UTF8Decode(Value);
+  if FPDFText_SetText(Obj, PWideChar(W)) = 0 then
+    raise EPdf.Create('The source font cannot encode the replacement text');
+end;
+
+function NativeTextBounds(Obj: Pointer): TPdfRect;
+var
+  Box: TFPDFRect;
+begin
+  if FPDFPageObj_GetBounds(Obj, @Box.Left, @Box.Bottom, @Box.Right, @Box.Top) = 0 then
+    raise EPdf.Create('Could not measure the replacement text');
+  Result := ToRect(Box);
+end;
+
+procedure WrapNativeText(Obj: Pointer; const Value: string; Right, Bottom, Leading: Double; Rows: TStrings);
+var
+  Text, Line, WordText, Trial: string;
+  I, First: Integer;
+  Bounds: TPdfRect;
+
+  procedure AddLine;
+  begin
+    Rows.Add(Line);
+    Line := '';
+  end;
+
+begin
+  Text := StringReplace(Value, #13#10, #10, [rfReplaceAll]);
+  Text := StringReplace(Text, #13, #10, [rfReplaceAll]);
+  Text := StringReplace(Text, #9, ' ', [rfReplaceAll]);
+  Line := '';
+  I := 1;
+  while I <= Length(Text) do
+  begin
+    if Text[I] = #10 then
+    begin
+      AddLine;
+      Inc(I);
+      Continue;
+    end;
+    if Text[I] = ' ' then
+    begin
+      Inc(I);
+      Continue;
+    end;
+    First := I;
+    while (I <= Length(Text)) and not (Text[I] in [' ', #10]) do Inc(I);
+    WordText := Copy(Text, First, I - First);
+    Trial := WordText;
+    if Line <> '' then Trial := Line + ' ' + WordText;
+    SetNativeText(Obj, Trial);
+    Bounds := NativeTextBounds(Obj);
+    if Bounds.Right > Right + 0.1 then
+    begin
+      if Line <> '' then AddLine;
+      SetNativeText(Obj, WordText);
+      Bounds := NativeTextBounds(Obj);
+      if Bounds.Right > Right + 0.1 then
+        raise EPdf.Create('A word is too wide for the page at the original font size');
+      Trial := WordText;
+    end;
+    if Bounds.Bottom - Rows.Count * Leading < Bottom - 0.1 then
+      raise EPdf.Create('The replacement does not fit below this line on the page');
+    Line := Trial;
+  end;
+  if Line <> '' then AddLine;
+end;
+
 function TPdfDocument.EditTextObject(Index, Number: Integer; const Value: string): TBytes;
 var
   Candidate, Saved: TPdfDocument;
-  Page, Obj: Pointer;
-  W: UnicodeString;
+  Page, Obj, Font, NewObj, Clip: Pointer;
   Item: TTextObject;
-  Expected: Boolean;
+  Original, Crop, Replaced: TPdfRect;
+  Matrix, RowMatrix: TFPDFMatrix;
+  FontSize: Single;
+  Leading, Right: Double;
+  Rows: TStringList;
+  I, J, InsertAt, Mode: Integer;
+  R, G, B, A: LongWord;
+  Found, NeedsRows: Boolean;
 begin
   Require(pcModify);
   Require(pcCopy);
-  if (Value = '') or (Length(Value) > 65536) or (Pos(#0, Value) <> 0) then
-    raise EPdf.Create('Supply replacement text up to 64 KiB');
-  Expected := False;
+  if (Length(Value) > 65536) or (Pos(#0, Value) <> 0) or ((Value <> '') and (Trim(Value) = '')) then
+    raise EPdf.Create('Enter up to 64 KiB of text, or clear the text to remove it');
+  Found := False;
   for Item in TextObjects(Index) do
     if Item.Number = Number then
     begin
       if Item.Content = Value then Exit(FBytes);
-      Expected := True;
+      Original := Item.Bounds;
+      Found := True;
       Break;
     end;
-  if not Expected then raise EPdf.Create('The selected page object is not editable text');
-  Candidate := TPdfDocument.Create(FBytes, FPassword);
+  if not Found then raise EPdf.Create('The selected page object is not editable text');
+  Crop := PageBounds(Index);
+  Rows := TStringList.Create;
+  Candidate := nil;
+  Saved := nil;
   try
+    Candidate := TPdfDocument.Create(FBytes, FPassword);
     EnterCriticalSection(PdfiumLock);
     try
       Page := Candidate.RequirePage(Index);
       Obj := FPDFPage_GetObject(Page, Number - 1);
-      if Obj = nil then raise EPdf.Create('Text object could not be opened');
-      W := UTF8Decode(Value);
-      if FPDFText_SetText(Obj, PWideChar(W)) = 0 then
-        raise EPdf.Create('The source font cannot encode the replacement text');
+      if (Obj = nil) or (FPDFPageObj_GetType(Obj) <> 1) then
+        raise EPdf.Create('Text object could not be opened');
+      Mode := FPDFTextObj_GetTextRenderMode(Obj);
+      if not (Mode in [0..2]) then raise EPdf.Create('Hidden text and text used as a clip cannot be edited here');
+      if Value = '' then
+      begin
+        if FPDFPage_RemoveObject(Page, Obj) = 0 then raise EPdf.Create('Could not remove the selected text');
+        FPDFPageObj_Destroy(Obj);
+      end
+      else
+      begin
+        NeedsRows := (Pos(#10, Value) > 0) or (Pos(#13, Value) > 0);
+        if not NeedsRows then
+        begin
+          SetNativeText(Obj, Value);
+          Replaced := NativeTextBounds(Obj);
+          // Preserve the original line when the replacement fits the visible page.
+          NeedsRows := (Replaced.Right > Math.Max(Crop.Right, Original.Right) + 0.1) or
+            (Replaced.Left < Math.Min(Crop.Left, Original.Left) - 0.1) or
+            (Replaced.Top > Math.Max(Crop.Top, Original.Top) + 0.1) or
+            (Replaced.Bottom < Math.Min(Crop.Bottom, Original.Bottom) - 0.1);
+        end;
+        if not NeedsRows then Rows.Add(Value)
+        else
+        begin
+          Clip := FPDFPageObj_GetClipPath(Obj);
+          if (Mode <> 0) or (FPDFPageObj_CountMarks(Obj) <> 0) or
+            (FPDFPageObj_HasTransparency(Obj) <> 0) or
+            ((Clip <> nil) and (FPDFClipPath_CountPaths(Clip) > 0)) then
+            raise EPdf.Create('Use a shorter replacement for styled or clipped text');
+          if (FPDFPageObj_GetMatrix(Obj, @Matrix) = 0) or
+            (Abs(Matrix.B) > 0.0001) or (Abs(Matrix.C) > 0.0001) or
+            (Matrix.A <= 0) or (Matrix.D <= 0) or (FPDFTextObj_GetFontSize(Obj, @FontSize) = 0) or
+            IsNan(FontSize) or IsInfinite(FontSize) or (FontSize <= 0) then
+            raise EPdf.Create('Use a shorter replacement for turned or transformed text');
+          Font := FPDFTextObj_GetFont(Obj);
+          if (Font = nil) or (FPDFPageObj_GetFillColor(Obj, @R, @G, @B, @A) = 0) then
+            raise EPdf.Create('Could not retain the source font and text colour');
+          Leading := FontSize * Matrix.D * 1.2;
+          Right := Math.Min(Crop.Right, Math.Max(Original.Right, Crop.Right - 36));
+          WrapNativeText(Obj, Value, Right, Crop.Bottom, Leading, Rows);
+          InsertAt := Number;
+          J := 0;
+          for I := 0 to Rows.Count - 1 do
+          begin
+            if Rows[I] = '' then Continue;
+            RowMatrix := Matrix;
+            RowMatrix.F := RowMatrix.F - I * Leading;
+            if J = 0 then
+            begin
+              SetNativeText(Obj, Rows[I]);
+              if FPDFPageObj_SetMatrix(Obj, @RowMatrix) = 0 then
+                raise EPdf.Create('Could not position the replacement text');
+            end
+            else
+            begin
+              NewObj := FPDFPageObj_CreateTextObj(Candidate.FHandle, Font, FontSize);
+              if NewObj = nil then raise EPdf.Create('Could not add a wrapped text line');
+              try
+                SetNativeText(NewObj, Rows[I]);
+                if (FPDFPageObj_SetMatrix(NewObj, @RowMatrix) = 0) or
+                  (FPDFPageObj_SetFillColor(NewObj, R, G, B, A) = 0) then
+                  raise EPdf.Create('Could not position the wrapped text line');
+              except
+                FPDFPageObj_Destroy(NewObj);
+                raise;
+              end;
+              if FPDFPage_InsertObjectAtIndex(Page, NewObj, InsertAt) = 0 then
+                raise EPdf.Create('Could not insert the wrapped text line');
+              Inc(InsertAt);
+            end;
+            Inc(J);
+          end;
+        end;
+      end;
       if FPDFPage_GenerateContent(Page) = 0 then raise EPdf.Create('Could not regenerate the edited page');
-      Result := Candidate.SaveNative;
+      Result := Candidate.SaveNative(True);
     finally
       LeaveCriticalSection(PdfiumLock);
     end;
+    FreeAndNil(Candidate);
+    if Rows.Count > 0 then
+    begin
+      Saved := TPdfDocument.Create(Result, FPassword);
+      J := 0;
+      for Item in Saved.TextObjects(Index) do
+      begin
+        if Item.Number < Number then Continue;
+        while (J < Rows.Count) and (Rows[J] = '') do Inc(J);
+        if J = Rows.Count then Break;
+        if (Item.Content <> Rows[J]) and (Item.Content <> Rows[J] + ' ') then Break;
+        Inc(J);
+      end;
+      while (J < Rows.Count) and (Rows[J] = '') do Inc(J);
+      if J <> Rows.Count then raise EPdf.Create('The replacement text did not round-trip through the source font');
+    end;
   finally
+    Rows.Free;
     Candidate.Free;
-  end;
-  Saved := TPdfDocument.Create(Result, FPassword);
-  try
-    for Item in Saved.TextObjects(Index) do
-      if (Item.Number = Number) and ((Item.Content = Value) or (Item.Content = Value + ' ')) then Exit;
-    raise EPdf.Create('The replacement text did not round-trip through the source font');
-  finally
     Saved.Free;
   end;
 end;

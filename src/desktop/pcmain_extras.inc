@@ -118,16 +118,40 @@ end;
 procedure TMainWindow.ViewerEditText(Sender: TObject; Page, Number: Integer);
 var
   Item: TTextObject;
-  Inputs: TDialogFields;
 begin
   for Item in ActiveSession.Doc.TextObjects(Page) do
     if Item.Number = Number then
     begin
-      Inputs := TDialogFields.Create(Field('Replacement text', Item.Content));
-      if EditFields(Self, 'Edit existing text', Inputs, 'Apply') then
-        Apply('text_edit', TJSONObject.Create(['page', Page, 'object', Number, 'text', Inputs[0].Value]));
+      EditExistingText(Page, Item);
       Exit;
     end;
+end;
+
+procedure TMainWindow.EditExistingText(Page: Integer; const Item: TTextObject);
+var
+  View: TDocumentView;
+  Value, Problem: string;
+  SaveAfter: Boolean;
+begin
+  View := FView;
+  if View = nil then Exit;
+  Value := Item.Content;
+  Problem := '';
+  while EditPdfTextDialog(Self, FTheme, Problem, Value, SaveAfter) do
+  begin
+    try
+      Apply('text_edit', TJSONObject.Create(['doc', View.Session.Number, 'page', Page,
+        'object', Item.Number, 'text', Value]));
+    except
+      on E: EPdf do
+      begin
+        Problem := E.Message;
+        Continue;
+      end;
+    end;
+    if SaveAfter then SaveView(View, False);
+    Break;
+  end;
 end;
 
 procedure TMainWindow.ViewerArtwork(Sender: TObject; const Operation: string; const Bounds: TPdfRect);
@@ -530,10 +554,7 @@ begin
         for I := 0 to N - 1 do Choices[I] := IntToStr(I + 1) + '  ' + Copy(Items[I].Content, 1, 240);
         if not ChooseValue(Self, 'Edit existing text', 'Text object', Choices[0], Choices, False, Value) then Exit;
         Index := RequireInt(Copy(Value, 1, Pos(' ', Value) - 1), 'Text object', 1, N) - 1;
-        Inputs := TDialogFields.Create(Field('Replacement text', Items[Index].Content));
-        if EditFields(Self, 'Edit existing text', Inputs, 'Apply') then
-          Apply('text_edit', TJSONObject.Create(['page', P, 'object', Items[Index].Number,
-            'text', Inputs[0].Value]));
+        EditExistingText(P, Items[Index]);
       end;
     daCrop, daAddImage, daAddLink:
       begin
