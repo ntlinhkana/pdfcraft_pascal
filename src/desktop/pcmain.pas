@@ -2974,8 +2974,8 @@ begin
   case CommandAction of
     daRotatePages: RotateSelection(90);
     daDeletePages:
-      if MessageDlg(Format('Delete %d selected page(s)?', [Length(Pages)]),
-        mtConfirmation, [mbYes, mbNo], 0) = mrYes then
+      if ConfirmPdfAction(Self, 'Delete pages', Format('Delete %d selected page(s)?', [Length(Pages)]),
+        'Delete', 'Cancel', False, FTheme) = mrYes then
         Apply('page_delete', TJSONObject.Create(['pages', PageJson(Pages)]));
     daMoveEarlier, daMoveLater:
       begin
