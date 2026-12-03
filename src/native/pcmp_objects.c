@@ -405,12 +405,53 @@ static void drain_stream(fz_context *ctx, fz_stream *stream, size_t *total, size
         fz_throw(ctx, FZ_ERROR_FORMAT, "A PDF stream could not be decoded");
 }
 
+static int64_t count_page_leaves(fz_context *ctx, pdf_obj *node, pdf_mark_bits *seen,
+    size_t *visited, unsigned depth)
+{
+    if (++*visited > PCMO_OBJECT_LIMIT || depth > 256)
+        fz_throw(ctx, FZ_ERROR_LIMIT, "The PDF page tree exceeds the validation limit");
+    if (!pdf_is_dict(ctx, node))
+        fz_throw(ctx, FZ_ERROR_FORMAT, "The PDF page tree contains an invalid object");
+    if (pdf_mark_bits_set(ctx, seen, node))
+        fz_throw(ctx, FZ_ERROR_FORMAT, "The PDF page tree contains a cycle or a repeated page reference");
+
+    pdf_obj *type = pdf_dict_get(ctx, node, PDF_NAME(Type));
+    if (pdf_name_eq(ctx, type, PDF_NAME(Page)))
+        return 1;
+    pdf_obj *kids = pdf_dict_get(ctx, node, PDF_NAME(Kids));
+    if (!type && !kids)
+        return 1;
+    if (!pdf_is_array(ctx, kids))
+        fz_throw(ctx, FZ_ERROR_FORMAT, "A PDF page-tree branch has no Kids array");
+    int64_t count = 0;
+    for (int i = 0, n = pdf_array_len(ctx, kids); i < n; ++i)
+        count += count_page_leaves(ctx, pdf_array_get(ctx, kids, i), seen, visited, depth + 1);
+    return count;
+}
+
+static void validate_page_tree(fz_context *ctx, pdf_document *doc)
+{
+    pdf_mark_bits *seen = pdf_new_mark_bits(ctx, doc);
+    fz_try(ctx) {
+        size_t visited = 0;
+        pdf_obj *root = pdf_dict_getp(ctx, pdf_trailer(ctx, doc), "Root/Pages");
+        int64_t pages = count_page_leaves(ctx, root, seen, &visited, 0);
+        if (pages < 1 || pages != pdf_count_pages(ctx, doc))
+            fz_throw(ctx, FZ_ERROR_FORMAT, "The PDF page tree does not match the stated page count");
+    }
+    fz_always(ctx)
+        pdf_drop_mark_bits(ctx, seen);
+    fz_catch(ctx)
+        fz_rethrow(ctx);
+}
+
 static void validate_document(pcmo_doc *doc, int strict, pcmo_args *args)
 {
     fz_context *ctx = doc->ctx;
     if (pdf_check_document(ctx, doc->pdf) || (strict && pdf_was_repaired(ctx, doc->pdf)))
         fz_throw(ctx, FZ_ERROR_FORMAT, "The PDF required structural repair during validation");
     if (strict >= 2) {
+        validate_page_tree(ctx, doc->pdf);
         size_t total = 0;
         fz_stream *input = NULL;
         fz_var(input);
