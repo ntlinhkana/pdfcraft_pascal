@@ -32,7 +32,7 @@ type
     ObjectRef: TQObj;
     Crop: TPdfRect;
     HasCrop, IsForm: Boolean;
-    Graphics, Marked: Integer;
+    Graphics, Marked, InlineImagesBefore: Integer;
   end;
   TPlacements = array of TPlacement;
 
@@ -52,23 +52,43 @@ begin
 end;
 
 procedure ReorderArtwork(Q: TQPdf; Page: TQObj; ProgramData: TPdfPageProgram;
-  const Items: TPlacements; Number: Integer; const Action: string);
+  const Items: TPlacements; Number, InlineImages: Integer; const Action: string);
 var
   Source, Target: TPlacement;
-  Other, I: Integer;
+  Other, TargetInlineImages, I: Integer;
   Data, Moved, Between: RawByteString;
   Contents, Stream: TQObj;
 begin
   case Action of
-    'bring_to_front': Other := High(Items);
-    'send_to_back': Other := 0;
-    'bring_forward': Other := Number + 1;
-    'send_backward': Other := Number - 1;
+    'bring_to_front':
+      begin
+        Other := High(Items);
+        TargetInlineImages := InlineImages;
+      end;
+    'send_to_back':
+      begin
+        Other := 0;
+        TargetInlineImages := 0;
+      end;
+    'bring_forward':
+      begin
+        Other := Number + 1;
+        TargetInlineImages := InlineImages;
+        if Other <= High(Items) then TargetInlineImages := Items[Other].InlineImagesBefore;
+      end;
+    'send_backward':
+      begin
+        Other := Number - 1;
+        TargetInlineImages := 0;
+        if Other >= 0 then TargetInlineImages := Items[Other].InlineImagesBefore;
+      end;
     else raise EPdf.Create('Unsupported artwork stacking action');
   end;
+  Source := Items[Number];
+  if Source.InlineImagesBefore <> TargetInlineImages then
+    raise EPdf.Create('This stacking move would cross an inline image');
   if (Other < 0) or (Other > High(Items)) or (Other = Number) then
     raise EPdf.Create('The artwork is already at that stacking limit');
-  Source := Items[Number];
   Target := Items[Other];
   if (Source.Graphics <> Target.Graphics) or (Source.Marked <> Target.Marked) or
     not MatrixIsIdentity(Compose(Invert(Source.Matrix), Target.Matrix)) then
@@ -121,7 +141,8 @@ begin
   if not HasArea(Result) then raise EPdf.Create('The saved artwork crop has an empty rectangle');
 end;
 
-function EnumerateArtwork(Q: TQPdf; Page: TQObj; const ProgramData: RawByteString): TPlacements;
+function EnumerateArtwork(Q: TQPdf; Page: TQObj; const ProgramData: RawByteString;
+  out InlineImages: Integer): TPlacements;
 type
   TState = record
     Outer, Local, DrawMatrix: TPdfAffine;
@@ -143,6 +164,7 @@ var
   CustomMark: Boolean;
 begin
   Result := nil;
+  InlineImages := 0;
   SetLength(Stack, 512);
   MarkStack := nil;
   Graphics := 0;
@@ -156,7 +178,11 @@ begin
   try
     while Reader.Next(Op) do
     begin
-      if Op.Name = 'BI' then raise EPdf.Create('Inline images prevent source-level artwork edits on this page');
+      if Op.Name = 'BI' then
+      begin
+        Reader.SkipInlineImage(Q, Page, Op);
+        Inc(InlineImages);
+      end;
       if Op.Name = 'q' then
       begin
         if Depth + 1 = Length(Stack) then raise EPdf.Create('Page graphics nesting exceeds the editing limit');
@@ -278,6 +304,7 @@ begin
       Result[Used].IsForm := Kind = '/Form';
       Result[Used].Graphics := Graphics;
       Result[Used].Marked := Marked;
+      Result[Used].InlineImagesBefore := InlineImages;
       if Depth >= 0 then
       begin
         Inc(Stack[Depth].PaintCount);
@@ -298,7 +325,7 @@ var
   Contents: TPdfPageProgram;
   Items: TPlacements;
   P: TQObj;
-  I: Integer;
+  I, InlineImages: Integer;
 begin
   Result := nil;
   if Expected = 0 then Exit;
@@ -308,7 +335,7 @@ begin
       P := Q.Page(Page);
       Contents := TPdfPageProgram.Create(Q, P);
       try
-        Items := EnumerateArtwork(Q, P, Contents.Data);
+        Items := EnumerateArtwork(Q, P, Contents.Data, InlineImages);
         if Length(Items) <> Expected then Exit;
         SetLength(Result, Expected);
         for I := 0 to High(Items) do Result[I] := Copy(Items[I].Resource, 2, MaxInt);
@@ -386,9 +413,9 @@ end;
 function PageArtworkSources(Q: TQPdf; Page: TQObj): TPageArtworkSources;
 var
   Items: TPlacements;
-  I: Integer;
+  I, InlineImages: Integer;
 begin
-  Items := EnumerateArtwork(Q, Page, Q.PageProgram(Page));
+  Items := EnumerateArtwork(Q, Page, Q.PageProgram(Page), InlineImages);
   Result := nil;
   SetLength(Result, Length(Items));
   for I := 0 to High(Items) do
@@ -540,6 +567,7 @@ var
   SX, SY: Double;
   Draw, Replacement, Prefix: RawByteString;
   Reorder: Boolean;
+  InlineImages: Integer;
 begin
   Doc.Require(pcModify);
   Reorder := (Edit.Action = 'bring_to_front') or (Edit.Action = 'send_to_back') or
@@ -553,12 +581,12 @@ begin
     PageObject := Q.Page(Page);
     ProgramData := TPdfPageProgram.Create(Q, PageObject);
     try
-      Items := EnumerateArtwork(Q, PageObject, ProgramData.Data);
+      Items := EnumerateArtwork(Q, PageObject, ProgramData.Data, InlineImages);
       if (Number < 1) or (Number > Length(Items)) then
         raise EPdf.Create('That image or grouped figure was not found');
       if Reorder then
       begin
-        ReorderArtwork(Q, PageObject, ProgramData, Items, Number - 1, Edit.Action);
+        ReorderArtwork(Q, PageObject, ProgramData, Items, Number - 1, InlineImages, Edit.Action);
         Exit(Q.Edited);
       end;
       P := Items[Number - 1];
