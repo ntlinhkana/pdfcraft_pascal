@@ -18,7 +18,7 @@ function ComparePdf(Left, Right: TPdfDocument; Raster, Text: Boolean; MaxPagePai
 
 implementation
 
-uses Classes, Types, Windows, Math, FGL, pcpages, pcedits, pcqpdf, pcqpdfapi;
+uses Classes, Types, Windows, Math, FGL, pcpages, pcedits, pcqpdf, pcqpdfapi, pccomparetext;
 
 type
   TSeenObjects = specialize TFPGMap<Int64, Boolean>;
@@ -507,6 +507,7 @@ var
   P, N, Changed, Pairs: Integer;
   LS, RS: TPageSize;
   A, B: TPixels;
+  TextChanges: TBytes;
   SameDimensions, Identical, Same, TextSame, VisualSame: Boolean;
 begin
   if not (Raster or Text) then raise EPdf.Create('Choose text comparison, visual comparison, or both');
@@ -520,6 +521,7 @@ begin
   Result := TJSONObject.Create(['left_pages', Left.PageCount, 'right_pages', Right.PageCount,
     'complete', Pairs = N, 'pages', Pages]);
   try
+    if Text then CompareDocumentWords(Left, Right, Pairs, Identical, CancelEvent, Result, TextChanges);
     for P := 1 to Pairs do
     begin
       CheckComparison(CancelEvent);
@@ -535,7 +537,7 @@ begin
       VisualSame := True;
       if Text then
       begin
-        TextSame := Identical or (Left.Text(P) = Right.Text(P));
+        TextSame := TextChanges[P - 1] = 0;
         Item.Add('text_same', TextSame);
       end;
       if Raster then

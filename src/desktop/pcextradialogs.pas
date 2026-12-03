@@ -63,6 +63,7 @@ type
     FLeftPanel, FHolder: TPanel;
     FStatus: TLabel;
     FRows: TListBox;
+    FDetails: TMemo;
     FRaster, FText: TCheckBox;
     FReport, FCompare, FCancelCompare: TButton;
     FTask: TCompareTask;
@@ -72,6 +73,8 @@ type
     procedure CancelCompare(Sender: TObject);
     procedure Poll(Sender: TObject);
     procedure PagePicked(Sender: TObject);
+    procedure ShowSide(View: TPageView; Session: TPdfSession; Page: Integer;
+      Rectangles: TJSONArray; Highlight: Boolean);
     procedure ShowExport(Sender: TObject);
     procedure FitSides(Sender: TObject);
     procedure CanFinish(Sender: TObject; var CanClose: Boolean);
@@ -314,11 +317,13 @@ begin
   FText.Parent := Header;
   FText.SetBounds(12, 11, 63, 24);
   FText.Caption := 'Text';
+  FText.AccessibleName := FText.Caption;
   FText.Checked := True;
   FRaster := TCheckBox.Create(Self);
   FRaster.Parent := Header;
   FRaster.SetBounds(80, 11, 78, 24);
   FRaster.Caption := 'Visual';
+  FRaster.AccessibleName := FRaster.Caption;
   FRaster.Checked := True;
   FCompare := Button(Self, Header, 'Compare', 166, 7, 91, @BeginCompare);
   FReport := Button(Self, Header, 'Report…', 266, 7, 93, @ShowExport);
@@ -335,14 +340,22 @@ begin
   FRows := TListBox.Create(Self);
   FRows.Parent := Self;
   FRows.Align := alLeft;
-  FRows.Width := 166;
-  FRows.AccessibleName := 'Compared pages';
+  FRows.Width := 188;
+  FRows.AccessibleName := 'Comparison results';
   FRows.OnClick := @PagePicked;
   FHolder := TPanel.Create(Self);
   FHolder.Parent := Self;
   FHolder.Align := alClient;
   FHolder.BevelOuter := bvNone;
   FHolder.OnResize := @FitSides;
+  FDetails := TMemo.Create(Self);
+  FDetails.Parent := FHolder;
+  FDetails.Align := alBottom;
+  FDetails.Height := 100;
+  FDetails.ReadOnly := True;
+  FDetails.ScrollBars := ssAutoVertical;
+  FDetails.AccessibleName := 'Text change details';
+  FDetails.Visible := False;
   FLeftPanel := TPanel.Create(Self);
   FLeftPanel.Parent := FHolder;
   FLeftPanel.Align := alLeft;
@@ -364,12 +377,14 @@ begin
   LabelText.Caption := Second.Title;
   FLeftView := TPageView.Create(Self);
   FLeftView.Parent := FLeftPanel;
+  FLeftView.AccessibleName := First.Title + ' page view';
   FLeftView.Align := alClient;
   FLeftView.Layout := vlSingle;
   FLeftView.FitPage;
   FLeftView.Attach(First);
   FRightView := TPageView.Create(Self);
   FRightView.Parent := RightPanel;
+  FRightView.AccessibleName := Second.Title + ' page view';
   FRightView.Align := alClient;
   FRightView.Layout := vlSingle;
   FRightView.FitPage;
@@ -423,6 +438,8 @@ begin
     Exit;
   end;
   FStatus.Caption := 'Comparing…';
+  FText.Enabled := False;
+  FRaster.Enabled := False;
   FCompare.Enabled := False;
   FReport.Enabled := False;
   FReport.Visible := False;
@@ -436,7 +453,7 @@ end;
 procedure TCompareForm.Poll(Sender: TObject);
 var
   I, Changes, FirstChanged: Integer;
-  Rows: TJSONArray;
+  Rows, TextChanges: TJSONArray;
   Item: TJSONObject;
   Entry: string;
 begin
@@ -463,27 +480,52 @@ begin
     FRows.Items.BeginUpdate;
     try
       FRows.Clear;
-      for I := 0 to Rows.Count - 1 do
-      begin
-        Item := Rows.Objects[I];
-        Entry := Item.Get('status', '');
-        if Entry <> 'unchanged' then
+      if FRaster.Checked then
+        for I := 0 to Rows.Count - 1 do
         begin
-          if FirstChanged < 0 then FirstChanged := I;
-          Inc(Changes);
+          Item := Rows.Objects[I];
+          Entry := Item.Get('status', '');
+          if Entry <> 'unchanged' then
+          begin
+            if FirstChanged < 0 then FirstChanged := I;
+            Inc(Changes);
+          end;
+          FRows.Items.AddObject(IntToStr(Item.Get('page', 0)) + '  ' + Entry, TObject(PtrInt(I + 1)));
         end;
-        FRows.Items.Add(IntToStr(Item.Get('page', 0)) + '  ' + Entry);
-      end;
+      TextChanges := FOutput.Arrays['changes'];
+      if TextChanges <> nil then
+        for I := 0 to TextChanges.Count - 1 do
+        begin
+          Item := TextChanges.Objects[I];
+          Entry := Item.Get('kind', '');
+          if Entry <> '' then Entry[1] := UpCase(Entry[1]);
+          Entry := Format('%s  ·  %d → %d', [Entry, Item.Objects['old'].Get('page', 1),
+            Item.Objects['new'].Get('page', 1)]);
+          FRows.Items.AddObject(Entry, TObject(-PtrInt(I + 1)));
+        end;
       if FRows.Count > 0 then FRows.ItemIndex := Max(0, FirstChanged);
     finally
       FRows.Items.EndUpdate;
     end;
-    FStatus.Caption := Format('%d of %d page pairs changed', [Changes, Rows.Count]);
+    if FRaster.Checked then FStatus.Caption := Format('%d of %d page pairs changed', [Changes, Rows.Count])
+    else FStatus.Caption := Format('%d replaced, %d inserted, %d deleted', [FOutput.Get('replaced', 0),
+      FOutput.Get('inserted', 0), FOutput.Get('deleted', 0)]);
     if not FOutput.Get('complete', False) then FStatus.Caption := FStatus.Caption + ' (500-page limit)';
+    if FOutput.Get('text_changes_truncated', False) then
+      FStatus.Caption := FStatus.Caption + ' (first 500 text changes shown)';
     FReport.Enabled := True;
+    if FRows.Count = 0 then
+    begin
+      FDetails.Clear;
+      FDetails.Visible := False;
+      FLeftView.MatchOverlay(nil, -1);
+      FRightView.MatchOverlay(nil, -1);
+    end;
     PagePicked(FRows);
   finally
     FreeAndNil(FTask);
+    FText.Enabled := True;
+    FRaster.Enabled := True;
     FCompare.Enabled := True;
     FReport.Visible := True;
     FReport.Enabled := FOutput <> nil;
@@ -492,47 +534,80 @@ begin
   end;
 end;
 
-procedure TCompareForm.PagePicked(Sender: TObject);
+procedure TCompareForm.ShowSide(View: TPageView; Session: TPdfSession; Page: Integer;
+  Rectangles: TJSONArray; Highlight: Boolean);
 var
-  P, I: Integer;
-  Regions, Coordinates: TJSONArray;
-  Item: TJSONObject;
+  I: Integer;
+  Coordinates: TJSONArray;
   Marks: TTextMatches;
 begin
-  if (FRows.ItemIndex < 0) or (FOutput = nil) then Exit;
-  P := FRows.ItemIndex + 1;
-  if P <= FLeft.Doc.PageCount then
+  if (Page > Session.Doc.PageCount) or (Page < 1) then
   begin
-    FLeftView.Attach(FLeft);
-    FLeftView.Page := P;
+    View.Attach(nil);
+    Exit;
   end
-  else FLeftView.Attach(nil);
-  if P <= FRight.Doc.PageCount then
+  else View.Attach(Session);
+  View.Page := Page;
+  Marks := nil;
+  if (Rectangles <> nil) and (Rectangles.Count > 0) then
   begin
-    FRightView.Attach(FRight);
-    FRightView.Page := P;
-    Item := FOutput.Arrays['pages'].Objects[FRows.ItemIndex];
-    Regions := Item.Arrays['visual_regions'];
-    Marks := nil;
-    if (Regions <> nil) and (Regions.Count > 0) then
+    SetLength(Marks, 1);
+    Marks[0].Page := Page;
+    SetLength(Marks[0].Rects, Rectangles.Count);
+    for I := 0 to Rectangles.Count - 1 do
     begin
-      SetLength(Marks, 1);
-      Marks[0].Page := P;
-      SetLength(Marks[0].Rects, Regions.Count);
-      for I := 0 to Regions.Count - 1 do
-      begin
-        Coordinates := Regions.Arrays[I];
-        Marks[0].Rects[I].Left := Coordinates.Floats[0];
-        Marks[0].Rects[I].Bottom := Coordinates.Floats[1];
-        Marks[0].Rects[I].Right := Coordinates.Floats[2];
-        Marks[0].Rects[I].Top := Coordinates.Floats[3];
-      end;
-      FRightView.FocusMatch(Marks[0]);
-      FRightView.MatchOverlay(Marks, 0);
-    end
-    else FRightView.MatchOverlay(nil, -1);
+      Coordinates := Rectangles.Arrays[I];
+      Marks[0].Rects[I].Left := Coordinates.Floats[0];
+      Marks[0].Rects[I].Bottom := Coordinates.Floats[1];
+      Marks[0].Rects[I].Right := Coordinates.Floats[2];
+      Marks[0].Rects[I].Top := Coordinates.Floats[3];
+    end;
+    View.FocusMatch(Marks[0]);
+  end;
+  if Highlight and (Length(Marks) > 0) then View.MatchOverlay(Marks, 0)
+  else View.MatchOverlay(nil, -1);
+end;
+
+procedure TCompareForm.PagePicked(Sender: TObject);
+var
+  Row, Page: Integer;
+  Item, OldSide, NewSide: TJSONObject;
+  OldRectangles, NewRectangles: TJSONArray;
+  OldHighlight, NewHighlight: Boolean;
+
+  function SideText(Side: TJSONObject; const LabelText: string): string;
+  begin
+    Result := Side.Get('text', '');
+    if Side.Get('text_truncated', False) then Result := Result + UTF8String('…');
+    Result := Format('%s · page %d', [LabelText, Side.Get('page', 1)]) + LineEnding + Result;
+  end;
+
+begin
+  if (FRows.ItemIndex < 0) or (FOutput = nil) then Exit;
+  Row := PtrInt(FRows.Items.Objects[FRows.ItemIndex]);
+  FDetails.Visible := Row < 0;
+  if Row > 0 then
+  begin
+    Item := FOutput.Arrays['pages'].Objects[Row - 1];
+    Page := Item.Get('page', 1);
+    ShowSide(FLeftView, FLeft, Page, nil, False);
+    ShowSide(FRightView, FRight, Page, Item.Arrays['visual_regions'], True);
   end
-  else FRightView.Attach(nil);
+  else if Row < 0 then
+  begin
+    Item := FOutput.Arrays['changes'].Objects[-Row - 1];
+    OldSide := Item.Objects['old'];
+    NewSide := Item.Objects['new'];
+    OldRectangles := OldSide.Arrays['rects'];
+    NewRectangles := NewSide.Arrays['rects'];
+    OldHighlight := (OldRectangles <> nil) and (OldRectangles.Count > 0);
+    NewHighlight := (NewRectangles <> nil) and (NewRectangles.Count > 0);
+    if not OldHighlight then OldRectangles := OldSide.Arrays['near'];
+    if not NewHighlight then NewRectangles := NewSide.Arrays['near'];
+    ShowSide(FLeftView, FLeft, OldSide.Get('page', 1), OldRectangles, OldHighlight);
+    ShowSide(FRightView, FRight, NewSide.Get('page', 1), NewRectangles, NewHighlight);
+    FDetails.Text := SideText(OldSide, 'Old') + LineEnding + LineEnding + SideText(NewSide, 'New');
+  end;
 end;
 
 procedure TCompareForm.ShowExport(Sender: TObject);
