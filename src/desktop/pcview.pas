@@ -94,13 +94,11 @@ type
     FVersion: Integer;
     FWorker, FPreviewWorker: TTileWorker;
     FScrollClock: TScrollFrameClock;
-    FScrollTime, FScrollFrequency, FLastWheelTime: Int64;
+    FScrollTime, FScrollFrequency: Int64;
     FScrollSequence: WParam;
     FScrollTarget, FPendingWheel: TPoint;
     FScrollX, FScrollY: Double;
     FLayoutWidth, FLayoutHeight, FDisplayPPI: Integer;
-    FWheelBurst: Integer;
-    FLastWheelDirection: TPoint;
     FScrollSpeed: TScrollSpeed;
     FScrollAnimation: TScrollAnimation;
     FPageGaps, FPresentationFill: Boolean;
@@ -146,7 +144,7 @@ type
     procedure ScrollFrame(var Message: TLMessage); message ScrollFrameMessage;
     function WheelPixels(Delta: Integer; Horizontal: Boolean): Integer;
     procedure AnimateWheel(X, Y: Integer);
-    procedure ApplyWheelInput(Current: Int64);
+    procedure ApplyWheelInput;
     procedure SetScrollSpeed(Value: TScrollSpeed);
     procedure SetScrollAnimation(Value: TScrollAnimation);
     procedure SetPageGaps(Value: Boolean);
@@ -724,7 +722,6 @@ begin
     FPage := 1;
     FOffsetX := 0;
     FOffsetY := 0;
-    FLastWheelTime := 0;
     FWheelRemainderX := 0;
     FWheelRemainderY := 0;
   end;
@@ -1098,7 +1095,6 @@ begin
     Next := SpreadStart(First - 1);
   end;
   NavigatePage(Next + 1);
-  FLastWheelTime := 0;
   Result := True;
 end;
 
@@ -2076,7 +2072,6 @@ procedure TPageView.SetScrollAnimation(Value: TScrollAnimation);
 begin
   if Value = FScrollAnimation then Exit;
   StopWheelScroll;
-  FLastWheelTime := 0;
   FScrollAnimation := Value;
 end;
 
@@ -2170,10 +2165,9 @@ begin
   FPendingWheel.Y := EnsureRange(Int64(FPendingWheel.Y) + Y, Low(Integer), High(Integer));
 end;
 
-procedure TPageView.ApplyWheelInput(Current: Int64);
+procedure TPageView.ApplyWheelInput;
 var
   X, Y, PendingLimit: Integer;
-  Elapsed, Gain: Double;
 
   function NewTarget(Target, Offset, Delta, Maximum: Integer): Integer;
   var
@@ -2181,7 +2175,7 @@ var
   begin
     Pending := Target - Offset;
     if Sign(Pending) * Sign(Delta) < 0 then Pending := 0;
-    Pending := EnsureRange(Pending + Round(Delta * Gain), -PendingLimit, PendingLimit);
+    Pending := EnsureRange(Pending + Delta, -PendingLimit, PendingLimit);
     Result := EnsureRange(Int64(Offset) + Pending, 0, Max(0, Maximum));
   end;
 begin
@@ -2189,18 +2183,9 @@ begin
   Y := FPendingWheel.Y;
   if (X = 0) and (Y = 0) then Exit;
   FPendingWheel := Types.Point(0, 0);
-  Elapsed := (Current - FLastWheelTime) / FScrollFrequency;
-  if (FLastWheelTime = 0) or (Elapsed >= 0.30) or
-    (Sign(X) * FLastWheelDirection.X < 0) or (Sign(Y) * FLastWheelDirection.Y < 0) then
-    FWheelBurst := 0
-  else if Elapsed < 0.08 then FWheelBurst := Min(17, FWheelBurst + 1)
-  else FWheelBurst := Max(0, FWheelBurst - 1);
-  FLastWheelTime := Current;
-  FLastWheelDirection := Types.Point(Sign(X), Sign(Y));
-  Gain := Min(6.0, 1.0 + 0.4 * Min(13, FWheelBurst));
   PendingLimit := MulDiv(16384, FDisplayPPI, 96);
-  Inc(FScrollStatistics.DeltaX, Round(X * Gain));
-  Inc(FScrollStatistics.DeltaY, Round(Y * Gain));
+  Inc(FScrollStatistics.DeltaX, X);
+  Inc(FScrollStatistics.DeltaY, Y);
   FScrollTarget.X := NewTarget(FScrollTarget.X, FOffsetX, X, FDocW - ClientWidth);
   FScrollTarget.Y := NewTarget(FScrollTarget.Y, FOffsetY, Y, FDocH - ClientHeight);
 end;
@@ -2218,7 +2203,7 @@ begin
   if not FWheelAnimating or (Message.WParam <> FScrollSequence) then Exit;
   try
     QueryPerformanceCounter(Current);
-    ApplyWheelInput(Current);
+    ApplyWheelInput;
     Step := 1 - Exp(-Min(0.1, (Current - FScrollTime) / FScrollFrequency) / ResponseTime);
     FScrollTime := Current;
     FScrollX := FScrollX + (FScrollTarget.X - FScrollX) * Step;
