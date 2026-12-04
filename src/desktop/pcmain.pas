@@ -32,9 +32,10 @@ type
     daCommentAuthor, daFillInitials, daFillText, daFillDate, daFillCheck, daFillCross,
     daFillDot, daFillLine, daFillLock, daFillPreferences, daFillMove, daPrintArea, daPreviousView,
     daNextView, daEnhanceScan, daScrollSpeed, daA11yAlt, daFindReplace, daShortcuts, daSecurityInfo, daEditToolbar,
-    daPreferences, daFreehandHighlight);
+    daPreferences, daFreehandHighlight, daPresentation);
   TChromeButtonArray = array of TChromeButton;
   TToolMode = (tmAll, tmRead, tmEdit, tmConvert, tmSign);
+  TDesktopScreenMode = (smWindowed, smFullMenu, smPresentation);
   TInspectorSection = (isPages, isBookmarks, isComments, isFields, isLayers, isAttachments);
 
   TFindPanelState = record
@@ -136,7 +137,10 @@ type
     FFindCachedPages: Integer;
     FFindInputAt, FFindStartedAt, FFindFirstAt: QWord;
     FFindFollowing, FFindPending: Boolean;
-    FInitialized, FChanging, FNeedsInspector, FDark, FOrganizing, FReading, FFull: Boolean;
+    FInitialized, FChanging, FNeedsInspector, FDark, FOrganizing, FReading: Boolean;
+    FScreenMode: TDesktopScreenMode;
+    FPresentationFill: Boolean;
+    FToolBeforePresentation: string;
     FToolsShown, FInspectorShown, FFindShown, FReplaceShown: Boolean;
     FNormalBounds: TRect;
     FNormalState: TWindowState;
@@ -160,6 +164,8 @@ type
     procedure ShowPreferences;
     procedure ApplyThemePreference;
     procedure ApplyDocumentPreferences(Changes: TJSONObject);
+    procedure ToggleScreenMode(Mode: TDesktopScreenMode);
+    procedure ApplyViewerDisplay(View: TDocumentView);
     function DefaultDocumentZoom: Double;
     function SystemTitleBar: Boolean;
     procedure UpdateDocumentNotice;
@@ -223,7 +229,7 @@ type
     procedure ShowError(const Detail: string);
     procedure DelayInspector(Sender: TObject);
     procedure ViewerError(Sender: TObject; const Error: string);
-    procedure ViewerActivate(Sender: TObject; Page: Integer; X, Y: Double);
+    function ViewerActivate(Sender: TObject; Page: Integer; X, Y: Double): Boolean;
     procedure ViewerMarkup(Sender: TObject; Page: Integer; const A, B: TPoint; const Path: array of TPoint);
     procedure ViewerArtwork(Sender: TObject; const Operation: string; const Bounds: TPdfRect);
     procedure ViewerArtworkMenu(Sender: TObject; const Point: TPoint);
@@ -341,7 +347,7 @@ const
     'Open PDF…', 'New blank PDF', 'Save', 'Save as…', 'Close tab', 'Reopen closed tab',
     'Reveal in Explorer', 'Undo', 'Redo', 'Copy text', 'Find text', 'Next match',
     'Previous match', 'Command palette', 'Tools panel', 'Inspector panel', 'Read mode',
-    'Full screen', 'Dark theme', 'Continuous', 'Single page', 'Two-page view', 'Fit page',
+    'Full screen with menu bar', 'Dark theme', 'Continuous', 'Single page', 'Two-page view', 'Fit page',
     'Fit width', 'Zoom in', 'Zoom out', 'Rotate view', 'Previous page', 'Next page',
     'Organize pages', 'Rotate pages', 'Delete pages', 'Move pages earlier', 'Move pages later',
     'Insert blank page', 'Insert from PDF…', 'Combine files…', 'Extract pages…', 'Split document…',
@@ -368,7 +374,8 @@ const
     'Place initials…', 'Type form text…', 'Place date', 'Place checkmark', 'Place cross', 'Place dot',
     'Place line', 'Lock Fill & Sign items', 'Fill & Sign settings…', 'Move or resize placed item…', 'Print selected area',
     'Previous view', 'Next view', 'Enhance scanned file…', 'Scroll speed…', 'Add alternate text…', 'Find and replace',
-    'Keyboard shortcuts…', 'Security settings', 'Edit toolbar', 'Preferences', 'Freehand-Highlight');
+    'Keyboard shortcuts…', 'Security settings', 'Edit toolbar', 'Preferences', 'Freehand-Highlight',
+    'Full screen mode');
 
   HomeTools: array[0..18] of TDesktopAction = (
     daExportText, daTypedSignature, daEditContent, daNew, daCombine, daOrganize,
@@ -433,7 +440,7 @@ const
     'sign.fill.cross', 'sign.fill.dot', 'sign.fill.line', 'sign.fill.lock', 'sign.fill.preferences', 'sign.fill.move',
     'doc.print-area', 'view.previous_view', 'view.next_view', 'ocr.enhance', 'view.scroll_speed', 'a11y.alt_text',
     'edit.replace', 'help.shortcuts', 'doc.security-settings', 'ui.edit-toolbar', 'ui.preferences',
-    'comment.freehand_highlight');
+    'comment.freehand_highlight', 'view.full_screen');
   LayoutNames: array[TViewLayout] of string = ('continuous', 'single', 'two-up', 'two-up-continuous',
     'two-up-cover', 'two-up-continuous-cover');
   ScrollSpeedNames: array[TScrollSpeed] of string = ('Slow', 'Normal', 'Fast');
@@ -695,6 +702,7 @@ begin
   Key(daTools, VK_F4, []);
   Key(daInspector, VK_F4, [ssShift]);
   Key(daFull, VK_F11, []);
+  Key(daPresentation, VK_L, [ssCtrl]);
   Key(daProperties, VK_D, [ssCtrl]);
   Key(daPrint, VK_P, [ssCtrl]);
   Key(daPreviousView, VK_OEM_4, [ssCtrl]);
@@ -710,7 +718,8 @@ begin
   Group := NewGroup('&View');
   Put(Group, [daContinuous, daSingle, daTwoUp, daTwoUpContinuous, daTwoUpCover, daTwoUpContinuousCover,
     daFitPage, daFitWidth, daFitHeight, daZoomIn, daZoomOut,
-    daViewRotate, daPrevious, daNext, daPreviousView, daNextView, daRead, daAccessibleText, daFull, daDark,
+    daViewRotate, daPrevious, daNext, daPreviousView, daNextView, daRead, daAccessibleText,
+    daPresentation, daFull, daDark,
     daScrollSpeed, daTools, daInspector, daEditToolbar]);
   Sub := MakeMenuItem(FMenu, EditGroup, '&Pages');
   Put(Sub, [daOrganize, daRotatePages, daDeletePages, daMoveEarlier, daMoveLater,
@@ -1705,9 +1714,94 @@ begin
       ViewAt(I).HighlightFields := Changes.Booleans['highlight_fields'];
   end;
   if FView = nil then Exit;
-  if SetLayout then FViewer.Layout := FView.Layout;
-  if SetZoom then FViewer.Zoom := FView.Zoom;
+  if FScreenMode <> smPresentation then
+  begin
+    if SetLayout then FViewer.Layout := FView.Layout;
+    if SetZoom then FViewer.Zoom := FView.Zoom;
+  end;
   FViewer.HighlightFields := FView.HighlightFields;
+end;
+
+procedure TMainWindow.ApplyViewerDisplay(View: TDocumentView);
+var
+  Fill: Boolean;
+  Layout: TViewLayout;
+  Zoom: Double;
+begin
+  Fill := (FScreenMode = smPresentation) and FPresentationFill;
+  FViewer.PresentationFill := Fill;
+  if View = nil then Exit;
+  Layout := View.Layout;
+  Zoom := View.Zoom;
+  if Fill then
+  begin
+    case Layout of
+      vlContinuous: Layout := vlSingle;
+      vlTwoUpContinuous: Layout := vlTwoUp;
+      vlTwoUpContinuousCover: Layout := vlTwoUpCover;
+    end;
+    Zoom := -1;
+  end;
+  FViewer.Layout := Layout;
+  FViewer.Zoom := Zoom;
+end;
+
+procedure TMainWindow.ToggleScreenMode(Mode: TDesktopScreenMode);
+var
+  Prior: TDesktopScreenMode;
+  FullBounds: TRect;
+  WasChanging, KeepAnchor: Boolean;
+  Anchor: Double;
+begin
+  Prior := FScreenMode;
+  if Mode = Prior then Mode := smWindowed;
+  RememberView;
+  if Mode = smPresentation then
+  begin
+    FPresentationFill := FSettings.Data.Get('full_screen_fill', True);
+    FToolBeforePresentation := FViewer.Mode;
+    FViewer.Mode := 'select';
+    FViewer.ClearSelection;
+  end
+  else if Prior = smPresentation then FViewer.Mode := FToolBeforePresentation;
+  if Prior = smPresentation then
+  begin
+    if FView <> nil then FView.Page := FViewer.Page;
+    Anchor := FViewer.PageScrollFraction;
+  end;
+  KeepAnchor := ((Mode = smPresentation) or (Prior = smPresentation)) and not FPresentationFill;
+  if Prior <> smPresentation then Anchor := FViewer.PageScrollFraction;
+  FScreenMode := Mode;
+  WasChanging := FChanging;
+  FChanging := True;
+  try
+    if Prior = smWindowed then
+    begin
+      FNormalState := WindowState;
+      if WindowState = wsNormal then FNormalBounds := BoundsRect
+      else FNormalBounds := Types.Bounds(RestoredLeft, RestoredTop, RestoredWidth, RestoredHeight);
+      FullBounds := Monitor.BoundsRect;
+      WindowState := wsNormal;
+      BorderStyle := bsNone;
+      BoundsRect := FullBounds;
+    end
+    else if Mode = smWindowed then
+    begin
+      BorderStyle := bsSizeable;
+      BoundsRect := FNormalBounds;
+      WindowState := FNormalState;
+    end;
+    ChangeVisibility;
+    if (Mode = smPresentation) or (Prior = smPresentation) then
+    begin
+      ApplyViewerDisplay(FView);
+      if KeepAnchor then FViewer.PageScrollFraction := Anchor
+      else if FView <> nil then FViewer.Page := FView.Page;
+    end;
+  finally
+    FChanging := WasChanging;
+  end;
+  if (Mode = smPresentation) and not FFindShown and FViewer.CanFocus then FViewer.SetFocus;
 end;
 
 procedure TMainWindow.UpdateDocumentNotice;
@@ -1828,34 +1922,36 @@ end;
 
 procedure TMainWindow.ChangeVisibility;
 var
-  HasDocument: Boolean;
+  HasDocument, ShowChrome: Boolean;
   I: Integer;
   S: TPdfSession;
 begin
   S := ActiveSession;
   HasDocument := S <> nil;
+  ShowChrome := not FReading and (FScreenMode <> smPresentation);
   DisableAlign;
   try
-    FHeader.Visible := not FReading;
-    for I := 0 to High(FCaptionButtons) do FCaptionButtons[I].Visible := not FFull and not SystemTitleBar;
-    FTools.Visible := FToolsShown and not FReading;
+    FHeader.Visible := ShowChrome;
+    for I := 0 to High(FCaptionButtons) do
+      FCaptionButtons[I].Visible := (FScreenMode = smWindowed) and not SystemTitleBar;
+    FTools.Visible := FToolsShown and ShowChrome;
     FToolsSplit.Visible := FTools.Visible;
-    FInspector.Visible := HasDocument and FInspectorShown and not FReading;
+    FInspector.Visible := HasDocument and FInspectorShown and ShowChrome;
     FInspectorSplit.Visible := FInspector.Visible;
-    FInspectorRail.Visible := HasDocument and not FReading;
-    FBar.Visible := not FReading;
+    FInspectorRail.Visible := HasDocument and ShowChrome;
+    FBar.Visible := ShowChrome;
     FStatusBand.Visible := ((FLastError <> '') or (FStatusUntil > GetTickCount64) or
-      (FViewer.Mode = 'fill-sign') or (FViewer.Mode = 'print area')) and not FReading;
+      (FViewer.Mode = 'fill-sign') or (FViewer.Mode = 'print area')) and ShowChrome;
     FFindBar.Visible := HasDocument and FFindShown;
     FReplaceBar.Visible := FFindBar.Visible and FReplaceShown and AllowAction(daFindReplace);
     UpdateReplaceButtons;
-    FOrganizerBar.Visible := HasDocument and FOrganizing and not FReading;
+    FOrganizerBar.Visible := HasDocument and FOrganizing and ShowChrome;
     FGrid.Visible := FOrganizerBar.Visible;
     FViewer.Visible := HasDocument and not FGrid.Visible;
-    FFormBand.Visible := HasDocument and not FOrganizing and not FReading and (FView <> nil) and
+    FFormBand.Visible := HasDocument and not FOrganizing and ShowChrome and (FView <> nil) and
       ((FView.FormCount > 0) or FSecurityButton.Visible) and not FView.FormNoticeDismissed;
     FHome.Visible := not HasDocument;
-    FQuickTools.Visible := HasDocument and not FOrganizing and not FReading and not FFull;
+    FQuickTools.Visible := HasDocument and not FOrganizing and ShowChrome and (FScreenMode = smWindowed);
     if FQuickTools.Visible then
     begin
       LayoutToolbar(Self);
@@ -2087,7 +2183,7 @@ begin
     daCompare: Result := IconCompare;
     daA11y, daAccessibleText: Result := IconAccessibility;
     daFitWidth, daFitPage, daFitHeight: Result := IconFit;
-    daRead, daFull: Result := IconFull;
+    daRead, daFull, daPresentation: Result := IconFull;
     else Result := IconDocument;
   end;
 end;
@@ -2486,15 +2582,18 @@ begin
     end;
   end;
   if View.OpensRead and not FReading then DispatchAction(daRead);
-  if View.OpensFullScreen and not FFull then DispatchAction(daFull);
+  if View.OpensFullScreen and (FScreenMode = smWindowed) then DispatchAction(daPresentation);
 end;
 
 procedure TMainWindow.RememberView;
 begin
   if FView = nil then Exit;
   FView.Page := FViewer.Page;
-  FView.Zoom := FViewer.Zoom;
-  FView.Layout := FViewer.Layout;
+  if FScreenMode <> smPresentation then
+  begin
+    FView.Zoom := FViewer.Zoom;
+    FView.Layout := FViewer.Layout;
+  end;
   FView.Rotation := FViewer.Rotation;
   FView.ThumbSize := FThumbs.ThumbnailZoom;
   FView.Find.Query := FFind.Text;
@@ -2586,8 +2685,7 @@ begin
       if ChangedDocument then
       begin
         FViewer.RightBinding := FView.RightBinding;
-        FViewer.Layout := FView.Layout;
-        FViewer.Zoom := FView.Zoom;
+        ApplyViewerDisplay(FView);
         FViewer.Rotation := FView.Rotation;
         FViewer.Page := FView.Page;
         FViewer.HighlightFields := FView.HighlightFields;
@@ -2646,7 +2744,8 @@ var
 begin
   S := ActiveSession;
   case CommandAction of
-    daEditToolbar: Exit((S <> nil) and not (FOrganizing or FReading or FFull));
+    daEditToolbar: Exit((S <> nil) and not FOrganizing and not FReading and (FScreenMode = smWindowed));
+    daPresentation: Exit((S <> nil) or (FScreenMode = smPresentation));
     daOpen, daNew, daShortcuts, daPalette, daTools, daInspector, daRead, daFull, daDark, daCombine,
     daOcrFolder, daFromText, daFromImage, daFromClipboard, daFillPreferences, daScrollSpeed, daQuit, daPreferences:
       Exit(True);
@@ -2680,7 +2779,7 @@ begin
       (not S.Doc.Access.Encrypted or S.Doc.Access.Owner);
     daUnlock: Result := S.Doc.Access.Encrypted and not S.Doc.Access.Owner;
     daUnprotect: Result := S.Doc.Access.Encrypted and S.Doc.Access.Owner;
-    daOcr: Result := [pcCopy, pcModify] <= S.Doc.Access.Allowed;
+    daOcr: Result := pcModify in S.Doc.Access.Allowed;
     daAddText, daAddImage, daAddLink, daDecorate, daAddAttachment, daDeleteAttachment, daLanguage,
     daSanitize, daReduce, daEditContent, daChooseArtwork, daFillLock, daEnhanceScan, daA11yAlt:
       Result := pcModify in S.Doc.Access.Allowed;
@@ -2721,7 +2820,8 @@ begin
   FActions[daInspector].Checked := FInspectorShown;
   FActions[daOrganize].Checked := FOrganizing;
   FActions[daRead].Checked := FReading;
-  FActions[daFull].Checked := FFull;
+  FActions[daFull].Checked := FScreenMode = smFullMenu;
+  FActions[daPresentation].Checked := FScreenMode = smPresentation;
   FPageBox.Enabled := S <> nil;
   FHighlightButton.Selected := (FView <> nil) and FView.HighlightFields;
   case FViewer.Mode of
@@ -4119,20 +4219,21 @@ begin
   UpdateStatus('Updated ' + FieldInfo.Name);
 end;
 
-procedure TMainWindow.ViewerActivate(Sender: TObject; Page: Integer; X, Y: Double);
+function TMainWindow.ViewerActivate(Sender: TObject; Page: Integer; X, Y: Double): Boolean;
 var
   P: Integer;
   F: TFormField;
   S: TPdfSession;
   Url: string;
 begin
+  Result := False;
   S := ActiveSession;
   if S = nil then Exit;
   P := S.Doc.LinkPage(Page, X, Y);
   if P > 0 then
   begin
     ViewerNavigate(Sender, P);
-    Exit;
+    Exit(True);
   end;
   Url := S.Doc.LinkUrl(Page, X, Y);
   if Url <> '' then
@@ -4141,7 +4242,7 @@ begin
       [mbYes, mbNo], 0) = mrYes then
       if PtrUInt(ShellExecuteW(Handle, 'open', PWideChar(UTF8Decode(Url)), nil, nil, SW_SHOWNORMAL)) <= 32 then
         raise EPdf.Create('Windows could not open the link');
-    Exit;
+    Exit(True);
   end;
   for F in S.Doc.FormFields(Page) do
     if (F.Kind in [1..7]) and (X >= F.Bounds.Left) and (X <= F.Bounds.Right) and
@@ -4151,7 +4252,7 @@ begin
       if (F.Kind = 1) and IsResetFormButton(S.Doc, Page, F.Name) then DispatchAction(daClearForm)
       else if (F.Kind = 7) and (F.Value = '') then EditSignature(daSignCertificate, F.Name)
       else if F.Kind in [2..6] then EditField(Page, F);
-      Exit;
+      Exit(True);
     end;
 end;
 
@@ -4510,10 +4611,14 @@ begin
   end;
   Session := ActiveSession;
   Pages := ParsePages(Specifications[2].Value, Session.Doc.PageCount);
-  if not ChooseValue(Self, 'OCR output', 'Output type', 'Searchable PDF',
-    TStringArray.Create('Searchable PDF', 'Editable text PDF'), False, OutputMode) then Exit;
-  Editable := OutputMode = 'Editable text PDF';
-  if ReviewScan(Self, FCommands, FSettings, Session, Pages, Options, Editable, Recognized, Destination) then
+  Editable := False;
+  if pcCopy in Session.Doc.Access.Allowed then
+  begin
+    if not ChooseValue(Self, 'OCR output', 'Output type', 'Searchable PDF',
+      TStringArray.Create('Searchable PDF', 'Editable text PDF'), False, OutputMode) then Exit;
+    Editable := OutputMode = 'Editable text PDF';
+  end;
+  if ReviewScan(Self, FCommands, FSettings, Session, Pages, Options, FTheme, Editable, Recognized, Destination) then
   begin
     if Editable then OpenPath(Destination, FDefaultLayout)
     else
@@ -4625,24 +4730,8 @@ begin
         FReading := not FReading;
         if FReading then FOrganizing := False;
       end;
-    daFull:
-      begin
-        FFull := not FFull;
-        if FFull then
-        begin
-          FNormalBounds := BoundsRect;
-          FNormalState := WindowState;
-          BorderStyle := bsNone;
-          WindowState := wsMaximized;
-        end
-        else
-        begin
-          WindowState := wsNormal;
-          BorderStyle := bsSizeable;
-          BoundsRect := FNormalBounds;
-          WindowState := FNormalState;
-        end;
-      end;
+    daFull: ToggleScreenMode(smFullMenu);
+    daPresentation: ToggleScreenMode(smPresentation);
     daDark:
       begin
         FDark := not FDark;
@@ -4880,11 +4969,17 @@ begin
           Exit;
         end;
   end;
-  if (Key = VK_ESCAPE) and (ActiveControl <> FFind) and (ActiveControl <> FOutlineFind) and
-    (ActiveControl <> FCommentFind) then
+  if (Key = VK_ESCAPE) and (ActiveControl <> FFind) and (ActiveControl <> FReplaceText) and
+    (ActiveControl <> FOutlineFind) and (ActiveControl <> FCommentFind) then
   begin
-    if FReading then DispatchAction(daRead)
-    else if FFull then DispatchAction(daFull)
+    if FScreenMode = smPresentation then
+    begin
+      if FViewer.SelectedText <> '' then FViewer.ClearSelection
+      else if FFindShown then HideFind(Self)
+      else if FSettings.Data.Get('full_screen_escape', True) then DispatchAction(daPresentation);
+    end
+    else if FReading then DispatchAction(daRead)
+    else if FScreenMode = smFullMenu then DispatchAction(daFull)
     else if FOrganizing then DispatchAction(daOrganize)
     else if FViewer.Mode <> 'select' then DispatchAction(daSelect)
     else
@@ -4897,11 +4992,6 @@ begin
   else if (Key = VK_K) and (ssCtrl in Shift) and FReading then
   begin
     DispatchAction(daPalette);
-    Key := 0;
-  end
-  else if (Key = VK_F11) and FReading then
-  begin
-    DispatchAction(daFull);
     Key := 0;
   end
   else inherited KeyDown(Key, Shift);
@@ -5173,7 +5263,8 @@ begin
     'visible_comments', FCommentList.VisibleCount]));
   Result.Add('rail_side', IfThen(FInspectorRail.Align = alLeft, 'left', 'right'));
   Result.Add('window', TJSONObject.Create(['width', ClientWidth, 'height', ClientHeight,
-    'maximized', WindowState = wsMaximized, 'fullscreen', FFull,
+    'maximized', WindowState = wsMaximized, 'fullscreen', FScreenMode <> smWindowed,
+    'presentation', FScreenMode = smPresentation,
     'pixels_per_point', PixelsPerInch / 96]));
   Result.Add('read_mode', FReading);
   Result.Add('organize', FOrganizing);
@@ -5855,6 +5946,11 @@ begin
           FViewer.Layout := NewLayout;
         end;
       'default-layout': FDefaultLayout := ParseLayout(Value);
+      'full-screen-fill', 'full-screen-escape':
+        begin
+          if (Value <> 'on') and (Value <> 'off') then raise EPdf.Create(RequestedName + ' must be on or off');
+          FSettings.Data.Booleans[StringReplace(RequestedName, '-', '_', [rfReplaceAll])] := Value = 'on';
+        end;
       'scroll_speed', 'scroll-speed': FViewer.ScrollSpeed := ParseScrollSpeed(Value);
       'page':
         begin

@@ -203,11 +203,11 @@ const
       Arguments:'doc:i pages:p level:i edge_shadows:b despeckle:b'; ReadOnly:False; Compact:False)
   );
   ContentSpecs: array[0..20] of TToolSpec = (
-    (Name:'content_list'; Title:'Page text objects'; Description:'List editable PDF text objects on a page.';
-      Arguments:'doc:i page:i'; ReadOnly:True; Compact:False),
+    (Name:'content_list'; Title:'Page text objects'; Description:'List editable PDF text objects or aligned paragraphs on a page.';
+      Arguments:'doc:i page:i paragraph:b'; ReadOnly:True; Compact:False),
     (Name:'text_edit'; Title:'Replace existing text';
-      Description:'Replace the text of a page object using its original font.';
-      Arguments:'doc:i page:i object:i! text:s!'; ReadOnly:False; Compact:False),
+      Description:'Replace a text object or an aligned paragraph using its original font.';
+      Arguments:'doc:i page:i object:i! text:s! paragraph:b'; ReadOnly:False; Compact:False),
     (Name:'text_replace'; Title:'Find and replace text';
       Description:'Replace the first or all matches in editable page text using its original font. Reports matches skipped. Undoable.';
       Arguments:'doc:i find:s! replace:s! pages:p case_sensitive:b whole_words:b all:b'; ReadOnly:False; Compact:False),
@@ -1879,7 +1879,7 @@ begin
   begin
     List := TJSONArray.Create;
     try
-      for Item in Doc.TextObjects(P) do
+      for Item in PageTextObjects(Doc, P, Args.Get('paragraph', False)) do
         List.Add(TJSONObject.Create(['object', Item.Number, 'text', Item.Content,
           'rect', JsonRect(Item.Bounds)]));
       Exit(List);
@@ -1890,7 +1890,8 @@ begin
   end;
   case Tool of
     'text_edit':
-      S.Change('Edit page text', Doc.EditTextObject(P, IntArg(Args, 'object', 1, 1, MaxInt), Args.Strings['text']));
+      S.Change('Edit page text', ReplacePageText(Doc, P, IntArg(Args, 'object', 1, 1, MaxInt),
+        Args.Strings['text'], Args.Get('paragraph', False)));
     'text_replace':
       begin
         Replacement := Default(TTextReplaceOptions);
@@ -3091,8 +3092,8 @@ var
   var
     I, WordCount: Integer;
   begin
-    Doc.Require(pcCopy);
-    if (Mode = 'searchable') and not Args.Get('verify_only', False) then Doc.Require(pcModify);
+    if (Mode = 'searchable') and not Args.Get('verify_only', False) then Doc.Require(pcModify)
+    else Doc.Require(pcCopy);
     Result := nil;
     if Length(Indices) > 1000 then raise EPdf.Create('An OCR job is limited to 1000 pages');
     SetLength(Result, Length(Indices));
@@ -3143,6 +3144,9 @@ begin
       begin
         CommitOcr(Session, Pages);
         Row := SessionSummary(Session);
+        I := 0;
+        for PageEntry in Pages do Inc(I, Length(PageEntry.Words));
+        Row.Add('words', I);
         Row.Add('ocr_skipped', SkippedPages(Pages));
         Exit(Row);
       end;

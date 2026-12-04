@@ -22,6 +22,8 @@ Use the caption gear or **File → Preferences** to search and change the theme,
 
 Under **General & Interface**, set **Tools panel side** and **Navigation rail side** independently. The inspector follows the navigation rail. Scroll over the rail to reach its lower controls in a short window.
 
+Use **View → Full screen mode** or `Ctrl+L` for the reading presentation. It hides the application chrome and fits one page or spread. `Esc` returns to the previous display, and the presentation options are in Preferences.
+
 Use **View → Scroll speed** to choose Slow, Normal, or Fast for the mouse wheel and arrow keys. By default, wheel animation follows the Windows animation setting and the display refresh rate.
 
 Use the gear at the bottom of **Quick tools** to open **Edit Toolbar**. Search for a command and drag it onto the toolbar or select **Pin tool**. Drag pinned commands to reorder them or drop them back in the list to remove them. The move buttons and **Remove tool** work from the keyboard. **Restore Defaults** clears your pins.
@@ -61,6 +63,8 @@ Open **Accessibility properties** to review the document checks. Select a failed
 **Edit a PDF → Edit text and images** selects artwork on the page. Drag it or a corner, or press `Shift+F10` for transforms, reversible cropping, export and other actions. **Choose artwork** reaches the same menu from the keyboard. **Document properties → Initial View** controls how the saved PDF opens.
 
 Press `Ctrl+Shift+H` to open **Find and replace**. Select a match with `Ctrl+G` or choose **Replace all**. Replacement uses the original text object's font. The result counts skipped matches, including text saved as scanned overlays or matches spanning unsupported text objects. Undo restores one replacement or the entire batch. Automation exposes the operation as `text_replace`.
+
+**Edit existing text** also groups aligned rows from the same paragraph. The editor preserves the original font and style, wraps a longer replacement at the source width, and keeps the change editable after reopening. Automation can request this behavior with `paragraph: true` on `content_list` and `text_edit`.
 
 **Export a PDF** writes editable DOCX text, HTML with inline images, Markdown, RTF, or a PowerPoint presentation with one page image per slide. **Redact a PDF** marks rectangles or text matches. **Export redacted copy → Preserve unmarked text** removes marked content from a new file and retains text outside those areas. Choose **Image-only copy** when the source uses shared or partly covered graphics that cannot be removed without changing surrounding content. Image-only copies contain page pixels.
 

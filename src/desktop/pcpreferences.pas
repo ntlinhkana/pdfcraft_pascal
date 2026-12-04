@@ -18,7 +18,8 @@ type
   TSection = (psGeneral, psAppearance, psDocuments, psComment, psFillSign);
   TPreference = (prSystemTitleBar, prToolsSide, prRailSide, prScrollAnimation, prReopen, prRestoreView, prReload,
     prSecuredNotice, prRecentFiles, prTheme, prHighlightFields, prLayout, prPageGaps,
-    prDefaultZoom, prCustomZoom, prAlwaysDefaultView, prScrollSpeed, prTools, prInspector,
+    prFullScreenFill, prFullScreenEscape, prDefaultZoom, prCustomZoom, prAlwaysDefaultView,
+    prScrollSpeed, prTools, prInspector,
     prCommentAuthor, prLockFillSign, prDatePattern, prDateLanguage);
   TPreferenceKind = (pkCheck, pkChoice, pkInteger, pkText, pkEditableChoice);
 
@@ -62,6 +63,10 @@ const
       Caption:'Default page display'; Detail:''),
     (Section:psDocuments; Kind:pkCheck; Key:'page_gaps';
       Caption:'Show gaps between pages'; Detail:''),
+    (Section:psDocuments; Kind:pkCheck; Key:'full_screen_fill';
+      Caption:'Full screen fills the screen with one page at a time'; Detail:''),
+    (Section:psDocuments; Kind:pkCheck; Key:'full_screen_escape';
+      Caption:'Esc leaves full screen'; Detail:''),
     (Section:psDocuments; Kind:pkChoice; Key:'default_zoom';
       Caption:'Default zoom'; Detail:''),
     (Section:psDocuments; Kind:pkInteger; Key:'custom_zoom';

@@ -4,10 +4,11 @@ unit pcocrview;
 
 interface
 
-uses Classes, SysUtils, Forms, pcbase, pcsession, pccommands, pcocr, pcsettings;
+uses Classes, SysUtils, Forms, pcbase, pcsession, pccommands, pcocr, pcsettings, pcchrome;
 
 function ReviewScan(Owner: TForm; Commands: TPdfCommands; Settings: TDesktopSettings; Session: TPdfSession; const Pages: TIntArray;
-  const Options: TOcrOptions; Editable: Boolean; out Recognized: TOcrPages; out Destination: string): Boolean;
+  const Options: TOcrOptions; const Theme: TChromeTheme; Editable: Boolean;
+  out Recognized: TOcrPages; out Destination: string): Boolean;
 function RunOcrFolder(Owner: TForm; const Source, Destination: string;
   const Options: TOcrOptions): string;
 
@@ -17,6 +18,16 @@ uses Windows, Types, Math, StrUtils, Controls, Graphics, StdCtrls, ExtCtrls, Com
   LCLType, fpjson, pcdocument, pcedits, pcdialogs, pcview, pcocrjobs, pcocrreview;
 
 type
+  TProtectedOcrJob = class
+  private
+    FId: QWord;
+    FResult: TOcrResult;
+  public
+    constructor Create(Doc: TPdfDocument; const Pages: TIntArray; const Options: TOcrOptions);
+    destructor Destroy; override;
+    function Finished: Boolean;
+  end;
+
   TFolderTask = class(TThread)
   private
     FSource, FDestination: string;
@@ -139,6 +150,27 @@ type
 
 var
   OcrWorker: TOcrWorker;
+
+constructor TProtectedOcrJob.Create(Doc: TPdfDocument; const Pages: TIntArray; const Options: TOcrOptions);
+begin
+  inherited Create;
+  if OcrWorker = nil then OcrWorker := TOcrWorker.Create;
+  FId := OcrWorker.Submit(Doc, Pages, Options, False, Default(TPdfRect));
+end;
+
+destructor TProtectedOcrJob.Destroy;
+begin
+  if FId <> 0 then OcrWorker.Cancel(FId);
+  inherited Destroy;
+end;
+
+function TProtectedOcrJob.Finished: Boolean;
+begin
+  Result := OcrWorker.TakeResult(FId, FResult);
+  if not Result then Exit;
+  FId := 0;
+  if FResult.Problem <> '' then raise EPdf.Create(FResult.Problem);
+end;
 
 constructor TFolderTask.Create(const Source, Destination: string; const Options: TOcrOptions);
 begin
@@ -1008,13 +1040,29 @@ begin
 end;
 
 function ReviewScan(Owner: TForm; Commands: TPdfCommands; Settings: TDesktopSettings; Session: TPdfSession; const Pages: TIntArray;
-  const Options: TOcrOptions; Editable: Boolean; out Recognized: TOcrPages; out Destination: string): Boolean;
+  const Options: TOcrOptions; const Theme: TChromeTheme; Editable: Boolean;
+  out Recognized: TOcrPages; out Destination: string): Boolean;
 var
   Form: TOcrVerify;
+  Job: TProtectedOcrJob;
 begin
   if Length(Pages) > 1000 then raise EPdf.Create('OCR Verify supports at most 1000 pages per job');
   Recognized := nil;
   Destination := '';
+  if not (pcCopy in Session.Doc.Access.Allowed) then
+  begin
+    if Editable then Session.Doc.Require(pcCopy);
+    Session.Doc.Require(pcModify);
+    Job := TProtectedOcrJob.Create(Session.Doc, Pages, Options);
+    try
+      Result := WaitForPdfWork(Owner, Theme, @Job.Finished, 'Recognizing text',
+        'Reading the selected pages to add searchable text…', 'Cancel');
+      if Result then Recognized := Job.FResult.Pages;
+    finally
+      Job.Free;
+    end;
+    Exit;
+  end;
   Form := TOcrVerify.CreateVerify(Owner, Commands, Settings, Session, Pages, Options, Editable);
   try
     Result := Form.ShowModal = mrOk;

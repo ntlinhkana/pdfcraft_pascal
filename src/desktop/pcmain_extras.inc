@@ -155,12 +155,14 @@ end;
 
 procedure TMainWindow.ViewerEditText(Sender: TObject; Page, Number: Integer);
 var
-  Item: TTextObject;
+  Items: TTextObjects;
+  I: Integer;
 begin
-  for Item in ActiveSession.Doc.TextObjects(Page) do
-    if Item.Number = Number then
+  Items := PageTextObjects(ActiveSession.Doc, Page, True);
+  for I := High(Items) downto 0 do
+    if Items[I].Number <= Number then
     begin
-      EditExistingText(Page, Item);
+      EditExistingText(Page, Items[I]);
       Exit;
     end;
 end;
@@ -179,7 +181,7 @@ begin
   begin
     try
       Apply('text_edit', TJSONObject.Create(['doc', View.Session.Number, 'page', Page,
-        'object', Item.Number, 'text', Value]));
+        'object', Item.Number, 'text', Value, 'paragraph', True]));
     except
       on E: EPdf do
       begin
@@ -585,11 +587,12 @@ begin
       end;
     daEditText:
       begin
-        Items := S.Doc.TextObjects(P);
+        Items := PageTextObjects(S.Doc, P, True);
         if Length(Items) = 0 then raise EPdf.Create('This page has no editable text objects');
         N := Min(Length(Items), 10000);
         SetLength(Choices, N);
-        for I := 0 to N - 1 do Choices[I] := IntToStr(I + 1) + '  ' + Copy(Items[I].Content, 1, 240);
+        for I := 0 to N - 1 do Choices[I] := IntToStr(I + 1) + '  ' +
+          StringReplace(Copy(Items[I].Content, 1, 240), #10, ' ', [rfReplaceAll]);
         if not ChooseValue(Self, 'Edit existing text', 'Text object', Choices[0], Choices, False, Value) then Exit;
         Index := RequireInt(Copy(Value, 1, Pos(' ', Value) - 1), 'Text object', 1, N) - 1;
         EditExistingText(P, Items[Index]);

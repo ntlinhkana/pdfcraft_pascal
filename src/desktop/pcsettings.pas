@@ -43,7 +43,8 @@ begin
     'recent_limit', DefaultRecentFiles, 'comment_author', '', 'fill_lock_on_save', False,
     'fill_date_format', 'm/d/yyyy', 'fill_date_language', 'auto', 'highlight_fields', False,
     'system_title_bar', False, 'scroll_animation', 0, 'page_gaps', True,
-    'default_zoom', 0, 'custom_zoom', 100, 'always_default_view', False]);
+    'default_zoom', 0, 'custom_zoom', 100, 'always_default_view', False,
+    'full_screen_fill', True, 'full_screen_escape', True]);
 end;
 
 function Digest(const Data: TBytes): string;

@@ -25,6 +25,7 @@ function PCMRect(const Source: TPCMRect): TPdfRect;
 function PCMReadText(Chars: PPCMChar; Start, Count: Integer): string;
 function PCMPatternText(Chars: PPCMChar; Count: Integer; out Positions: TIntArray): UnicodeString;
 function PCMTextRects(Chars: PPCMChar; Start, Count: Integer): TPdfRects;
+function PCMHasText(Chars: PPCMChar; Count: Integer): Boolean;
 function PCMGlyphRects(Chars: PPCMChar; Count: Integer): TPdfRects;
 function PCMTextPosition(Chars: PPCMChar; Count: Integer; X, Y, Tolerance: Double): Integer;
 function PCMSearchText(Chars: PPCMChar; Count: Integer; const Query: string;
@@ -134,6 +135,19 @@ begin
       end;
   end;
   SetLength(Result, Used);
+end;
+
+function PCMHasText(Chars: PPCMChar; Count: Integer): Boolean;
+var
+  I: Integer;
+  Code: LongWord;
+begin
+  for I := 0 to Count - 1 do
+  begin
+    Code := Chars[I].Codepoint;
+    if (Code >= 32) and not GetProps(Code)^.WhiteSpace then Exit(True);
+  end;
+  Result := False;
 end;
 
 function PCMGlyphRects(Chars: PPCMChar; Count: Integer): TPdfRects;

@@ -169,7 +169,6 @@ begin
     try
       if IsCanceled then Exit;
       Doc := TPdfDocument.Create(Request.Bytes, Request.Password);
-      Doc.Require(pcCopy);
       Doc.Require(pcModify);
       if IsCanceled then Exit;
       Options := Request.Options;

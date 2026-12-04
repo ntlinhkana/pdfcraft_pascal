@@ -19,7 +19,7 @@ type
   end;
   TPagePlacements = array of TPagePlacement;
   TViewPageEvent = procedure(Sender: TObject; Page: Integer) of object;
-  TViewPointEvent = procedure(Sender: TObject; Page: Integer; X, Y: Double) of object;
+  TViewPointEvent = function(Sender: TObject; Page: Integer; X, Y: Double): Boolean of object;
   TViewDragEvent = procedure(Sender: TObject; Page: Integer; const A, B: TPoint;
     const Path: array of TPoint) of object;
   TViewErrorEvent = procedure(Sender: TObject; const Error: string) of object;
@@ -103,7 +103,7 @@ type
     FLastWheelDirection: TPoint;
     FScrollSpeed: TScrollSpeed;
     FScrollAnimation: TScrollAnimation;
-    FPageGaps: Boolean;
+    FPageGaps, FPresentationFill: Boolean;
     FWheelRemainderX, FWheelRemainderY: Integer;
     FWheelAnimating: Boolean;
     FScrollStatistics: TScrollStatistics;
@@ -150,6 +150,9 @@ type
     procedure SetScrollSpeed(Value: TScrollSpeed);
     procedure SetScrollAnimation(Value: TScrollAnimation);
     procedure SetPageGaps(Value: Boolean);
+    procedure SetPresentationFill(Value: Boolean);
+    function GetPageScrollFraction: Double;
+    procedure SetPageScrollFraction(Value: Double);
     procedure StopWheelScroll;
     procedure ReadDimensions;
     procedure Arrange;
@@ -231,6 +234,8 @@ type
     property ScrollSpeed: TScrollSpeed read FScrollSpeed write SetScrollSpeed;
     property ScrollAnimation: TScrollAnimation read FScrollAnimation write SetScrollAnimation;
     property PageGaps: Boolean read FPageGaps write SetPageGaps;
+    property PresentationFill: Boolean read FPresentationFill write SetPresentationFill;
+    property PageScrollFraction: Double read GetPageScrollFraction write SetPageScrollFraction;
     property Zoom: Double read FZoom write SetZoom;
     property EffectiveZoom: Double read FFit;
     property Layout: TViewLayout read FLayout write SetLayout;
@@ -786,7 +791,7 @@ end;
 
 procedure TPageView.Arrange;
 var
-  I, J, W, H, Y, Gap, Group, Limit, First, Last, Row, RowEnd, RowWidth, RowViewWidth, X: Integer;
+  I, J, W, H, Y, Gap, Margin, Group, Limit, First, Last, Row, RowEnd, RowWidth, RowViewWidth, X: Integer;
   PixelsPerPoint: Double;
 
   function BaseWidth(Index: Integer): Integer;
@@ -815,7 +820,9 @@ begin
   if HandleAllocated then FDisplayPPI := Win32Int.GetDpiForWindow(Handle);
   if FDisplayPPI < 1 then FDisplayPPI := Screen.PixelsPerInch;
   PixelsPerPoint := FDisplayPPI / 72;
-  if FPageGaps then Gap := PageGap else Gap := 0;
+  Margin := PageGap;
+  if FPresentationFill then Margin := 0;
+  if FPageGaps then Gap := Margin else Gap := 0;
   I := EnsureRange(FPage - 1, 0, High(FBaseSize));
   Group := SpreadStart(I);
   Limit := SpreadEnd(Group);
@@ -828,10 +835,10 @@ begin
   end;
   if FZoom <= 0 then
   begin
-    FFit := Max(0.05, (ClientWidth - 2 * PageGap - (Limit - Group) * Gap) / Max(1, W * PixelsPerPoint));
-    if FZoom = -1 then FFit := Min(FFit, Max(0.05, (ClientHeight - 2 * PageGap) / Max(1, H * PixelsPerPoint)))
-    else if FZoom = -2 then FFit := Max(0.05, (ClientHeight - 2 * PageGap) / Max(1, H * PixelsPerPoint));
-    FFit := Min(FFit, 3.0);
+    FFit := Max(0.05, (ClientWidth - 2 * Margin - (Limit - Group) * Gap) / Max(1, W * PixelsPerPoint));
+    if FZoom = -1 then FFit := Min(FFit, Max(0.05, (ClientHeight - 2 * Margin) / Max(1, H * PixelsPerPoint)))
+    else if FZoom = -2 then FFit := Max(0.05, (ClientHeight - 2 * Margin) / Max(1, H * PixelsPerPoint));
+    if FPresentationFill then FFit := Min(FFit, 32.0) else FFit := Min(FFit, 3.0);
   end
   else FFit := FZoom;
   FRasterScale := FFit * PixelsPerPoint;
@@ -844,7 +851,7 @@ begin
     First := 0;
     Last := High(FSize);
   end;
-  Y := PageGap;
+  Y := Margin;
   Row := First;
   while Row <= Last do
   begin
@@ -859,8 +866,8 @@ begin
       H := Max(H, FSize[J].Height);
     end;
     Inc(W, Gap * (RowEnd - Row));
-    FDocW := Max(FDocW, W + PageGap * 2);
-    Y := Min(High(Integer) - H - PageGap, Y);
+    FDocW := Max(FDocW, W + Margin * 2);
+    Y := Min(High(Integer) - H - Max(Margin, Gap), Y);
     X := 0;
     for J := Row to RowEnd do
     begin
@@ -872,14 +879,14 @@ begin
     Inc(Y, H + Gap);
     Row := RowEnd + 1;
   end;
-  if Gap = 0 then Inc(Y, PageGap);
+  if Gap = 0 then Inc(Y, Margin);
   if FLayout in FlowLayouts then FDocH := Y else FDocH := Max(ClientHeight, Y);
   Row := First;
   while Row <= Last do
   begin
     RowEnd := SpreadEnd(Row);
     RowWidth := FSize[RowEnd].Left + FSize[RowEnd].Width;
-    RowViewWidth := Max(ClientWidth, RowWidth + 2 * PageGap);
+    RowViewWidth := Max(ClientWidth, RowWidth + 2 * Margin);
     for J := Row to RowEnd do
     begin
       if FRightBinding then FSize[J].Left := RowWidth - FSize[J].Left - FSize[J].Width;
@@ -1399,8 +1406,11 @@ begin
   R := Types.Rect(PageX, S.Top - FOffsetY, PageX + S.Width,
     S.Top - FOffsetY + S.Height);
   if not Types.IntersectRect(Clipped, R, Clip) then Exit;
-  Canvas.Brush.Color := FBorder;
-  Canvas.FillRect(Types.Rect(R.Left - 1, R.Top - 1, R.Right + 3, R.Bottom + 3));
+  if not FPresentationFill then
+  begin
+    Canvas.Brush.Color := FBorder;
+    Canvas.FillRect(Types.Rect(R.Left - 1, R.Top - 1, R.Right + 3, R.Bottom + 3));
+  end;
   Canvas.Brush.Color := FPaper;
   Canvas.FillRect(R);
   Key := Default(TTileKey);
@@ -1483,6 +1493,7 @@ begin
   FPlan := nil;
   FPreviewPlan := nil;
   Canvas.Brush.Color := FBackground;
+  if FPresentationFill then Canvas.Brush.Color := clBlack;
   Canvas.FillRect(R);
   if FSession = nil then
   begin
@@ -2031,10 +2042,12 @@ begin
       FOnMarkup(Self, FDownPage, FDown, Types.Point(X, Y), FDragPath);
       Invalidate;
     end
-    else if ((Abs(X - FDown.X) + Abs(Y - FDown.Y)) < 5) and Assigned(FOnActivate) then
+    else if (Abs(X - FDown.X) + Abs(Y - FDown.Y)) < 5 then
     begin
       PointToPdf(FDownPage, Types.Point(X, Y), PX, PY);
-      FOnActivate(Self, FDownPage, PX, PY);
+      if Assigned(FOnActivate) and FOnActivate(Self, FDownPage, PX, PY) then Exit;
+      if FPresentationFill and (Button = mbLeft) then
+        if ssShift in Shift then StepReadingPage(-1) else StepReadingPage(1);
     end;
   except
     on E: Exception do if Assigned(FOnError) then FOnError(Self, E.Message);
@@ -2080,6 +2093,27 @@ begin
   Arrange;
   if (FLayout in FlowLayouts) and (PageIndex >= 0) and (PageIndex <= High(FSize)) then
     SetOffset(FOffsetX, FSize[PageIndex].Top + RelativeY, False);
+end;
+
+procedure TPageView.SetPresentationFill(Value: Boolean);
+begin
+  if Value = FPresentationFill then Exit;
+  StopWheelScroll;
+  FPresentationFill := Value;
+  Arrange;
+end;
+
+function TPageView.GetPageScrollFraction: Double;
+begin
+  Result := 0;
+  if (FLayout in FlowLayouts) and (FPage >= 1) and (FPage <= Length(FSize)) then
+    Result := EnsureRange((FOffsetY - FSize[FPage - 1].Top) / Max(1, FSize[FPage - 1].Height), 0, 1);
+end;
+
+procedure TPageView.SetPageScrollFraction(Value: Double);
+begin
+  if (FLayout in FlowLayouts) and (FPage >= 1) and (FPage <= Length(FSize)) then
+    SetOffset(FOffsetX, FSize[FPage - 1].Top + Round(Value * FSize[FPage - 1].Height), False);
 end;
 
 function TPageView.WheelPixels(Delta: Integer; Horizontal: Boolean): Integer;
@@ -2282,6 +2316,12 @@ begin
   end;
   if FSession <> nil then
   begin
+    if FPresentationFill and (Shift = []) and (Key in [VK_SPACE, VK_RETURN, VK_BACK]) then
+    begin
+      if Key = VK_BACK then StepReadingPage(-1) else StepReadingPage(1);
+      Key := 0;
+      Exit;
+    end;
     Distance := MulDiv(KeyScrollPixels[FScrollSpeed], FDisplayPPI, 96);
     if (ssAlt in Shift) and (Key in [VK_HOME, VK_END, VK_PRIOR, VK_NEXT, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN]) then
     begin

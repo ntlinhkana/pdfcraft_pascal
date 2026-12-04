@@ -24,8 +24,9 @@ const
   TextReplaceSkipNames: array[TTextReplaceSkip] of string = ('spans_paragraphs', 'scanned_text',
     'missing_glyphs', 'refused', 'not_editable');
 
-function PageTextObjects(Doc: TPdfDocument; Page: Integer): TTextObjects;
-function ReplacePageText(Doc: TPdfDocument; Page, Number: Integer; const Value: string): TBytes;
+function PageTextObjects(Doc: TPdfDocument; Page: Integer; Paragraphs: Boolean = False): TTextObjects;
+function ReplacePageText(Doc: TPdfDocument; Page, Number: Integer; const Value: string;
+  Paragraphs: Boolean = False): TBytes;
 function ReplaceTextMatches(Doc: TPdfDocument; const Pages: TIntArray;
   const Options: TTextReplaceOptions; out Report: TTextReplaceReport; CancelEvent: THandle = 0): TBytes;
 
@@ -53,6 +54,8 @@ type
     Prefix: RawByteString;
     JoinsPrevious, InterveningOps, SeparateRuns: Boolean;
     StyledRunEnd: Integer;
+    RowGap: Double;
+    ParagraphFirst, ParagraphLast: Integer;
   end;
   TTextShows = array of TTextShow;
 
@@ -92,6 +95,28 @@ begin
   Result := MapBox(Compose(Font.Ctm, Matrix), TextSpace);
 end;
 
+function AlignedRowGap(const Upper, Lower: TTextShow): Double;
+var
+  A, B: TPdfAffine;
+  Gap, Limit: Double;
+  S: string;
+begin
+  Result := 0;
+  A := Compose(Upper.FontState.Ctm, Upper.Matrix);
+  B := Compose(Lower.FontState.Ctm, Lower.Matrix);
+  if (A.A <= 0) or (A.D <= 0) or (Abs(A.B) > 0.0001) or (Abs(A.C) > 0.0001) then Exit;
+  Gap := (A.F - B.F) / A.D;
+  B.F := A.F;
+  if not SamePlacement(A, B) then Exit;
+  Limit := Upper.FontState.Size * 2.05;
+  if Upper.FontState.Leading > Upper.FontState.Size * 0.4 then Limit := Upper.FontState.Leading * 1.5;
+  if (Gap <= Upper.FontState.Size * 0.8) or (Gap >= Limit) then Exit;
+  S := TrimLeft(Lower.Content);
+  if (S = '') or (S[1] in ['0'..'9','-','*']) or (Copy(S, 1, 3) = #$E2#$80#$A2) or
+    ((Length(S) > 2) and (S[2] in ['.', ')']) and (S[3] = ' ')) then Exit;
+  Result := Gap;
+end;
+
 function ReadPageShows(Q: TQPdf; Page: TQObj; const ProgramData: RawByteString;
   IncludeHidden: Boolean = False): TTextShows;
 var
@@ -103,7 +128,7 @@ var
   Matrix, Line, PaintMatrix: TPdfAffine;
   Resources, Fonts, Graphics: TQObj;
   Prefix, Operand: RawByteString;
-  At, Used, Capacity, Serial, LastSerial, StyleVersion, LastStyle: Integer;
+  At, Used, Capacity, Serial, LastSerial, StyleVersion, LastStyle, FirstRow, LastRow, I, Bytes: Integer;
   Metrics: TPdfTextMetrics;
   Content: UTF8String;
   Horizon, Followed, Advance, BeforeText, AfterText: Double;
@@ -344,6 +369,8 @@ begin
               Result[Used].InterveningOps := Result[Used].JoinsPrevious and (Serial <> LastSerial + 1);
               Result[Used].SeparateRuns := Result[Used].JoinsPrevious and ((StyleVersion <> LastStyle) or
                 (BeforeText <> 0) or (AfterText <> 0) or (Result[Used - 1].Advance <> Result[Used - 1].PaintedAdvance));
+              if ContinuesPlain and PlainShow and (Used > 0) and not Result[Used].JoinsPrevious and
+                (StyleVersion = LastStyle) then Result[Used].RowGap := AlignedRowGap(Result[Used - 1], Result[Used]);
               LastSerial := Serial;
               LastStyle := StyleVersion;
               PreviousPlain := PlainShow;
@@ -356,17 +383,41 @@ begin
       end;
     end;
     SetLength(Result, Used);
+    FirstRow := 0;
+    while FirstRow < Used do
+    begin
+      LastRow := FirstRow;
+      Bytes := Length(Result[FirstRow].Content);
+      while (LastRow + 1 < Used) and (Result[LastRow + 1].RowGap > 0) and
+        not Result[LastRow].JoinsPrevious and ((LastRow + 2 = Used) or not Result[LastRow + 2].JoinsPrevious) do
+      begin
+        if (LastRow > FirstRow) and (Abs(Result[LastRow].RowGap - Result[LastRow + 1].RowGap) >
+          0.5 + Result[LastRow].RowGap * 0.08) then Break;
+        Inc(Bytes, 1 + Length(Result[LastRow + 1].Content));
+        if Bytes > 65536 then Break;
+        Inc(LastRow);
+      end;
+      Result[FirstRow].RowGap := 0;
+      for I := FirstRow to LastRow do
+      begin
+        Result[I].ParagraphFirst := FirstRow;
+        Result[I].ParagraphLast := LastRow;
+      end;
+      FirstRow := LastRow + 1;
+    end;
   finally
     Reader.Free;
   end;
 end;
 
-function PageTextObjects(Doc: TPdfDocument; Page: Integer): TTextObjects;
+function ShowText(const Shows: TTextShows; First, Last: Integer): UTF8String; forward;
+
+function PageTextObjects(Doc: TPdfDocument; Page: Integer; Paragraphs: Boolean): TTextObjects;
 var
   Q: TQPdf;
   PageProgram: TPdfPageProgram;
   Shows: TTextShows;
-  I: Integer;
+  I, J, Last, Used: Integer;
 begin
   Result := nil;
   Doc.Require(pcCopy);
@@ -376,12 +427,27 @@ begin
     PageProgram := TPdfPageProgram.Create(Q, Q.Page(Page));
     Shows := ReadPageShows(Q, Q.Page(Page), PageProgram.Data);
     SetLength(Result, Length(Shows));
-    for I := 0 to High(Shows) do
+    I := 0;
+    Used := 0;
+    while I < Length(Shows) do
     begin
-      Result[I].Number := I + 1;
-      Result[I].Content := Shows[I].Content;
-      Result[I].Bounds := Shows[I].Bounds;
+      Last := I;
+      if Paragraphs then Last := Shows[I].ParagraphLast;
+      Result[Used].Number := I + 1;
+      Result[Used].Content := ShowText(Shows, I, Last);
+      Result[Used].Bounds := Shows[I].Bounds;
+      for J := I + 1 to Last do
+        with Result[Used].Bounds do
+        begin
+          Left := Min(Left, Shows[J].Bounds.Left);
+          Right := Max(Right, Shows[J].Bounds.Right);
+          Top := Max(Top, Shows[J].Bounds.Top);
+          Bottom := Min(Bottom, Shows[J].Bounds.Bottom);
+        end;
+      Inc(Used);
+      I := Last + 1;
     end;
+    SetLength(Result, Used);
   finally
     PageProgram.Free;
     Q.Free;
@@ -409,7 +475,8 @@ type
   EMissingReplacementGlyph = class(EPdf);
 
 function BuildTextRewrite(Q: TQPdf; const Show: TTextShow; const Crop: TPdfRect;
-  const Value: string; out WrittenRows: TStringArray; SingleLineWidth: PDouble = nil): RawByteString;
+  const Value: string; out WrittenRows: TStringArray; SingleLineWidth: PDouble = nil;
+  ParagraphWidth: Double = 0; RowSpacing: Double = 0): RawByteString;
 var
   Style: TTextState;
   Bounds: TPdfRect;
@@ -474,13 +541,14 @@ var
       Trial := WordText;
       if Line <> '' then Trial := Line + ' ' + WordText;
       Encode(Trial, Width);
-      if Width > Available then
+      if (Width > Available + 0.0001) and ((Line <> '') or (ParagraphWidth = 0)) then
       begin
         if Line = '' then raise EPdf.Create('A replacement word exceeds the line width at the original font size');
         Rows.Add(Line);
         Trial := WordText;
         Encode(Trial, Width);
-        if Width > Available then raise EPdf.Create('A replacement word exceeds the line width at the original font size');
+        if (Width > Available + 0.0001) and (ParagraphWidth = 0) then
+          raise EPdf.Create('A replacement word exceeds the line width at the original font size');
       end;
       Line := Trial;
       Start := Next;
@@ -503,7 +571,7 @@ begin
     begin
       Encoded := Encode(Text, Width);
       Bounds := TextBounds(Style, Show.Matrix, Width);
-      NeedWrap := (Text <> '') and not Fits(Bounds);
+      NeedWrap := (Text <> '') and (not Fits(Bounds) or ((ParagraphWidth > 0) and (Width > ParagraphWidth + 0.0001)));
     end;
     if SingleLineWidth <> nil then
     begin
@@ -523,6 +591,11 @@ begin
         raise EPdf.Create('Use a shorter replacement for turned or transformed text');
       Available := (Max(Show.Bounds.Right, Crop.Right - 24) - Actual.E) / Actual.A;
       Leading := Max(Style.Size * 1.2, Style.Leading);
+      if ParagraphWidth > 0 then
+      begin
+        Available := ParagraphWidth;
+        Leading := RowSpacing;
+      end;
       Rows := TStringList.Create;
       WrapRows;
       SetLength(WrittenRows, Rows.Count);
@@ -545,6 +618,35 @@ begin
   end;
 end;
 
+function BuildParagraphRewrite(Q: TQPdf; const Shows: TTextShows; First, Last: Integer;
+  const Crop: TPdfRect; const Data, Value: RawByteString; out Rows: TStringArray): RawByteString;
+var
+  Width: Double;
+  I, Offset: Integer;
+  Output: TMemoryStream;
+  Draft: RawByteString;
+begin
+  Width := Shows[First].PaintedAdvance;
+  for I := First + 1 to Last do Width := Max(Width, Shows[I].PaintedAdvance);
+  Draft := BuildTextRewrite(Q, Shows[First], Crop, Value, Rows, nil, Width, Shows[First + 1].RowGap);
+  Output := TMemoryStream.Create;
+  try
+    Output.WriteBuffer(Draft[1], Length(Draft));
+    // Replay each original row's positioning after drawing the paragraph.
+    // Relative positioning or inherited leading after it must see the old cursor.
+    for I := First + 1 to Last do
+    begin
+      Offset := Shows[I - 1].After;
+      if Shows[I].First > Offset then Output.WriteBuffer(Data[Offset], Shows[I].First - Offset);
+      Draft := ' ' + Shows[I].Prefix + AdvanceOnly(Shows[I].Advance, Shows[I].FontState) + ' ';
+      Output.WriteBuffer(Draft[1], Length(Draft));
+    end;
+    SetString(Result, PAnsiChar(Output.Memory), Output.Size);
+  finally
+    Output.Free;
+  end;
+end;
+
 procedure CheckWrittenRows(Doc: TPdfDocument; Page: Integer; const Rows: TStringArray);
 var
   Text, Row: string;
@@ -556,7 +658,7 @@ begin
       raise EPdf.Create('A replacement row did not round-trip through the source font');
 end;
 
-function ReplacePageText(Doc: TPdfDocument; Page, Number: Integer; const Value: string): TBytes;
+function ReplacePageText(Doc: TPdfDocument; Page, Number: Integer; const Value: string; Paragraphs: Boolean): TBytes;
 var
   Q: TQPdf;
   PageProgram: TPdfPageProgram;
@@ -566,6 +668,7 @@ var
   Rows: TStringArray;
   Draft: RawByteString;
   NewPdf: TPdfDocument;
+  First, Last: Integer;
 begin
   Doc.Require(pcModify);
   Doc.Require(pcCopy);
@@ -579,10 +682,19 @@ begin
     PageProgram := TPdfPageProgram.Create(Q, PageRef);
     Shows := ReadPageShows(Q, PageRef, PageProgram.Data);
     if (Number < 1) or (Number > Length(Shows)) then raise EPdf.Create('The selected object is no longer editable text');
-    Show := Shows[Number - 1];
-    if Show.Content = Value then Exit(Doc.Bytes);
-    Draft := BuildTextRewrite(Q, Show, Doc.PageBounds(Page), Value, Rows);
-    PageProgram.Replace(Show.First, Show.After, Draft);
+    First := Number - 1;
+    Last := First;
+    if Paragraphs then
+    begin
+      First := Shows[Number - 1].ParagraphFirst;
+      Last := Shows[Number - 1].ParagraphLast;
+    end;
+    Show := Shows[First];
+    if ShowText(Shows, First, Last) = Value then Exit(Doc.Bytes);
+    if Last > First then
+      Draft := BuildParagraphRewrite(Q, Shows, First, Last, Doc.PageBounds(Page), PageProgram.Data, Value, Rows)
+    else Draft := BuildTextRewrite(Q, Show, Doc.PageBounds(Page), Value, Rows);
+    PageProgram.Replace(Show.First, Shows[Last].After, Draft);
     Result := Q.Edited;
     NewPdf := TPdfDocument.Create(Result, Doc.Password);
     if NewPdf.PageCount <> Doc.PageCount then raise EPdf.Create('Changing text unexpectedly changed the page count');
@@ -668,11 +780,20 @@ var
 begin
   if First = Last then Exit(Shows[First].Content);
   Bytes := 0;
-  for I := First to Last do Inc(Bytes, Length(Shows[I].Content));
+  for I := First to Last do
+  begin
+    Inc(Bytes, Length(Shows[I].Content));
+    if (I > First) and (Shows[I].RowGap > 0) then Inc(Bytes);
+  end;
   SetLength(Result, Bytes);
   Position := 1;
   for I := First to Last do
   begin
+    if (I > First) and (Shows[I].RowGap > 0) then
+    begin
+      Result[Position] := #10;
+      Inc(Position);
+    end;
     Bytes := Length(Shows[I].Content);
     Move(Shows[I].Content[1], Result[Position], Bytes);
     Inc(Position, Bytes);
@@ -706,7 +827,11 @@ var
       Exit;
     end;
     SetLength(Ends, Last - First + 2);
-    for I := First to Last do Ends[I - First + 1] := Ends[I - First] + Length(Shows[I].Content);
+    for I := First to Last do
+    begin
+      Ends[I - First + 1] := Ends[I - First] + Length(Shows[I].Content);
+      if (I < Last) and (Shows[I + 1].RowGap > 0) then Inc(Ends[I - First + 1]);
+    end;
     At := 0;
     Through := First;
     GlyphBefore := 0;
@@ -730,6 +855,7 @@ var
       if Next > At then Result[I] := Copy(Ranges, At, Next - At);
       At := Next;
       Inc(GlyphBefore, Glyphs);
+      if (I < Last) and (Shows[I + 1].RowGap > 0) then Inc(GlyphBefore);
     end;
   end;
 
@@ -745,9 +871,9 @@ begin
     if InsideCrop(Shows[First].Bounds) then
       for J := First + 1 to High(Shows) do
       begin
-        if not Shows[J].JoinsPrevious or not InsideCrop(Shows[J].Bounds) or
-          (Bytes + Length(Shows[J].Content) > 65536) then Break;
-        Inc(Bytes, Length(Shows[J].Content));
+        if (not Shows[J].JoinsPrevious and (Shows[J].RowGap = 0)) or not InsideCrop(Shows[J].Bounds) or
+          (Bytes + Length(Shows[J].Content) + Ord(Shows[J].RowGap > 0) > 65536) then Break;
+        Inc(Bytes, Length(Shows[J].Content) + Ord(Shows[J].RowGap > 0));
         ContainsStyleChange := ContainsStyleChange or Shows[J].SeparateRuns;
         Last := J;
       end;
@@ -897,7 +1023,7 @@ var
     Buffer: TMemoryStream;
     Data, Draft, Rewritten: RawByteString;
     Crop: TPdfRect;
-    First, After, J, K, N, StartShow: Integer;
+    First, After, J, K, N, StartShow, LastWrapped: Integer;
     Replay, Styled: Boolean;
 
     procedure AssignHit(const Hit: TTextMatch);
@@ -917,12 +1043,12 @@ var
       else Matches[ShowIndex][RangeIndex].Assigned := True;
     end;
 
-    procedure CollectSpans(var NextShow: Integer);
+    procedure CollectSpans(var NextShow: Integer; ThroughShow: Integer);
     var
       LastShow, I, Used, Offset: Integer;
       Range: TReplacementRange;
     begin
-      LastShow := NextShow;
+      LastShow := ThroughShow;
       I := NextShow;
       N := 0;
       while I <= LastShow do
@@ -940,6 +1066,7 @@ var
       Offset := 0;
       for I := NextShow to LastShow do
       begin
+        if (I > NextShow) and (Shows[I].RowGap > 0) then Inc(Offset);
         for Range in Matches[I] do
           if Range.Assigned then
           begin
@@ -1089,12 +1216,18 @@ var
       while J < Length(Shows) do
       begin
         StartShow := J;
-        if Length(Matches[StartShow]) = 0 then
+        LastWrapped := StartShow;
+        if (Shows[J].ParagraphFirst = J) and (Shows[J].ParagraphLast > J) then
+          for K := J to Shows[J].ParagraphLast do
+            for N := 0 to High(Matches[K]) do
+              if Matches[K][N].Assigned and (Matches[K][N].LastShow > K) then
+                LastWrapped := Shows[J].ParagraphLast;
+        if (LastWrapped = StartShow) and (Length(Matches[StartShow]) = 0) then
         begin
           Inc(J);
           Continue;
         end;
-        CollectSpans(J);
+        CollectSpans(J, LastWrapped);
         if N = 0 then Continue;
         CheckCancel;
         if Show.FontState.Mode = 3 then
@@ -1114,7 +1247,9 @@ var
             Inc(Report.Replaced, N);
             Continue;
           end;
-          if Styled then
+          if LastWrapped > StartShow then
+            Draft := BuildParagraphRewrite(Q, Shows, StartShow, LastWrapped, Crop, Data, Rewritten, Written)
+          else if Styled then
           begin
             Draft := RewriteRuns(StartShow, J);
             if Trim(Rewritten) = '' then Written := nil
@@ -1138,7 +1273,7 @@ var
         Buffer.WriteBuffer(Draft[1], Length(Draft));
         // Retain the original line matrix, text settings and cursor at each
         // repositioning operation. A later relative Td or T* depends on them.
-        if Replay and not Styled then
+        if Replay and not Styled and (LastWrapped = StartShow) then
           for K := StartShow + 1 to J - 1 do
           begin
             After := Shows[K - 1].After;

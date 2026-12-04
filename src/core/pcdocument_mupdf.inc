@@ -154,16 +154,18 @@ begin
   end;
 end;
 
-function TPdfDocument.TextGlyphRectangles(Index: Integer): TPdfRects;
+function TPdfDocument.OcrTextCoverage(Index: Integer; IncludeRectangles: Boolean; out HasText: Boolean): TPdfRects;
 var
   Chars: PPCMChar;
   Count: Integer;
 begin
-  Require(pcCopy);
+  if not (pcCopy in FAccess.Allowed) then Require(pcModify);
   EnterCriticalSection(FMuLock);
   try
     Chars := MuText(Index, Count);
-    Result := PCMGlyphRects(Chars, Count);
+    HasText := PCMHasText(Chars, Count);
+    Result := nil;
+    if IncludeRectangles and HasText then Result := PCMGlyphRects(Chars, Count);
   finally
     LeaveCriticalSection(FMuLock);
   end;

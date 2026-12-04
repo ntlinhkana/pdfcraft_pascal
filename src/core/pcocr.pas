@@ -57,7 +57,7 @@ function EditableOcrPdf(Doc: TPdfDocument; const Pages: TOcrPages): TBytes;
 
 implementation
 
-uses Classes, Math, Character, FGL, pcqpdf, pcqpdfapi, pcpages, pcgeometry, pcoutlinefonts;
+uses Classes, Math, FGL, pcqpdf, pcqpdfapi, pcpages, pcgeometry, pcoutlinefonts;
 
 type
   TGrayImage = record
@@ -85,26 +85,16 @@ begin
   Result.DPI := 240;
 end;
 
-function OcrPageHasText(Doc: TPdfDocument; Page: Integer): Boolean;
-var
-  PageText: UnicodeString;
-  Ch: UnicodeChar;
-begin
-  PageText := UTF8Decode(Doc.Text(Page));
-  for Ch in PageText do
-    if not TCharacter.IsWhiteSpace(Ch) then Exit(True);
-  Result := False;
-end;
-
 function OcrDocumentHasText(Doc: TPdfDocument): Boolean;
 var
   Page: Integer;
+  HasText: Boolean;
 begin
-  Doc.Require(pcCopy);
   for Page := 1 to Doc.PageCount do
   begin
     try
-      if OcrPageHasText(Doc, Page) then Exit(True);
+      Doc.OcrTextCoverage(Page, False, HasText);
+      if HasText then Exit(True);
     except
       on E: EPdfPermission do raise;
       on E: EPdfRenderCancelled do raise;
@@ -454,7 +444,8 @@ var
   WordEntry: TOcrWord;
   UpperRight: TPdfPoint;
   Existing: TOcrTextCoverage;
-  FirstOnLine: Boolean;
+  Glyphs: TPdfRects;
+  FirstOnLine, HasText: Boolean;
 
   function PdfPoint(X, Y: Integer): TPdfPoint;
   var
@@ -472,14 +463,13 @@ begin
   Result := Default(TOcrPage);
   Result.Page := Page;
   CheckCancelled;
-  Doc.Require(pcCopy);
-  if not FOptions.AllowExistingText and OcrPageHasText(Doc, Page) then
+  Glyphs := Doc.OcrTextCoverage(Page, FOptions.AllowExistingText, HasText);
+  if not FOptions.AllowExistingText and HasText then
   begin
     Result.SkipReason := 'Page already contains text';
     Exit;
   end;
-  if FOptions.AllowExistingText then Existing := TextCoverage(Doc.TextGlyphRectangles(Page))
-  else Existing := Default(TOcrTextCoverage);
+  Existing := TextCoverage(Glyphs);
   CheckCancelled;
   Size := Doc.PageSize(Page);
   if IsNan(Size.Width) or IsNan(Size.Height) or IsInfinite(Size.Width) or IsInfinite(Size.Height) or
@@ -762,7 +752,6 @@ var
 
 begin
   Doc.Require(pcModify);
-  Doc.Require(pcCopy);
   if (Length(Pages) = 0) or (Length(Pages) > Doc.PageCount) then
     raise EPdf.Create('Choose pages with recognized text');
   Map := TCodePointMap.Create;
