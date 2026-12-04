@@ -1,0 +1,2 @@
+id	kind	property	covers	covers_hash	command	level	red	status	checked_at	commit	ran_hash
+waived-src-desktop-pcwindowframe-pas	waived	Native window-frame layout glue; the invariant is checked by live restored/maximized resize and hit-test captures, not a pure state model.	src/desktop/pcwindowframe.pas	83c3f04e85919044				waived	2026-12-04T18:50:44Z	no-commit	

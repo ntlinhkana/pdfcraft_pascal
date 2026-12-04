@@ -1,0 +1,2 @@
+ts	id	event	commit	hash	note	result
+2026-12-04T18:50:44Z	waived-src-desktop-pcwindowframe-pas	waive	no-commit		Native window-frame layout glue; the invariant is checked by live restored/maximized resize and hit-test captures, not a pure state model.	waived

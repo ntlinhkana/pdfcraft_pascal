@@ -31,15 +31,15 @@ function FrameMetric(Index: Integer; DPI: UINT): Integer;
   stdcall; external 'user32' name 'GetSystemMetricsForDpi';
 
 // Keep WS_SYSMENU and WS_THICKFRAME. Windows still owns system commands,
-// keyboard moving/sizing, work-area maximization and snap. Only reclaim the
-// caption portion of the client rectangle for the document strip.
+// keyboard moving/sizing, work-area maximization and snap. Reclaim the full
+// client rectangle for the app-owned frame and provide the resize hit zones.
 function FrameProc(Wnd: HWND; Msg: UINT; W: WPARAM; L: LPARAM;
   Id, Data: UINT_PTR): LRESULT; stdcall;
 var
   Form: TCustomForm;
-  Bounds: Windows.TRect;
+  Bounds, Proposed: Windows.TRect;
   Pt: Windows.TPoint;
-  Top, Edge: Integer;
+  Edge: Integer;
   MaxButton: TComponent;
 begin
   Form := TCustomForm(Data);
@@ -48,12 +48,18 @@ begin
     case Msg of
       WM_NCCALCSIZE:
         begin
-          Top := Windows.PRect(L)^.Top;
+          Proposed := Windows.PRect(L)^;
           Result := DefSubclassProc(Wnd, Msg, W, L);
+          // DefSubclassProc reserves the resize frame on every side. Keep the
+          // proposed window rectangle so the app-owned frame has the same
+          // client bounds as the Rust reference.
+          Windows.PRect(L)^.Left := Proposed.Left;
+          Windows.PRect(L)^.Right := Proposed.Right;
+          Windows.PRect(L)^.Bottom := Proposed.Bottom;
+          Windows.PRect(L)^.Top := Proposed.Top;
           if IsZoomed(Wnd) then
-            Inc(Top, FrameMetric(SM_CYSIZEFRAME, Form.PixelsPerInch) +
+            Inc(Windows.PRect(L)^.Top, FrameMetric(SM_CYSIZEFRAME, Form.PixelsPerInch) +
               FrameMetric(SM_CXPADDEDBORDER, Form.PixelsPerInch));
-          Windows.PRect(L)^.Top := Top;
           // A client origin change invalidates the old valid-rectangle offsets.
           Exit(0);
         end;
@@ -62,14 +68,19 @@ begin
           Result := DefSubclassProc(Wnd, Msg, W, L);
           Pt := Types.Point(SmallInt(LOWORD(L)), SmallInt(HIWORD(L)));
           GetWindowRect(Wnd, Bounds);
-          Edge := FrameMetric(SM_CYSIZEFRAME, Form.PixelsPerInch);
-          if not IsZoomed(Wnd) and (Pt.Y < Bounds.Top + Edge) then
+          Edge := FrameMetric(SM_CYSIZEFRAME, Form.PixelsPerInch) +
+            FrameMetric(SM_CXPADDEDBORDER, Form.PixelsPerInch);
+          if not IsZoomed(Wnd) then
           begin
-            if Pt.X < Bounds.Left + Edge * 2 then Exit(HTTOPLEFT);
-            if Pt.X >= Bounds.Right - Edge * 2 then Exit(HTTOPRIGHT);
-            Exit(HTTOP);
+            if (Pt.X < Bounds.Left + Edge) and (Pt.Y < Bounds.Top + Edge) then Exit(HTTOPLEFT);
+            if (Pt.X >= Bounds.Right - Edge) and (Pt.Y < Bounds.Top + Edge) then Exit(HTTOPRIGHT);
+            if (Pt.X < Bounds.Left + Edge) and (Pt.Y >= Bounds.Bottom - Edge) then Exit(HTBOTTOMLEFT);
+            if (Pt.X >= Bounds.Right - Edge) and (Pt.Y >= Bounds.Bottom - Edge) then Exit(HTBOTTOMRIGHT);
+            if Pt.X < Bounds.Left + Edge then Exit(HTLEFT);
+            if Pt.X >= Bounds.Right - Edge then Exit(HTRIGHT);
+            if Pt.Y < Bounds.Top + Edge then Exit(HTTOP);
+            if Pt.Y >= Bounds.Bottom - Edge then Exit(HTBOTTOM);
           end;
-          if Result in [HTLEFT, HTRIGHT, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT] then Exit;
           MaxButton := Form.FindComponent('MaximizeButton');
           if (MaxButton is TWinControl) and TWinControl(MaxButton).IsVisible and
             TWinControl(MaxButton).HandleAllocated then
@@ -107,4 +118,3 @@ begin
 end;
 
 end.
-
