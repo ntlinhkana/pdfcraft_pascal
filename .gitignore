@@ -1,4 +1,5 @@
 # Generated builds, download cache, and portable user data
+/.100x/
 /build/
 /deps/downloads/
 /dist/
