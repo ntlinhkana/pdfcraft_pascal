@@ -66,7 +66,7 @@ function WinAnsiHex(const S: string): RawByteString;
 
 implementation
 
-uses Windows, Math, DateUtils, pcpages, pcpagelabels, pcformappearance;
+uses Windows, Math, DateUtils, pcpages, pcpagelabels, pcformappearance, pcformcalc;
 
 function SaveObjects(Doc: TPdfDocument; Q: TQPdf; const Changed: TQObjects): TBytes;
 begin
@@ -1141,6 +1141,7 @@ end;
 function SetFormValuesPdf(Doc: TPdfDocument; Values: TJSONObject; ResetAll: Boolean): TBytes;
 var
   Q: TQPdf;
+  Calculations: TFormCalculations;
   Form, Fields: TQObj;
   Requested: TStringList;
   Seen: array of Boolean;
@@ -1366,7 +1367,7 @@ var
 
   procedure Visit(Item: TQObj; const Prefix: string; Depth: Integer);
   var
-    Kids, Widget, FieldValue, DefaultValue: TQObj;
+    Kids, FieldValue, DefaultValue: TQObj;
     Name, Kind, InputText: string;
     Input: TJSONData;
     Flags, MaxLen: Int64;
@@ -1387,6 +1388,7 @@ var
         Inc(ChildFields);
       end;
     if ChildFields > 0 then Exit;
+    Calculations.RegisterField(Q, Item, Kids, Name);
     Input := nil;
     if not ResetAll then
     begin
@@ -1425,14 +1427,7 @@ var
     else raise EPdf.Create('This form field type cannot be edited');
     Q.Put(Item, '/V', FieldValue);
     if (Kind = '/Tx') or (Kind = '/Ch') then
-    begin
-      for K := 0 to Max(1, Q.Count(Kids)) - 1 do
-      begin
-        if Q.Count(Kids) = 0 then Widget := Item else Widget := Q.Item(Kids, K);
-        UpdateFieldAppearance(Q, Form, Item, Widget, PixelBudget);
-      end;
-      if string(qpdf_get_pdf_version(Q.Handle)) < '1.4' then Q.Put(Q.Root, '/Version', Q.NewName('/1.4'));
-    end;
+      UpdateFilledAppearances(Q, Form, Item, PixelBudget);
     Changed := True;
   end;
 
@@ -1440,8 +1435,10 @@ begin
   Doc.Require(pcForm);
   if not ResetAll and ((Values = nil) or (Values.Count = 0)) then Exit(Doc.Bytes);
   Requested := TStringList.Create;
+  Calculations := nil;
   Q := nil;
   try
+    Calculations := TFormCalculations.Create;
     Requested.CaseSensitive := True;
     Requested.Sorted := True;
     if not ResetAll then
@@ -1466,8 +1463,14 @@ begin
     for I := 0 to Q.Count(Fields) - 1 do Visit(Q.Item(Fields, I), '', 0);
     for I := 0 to High(Seen) do
       if not Seen[I] then raise EPdf.Create('No form field has the name ' + Values.Names[I]);
-    if Changed then Result := Q.Edited else Result := Doc.Bytes;
+    if Changed then
+    begin
+      Calculations.Apply(Q, Form, PixelBudget);
+      Result := Q.Edited;
+    end
+    else Result := Doc.Bytes;
   finally
+    Calculations.Free;
     Q.Free;
     Requested.Free;
   end;
