@@ -418,8 +418,8 @@ end;
 
 procedure PruneFields(Q: TQPdf);
 var
-  Widgets: TObjectMap;
-  Form, Annots, A, Fields, NewFields: TQObj;
+  Kept: TObjectMap;
+  Form, Annots, A, Fields, NewFields, CalcOrder, NewOrder: TQObj;
   I, J, Budget: Integer;
 
   function KeepField(Field: TQObj; Depth: Integer): Boolean;
@@ -431,17 +431,22 @@ var
     Dec(Budget);
     if Budget < 0 then raise EPdf.Create('Form field tree exceeds the item limit');
     if Q.NameValue(Q.Key(Field, '/Subtype')) = '/Widget' then
-      Exit(Widgets.IndexOf(RefId(Q, Field)) >= 0);
+      Exit(Kept.IndexOf(RefId(Q, Field)) >= 0);
     Kids := Q.Key(Field, '/Kids');
-    if Q.Count(Kids) = 0 then Exit(True);
-    NewKids := Q.NewArray;
-    for P := 0 to Q.Count(Kids) - 1 do
+    Result := True;
+    if Q.Count(Kids) > 0 then
     begin
-      Item := Q.Item(Kids, P);
-      if KeepField(Item, Depth + 1) then Q.Add(NewKids, Item);
+      NewKids := Q.NewArray;
+      for P := 0 to Q.Count(Kids) - 1 do
+      begin
+        Item := Q.Item(Kids, P);
+        if KeepField(Item, Depth + 1) then Q.Add(NewKids, Item);
+      end;
+      Result := Q.Count(NewKids) > 0;
+      if Q.Count(NewKids) <> Q.Count(Kids) then Q.Put(Field, '/Kids', NewKids);
     end;
-    Result := Q.Count(NewKids) > 0;
-    Q.Put(Field, '/Kids', NewKids);
+    if Result and (Q.Count(CalcOrder) > 0) and (Q.ObjId(Field) > 0) then
+      Kept.Add(RefId(Q, Field), Field);
   end;
 
 begin
@@ -449,17 +454,18 @@ begin
   if not Q.IsDict(Form) then Exit;
   if Q.Has(Form, '/XFA') then
     raise EPdf.Create('Changing the page set of an XFA form would lose its dynamic layout');
-  Widgets := TObjectMap.Create;
+  CalcOrder := Q.Key(Form, '/CO');
+  Kept := TObjectMap.Create;
   try
-    Widgets.Sorted := True;
-    Widgets.Duplicates := dupIgnore;
+    Kept.Sorted := True;
+    Kept.Duplicates := dupIgnore;
     for I := 1 to Q.PageCount do
     begin
       Annots := Q.Key(Q.Page(I), '/Annots');
       for J := 0 to Q.Count(Annots) - 1 do
       begin
         A := Q.Item(Annots, J);
-        if Q.NameValue(Q.Key(A, '/Subtype')) = '/Widget' then Widgets.Add(RefId(Q, A), A);
+        if Q.NameValue(Q.Key(A, '/Subtype')) = '/Widget' then Kept.Add(RefId(Q, A), A);
       end;
     end;
     Fields := Q.Key(Form, '/Fields');
@@ -470,11 +476,20 @@ begin
       A := Q.Item(Fields, I);
       if KeepField(A, 0) then Q.Add(NewFields, A);
     end;
-    Q.Put(Form, '/Fields', NewFields);
-    // Prevent a calculation-order entry from retaining a deleted field and page.
-    Q.Remove(Form, '/CO');
+    if Q.Count(NewFields) <> Q.Count(Fields) then Q.Put(Form, '/Fields', NewFields);
+    if Q.Count(CalcOrder) > 0 then
+    begin
+      NewOrder := Q.NewArray;
+      for I := 0 to Q.Count(CalcOrder) - 1 do
+      begin
+        A := Q.Item(CalcOrder, I);
+        if Kept.IndexOf(RefId(Q, A)) >= 0 then Q.Add(NewOrder, A);
+      end;
+      if Q.Count(NewOrder) = 0 then Q.Remove(Form, '/CO')
+      else if Q.Count(NewOrder) <> Q.Count(CalcOrder) then Q.Put(Form, '/CO', NewOrder);
+    end;
   finally
-    Widgets.Free;
+    Kept.Free;
   end;
 end;
 
@@ -762,9 +777,17 @@ begin
   end;
 end;
 
+procedure AppendForeignArray(Dest, Src: TQPdf; DestArr, SrcArr: TQObj);
+var
+  I: Integer;
+begin
+  for I := 0 to Src.Count(SrcArr) - 1 do
+    Dest.Add(DestArr, Dest.Foreign(Src, Src.Item(SrcArr, I)));
+end;
+
 procedure ImportForms(Dest, Src: TQPdf; BeforePage, PageCount: Integer; KnownNames: TFieldNames);
 var
-  SourceForm, DestForm, Fields, F, R, DR: TQObj;
+  SourceForm, DestForm, Fields, F, R, DR, Order: TQObj;
   Existing, Incoming: TFPList;
   I: Integer;
 begin
@@ -788,6 +811,12 @@ begin
       else DestForm := Dest.NewDict;
       Dest.Put(Dest.Root, '/AcroForm', DestForm);
       Dest.Put(DestForm, '/Fields', Dest.NewArray);
+    end
+    else if Dest <> Src then
+    begin
+      Order := Src.Key(SourceForm, '/CO');
+      if Src.Count(Order) > 0 then
+        AppendForeignArray(Dest, Src, EnsureArray(Dest, DestForm, '/CO'), Order);
     end;
     if Dest.Has(DestForm, '/XFA') then
       raise EPdf.Create('Merging into an XFA form would lose its dynamic layout');
@@ -831,14 +860,6 @@ begin
   for I := 0 to Q.Count(Arr) - 1 do
     if Q.SameObject(Q.Item(Arr, I), Obj) then Exit(True);
   Result := False;
-end;
-
-procedure AppendForeignArray(Dest, Src: TQPdf; DestArr, SrcArr: TQObj);
-var
-  I: Integer;
-begin
-  for I := 0 to Src.Count(SrcArr) - 1 do
-    Dest.Add(DestArr, Dest.Foreign(Src, Src.Item(SrcArr, I)));
 end;
 
 procedure ImportLayers(Dest, Src: TQPdf);
