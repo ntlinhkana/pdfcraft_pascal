@@ -31,8 +31,8 @@ function FrameMetric(Index: Integer; DPI: UINT): Integer;
   stdcall; external 'user32' name 'GetSystemMetricsForDpi';
 
 // Keep WS_SYSMENU and WS_THICKFRAME. Windows still owns system commands,
-// keyboard moving/sizing, work-area maximization and snap. Reclaim the full
-// client rectangle for the app-owned frame and provide the resize hit zones.
+// keyboard moving/sizing, work-area maximization and snap. Reclaim the caption
+// for the app-owned frame while keeping native resize zones outside controls.
 function FrameProc(Wnd: HWND; Msg: UINT; W: WPARAM; L: LPARAM;
   Id, Data: UINT_PTR): LRESULT; stdcall;
 var
@@ -50,18 +50,33 @@ begin
         begin
           Proposed := Windows.PRect(L)^;
           Result := DefSubclassProc(Wnd, Msg, W, L);
-          // DefSubclassProc reserves the resize frame on every side. Keep the
-          // proposed window rectangle so the app-owned frame has the same
-          // client bounds as the Rust reference.
-          Windows.PRect(L)^.Left := Proposed.Left;
-          Windows.PRect(L)^.Right := Proposed.Right;
-          Windows.PRect(L)^.Bottom := Proposed.Bottom;
+          // Keep the native side/bottom resize frame outside child controls.
+          // Reclaim only the caption: otherwise full-client LCL panels swallow
+          // edge gestures before the top-level hit test can start sizing.
           Windows.PRect(L)^.Top := Proposed.Top;
           if IsZoomed(Wnd) then
-            Inc(Windows.PRect(L)^.Top, FrameMetric(SM_CYSIZEFRAME, Form.PixelsPerInch) +
-              FrameMetric(SM_CXPADDEDBORDER, Form.PixelsPerInch));
+            Windows.PRect(L)^.Top := Proposed.Top +
+              FrameMetric(SM_CYSIZEFRAME, Form.PixelsPerInch) +
+              FrameMetric(SM_CXPADDEDBORDER, Form.PixelsPerInch);
           // A client origin change invalidates the old valid-rectangle offsets.
           Exit(0);
+        end;
+      WM_NCLBUTTONDOWN:
+        if W = HTMAXBUTTON then
+        begin
+          MaxButton := Form.FindComponent('MaximizeButton');
+          if (MaxButton is TWinControl) and TWinControl(MaxButton).IsVisible and
+            TWinControl(MaxButton).HandleAllocated then
+          begin
+            // Preserve the native maximize hit for Snap Layouts, but start the
+            // ordinary button gesture. Its mouse capture delivers release to
+            // LCL, which activates only when the pointer is still inside.
+            Pt := Types.Point(SmallInt(LOWORD(L)), SmallInt(HIWORD(L)));
+            Windows.ScreenToClient(TWinControl(MaxButton).Handle, Pt);
+            SendMessage(TWinControl(MaxButton).Handle, WM_LBUTTONDOWN, MK_LBUTTON,
+              MAKELPARAM(Word(Pt.X), Word(Pt.Y)));
+            Exit(0);
+          end;
         end;
       WM_NCHITTEST:
         begin
