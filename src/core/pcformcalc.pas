@@ -1,6 +1,6 @@
 unit pcformcalc;
 
-{$mode objfpc}{$H+}{$codepage utf8}
+{$mode objfpc}{$H+}{$codepage utf8}{$modeswitch nestedprocvars}
 
 interface
 
@@ -30,7 +30,7 @@ procedure UpdateFilledAppearances(Q: TQPdf; Form, Field: TQObj; var PixelBudget:
 
 implementation
 
-uses Math, StrUtils, fpjson, jsonparser, pcformappearance;
+uses Math, StrUtils, fpjson, jsonparser, pcformappearance, pcfieldnotation;
 
 type
   TCalcOp = (coSum, coProduct, coAverage, coMinimum, coMaximum);
@@ -205,6 +205,7 @@ var
   Action, Widget: TQObj;
   I, Id: Integer;
   Entry: TEntry;
+  Kind: string;
 begin
   FNames.AddObject(Name, TObject(PtrUInt(Field)));
   Action := Q.Key(Q.Key(Field, '/AA'), '/C');
@@ -216,7 +217,8 @@ begin
       if Q.IsDict(Action) then Break;
     end;
   if Q.NameValue(Q.Key(Action, '/S')) <> '/JavaScript' then Exit;
-  if Q.NameValue(Q.InheritedKey(Field, '/FT')) <> '/Tx' then Exit;
+  Kind := Q.NameValue(Q.InheritedKey(Field, '/FT'));
+  if (Kind <> '/Tx') and ((Kind <> '/Ch') or ((Q.IntegerValue(Q.InheritedKey(Field, '/Ff')) and $20000) = 0)) then Exit;
   Id := Q.ObjId(Field);
   if (Id <= 0) or (FIds.IndexOf(Id) >= 0) then Exit;
   Entry := TEntry.Create;
@@ -246,22 +248,51 @@ var
 
   procedure Evaluate(Entry: TEntry);
   var
-    Code, Name, Prefix, Text: string;
+    Code, Text: string;
     Op: TCalcOp;
-    Posn, Count: Integer;
+    Count, Selected: Integer;
     Total: Double;
+    Selection: TQObj;
 
-    procedure IncludeValue(Index: Integer);
+    function FieldNumber(Index: Integer; out N: Double): Boolean;
     var
       Current: TQObj;
-      N: Double;
     begin
       Dec(Work);
       if Work < 0 then raise EPdf.Create('The form calculations exceed the field value limit');
       Current := Q.InheritedKey(TQObj(PtrUInt(FNames.Objects[Index])), '/V');
       if Q.IsArray(Current) then Current := Q.Item(Current, 0);
-      if Q.IsNull(Current) then Exit;
+      if Q.IsNull(Current) then Exit(False);
       N := NumericValue(Q.TextValue(Current), Format);
+      Result := True;
+    end;
+
+    function FirstNumber(const Field: string): Double;
+    var
+      Index: Integer;
+      Group: string;
+    begin
+      if FNames.Find(Field, Index) then
+        while (Index < FNames.Count) and (FNames[Index] = Field) do
+        begin
+          if FieldNumber(Index, Result) then Exit;
+          Inc(Index);
+        end;
+      Group := Field + '.';
+      FNames.Find(Group, Index);
+      while (Index < FNames.Count) and StartsStr(Group, FNames[Index]) do
+      begin
+        if FieldNumber(Index, Result) then Exit;
+        Inc(Index);
+      end;
+      Result := 0;
+    end;
+
+    procedure IncludeValue(Index: Integer);
+    var
+      N: Double;
+    begin
+      if not FieldNumber(Index, N) then Exit;
       case Op of
         coSum, coAverage: Total := Total + N;
         coProduct: Total := Total * N;
@@ -269,6 +300,56 @@ var
         coMaximum: if (Count = 0) or (N > Total) then Total := N;
       end;
       Inc(Count);
+    end;
+
+    procedure Aggregate;
+    var
+      Posn: Integer;
+      Field, Prefix: string;
+    begin
+      Count := 0;
+      Total := 0;
+      if Op = coProduct then Total := 1;
+      for Field in Names do
+      begin
+        if FNames.Find(Field, Posn) then
+          while (Posn < FNames.Count) and (FNames[Posn] = Field) do
+          begin
+            IncludeValue(Posn);
+            Inc(Posn);
+          end;
+        Prefix := Field + '.';
+        FNames.Find(Prefix, Posn);
+        while (Posn < FNames.Count) and StartsStr(Prefix, FNames[Posn]) do
+        begin
+          IncludeValue(Posn);
+          Inc(Posn);
+        end;
+      end;
+      if Count = 0 then Total := 0 else if Op = coAverage then Total := Total / Count;
+    end;
+
+    function SelectComboOption(var NewValue: string): Integer;
+    var
+      Options, Choice: TQObj;
+      J, DisplayMatch: Integer;
+      ExportValue: string;
+    begin
+      Options := Q.InheritedKey(Entry.Field, '/Opt');
+      DisplayMatch := -1;
+      for J := 0 to Q.Count(Options) - 1 do
+      begin
+        Choice := Q.Item(Options, J);
+        if Q.IsArray(Choice) then
+        begin
+          ExportValue := Q.TextValue(Q.Item(Choice, 0));
+          if (DisplayMatch < 0) and (Q.TextValue(Q.Item(Choice, 1)) = NewValue) then DisplayMatch := J;
+        end
+        else ExportValue := Q.TextValue(Choice);
+        if ExportValue = NewValue then Exit(J);
+      end;
+      if DisplayMatch >= 0 then NewValue := Q.TextValue(Q.Item(Q.Item(Options, DisplayMatch), 0));
+      Result := DisplayMatch;
     end;
 
   begin
@@ -282,29 +363,19 @@ var
     else Code := Q.TextValue(Entry.Script);
     if Length(Code) > 65536 then Exit;
     Names.Clear;
-    if not SimpleFormula(Code, Names, Op) then Exit;
-    Count := 0;
-    Total := 0;
-    if Op = coProduct then Total := 1;
-    for Name in Names do
-    begin
-      if FNames.Find(Name, Posn) then
-        while (Posn < FNames.Count) and (FNames[Posn] = Name) do
-        begin
-          IncludeValue(Posn);
-          Inc(Posn);
-        end;
-      Prefix := Name + '.';
-      FNames.Find(Prefix, Posn);
-      while (Posn < FNames.Count) and StartsStr(Prefix, FNames[Posn]) do
-      begin
-        IncludeValue(Posn);
-        Inc(Posn);
-      end;
-    end;
-    if Count = 0 then Total := 0 else if Op = coAverage then Total := Total / Count;
+    if SimpleFormula(Code, Names, Op) then Aggregate
+    else if not CalculateNotation(Code, @FirstNumber, Format, Total) then Exit;
     Text := NumberString(Total, Format);
+    Selected := -1;
+    if Q.NameValue(Q.InheritedKey(Entry.Field, '/FT')) = '/Ch' then Selected := SelectComboOption(Text);
     if Text = Q.TextValue(Q.InheritedKey(Entry.Field, '/V')) then Exit;
+    if Selected >= 0 then
+    begin
+      Selection := Q.NewArray;
+      Q.Add(Selection, Q.NewInt(Selected));
+      Q.Put(Entry.Field, '/I', Selection);
+    end
+    else if Q.Has(Entry.Field, '/I') then Q.Remove(Entry.Field, '/I');
     Q.Put(Entry.Field, '/V', Q.NewText(Text));
     UpdateFilledAppearances(Q, Form, Entry.Field, PixelBudget);
   end;
