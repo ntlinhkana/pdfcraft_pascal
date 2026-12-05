@@ -210,6 +210,7 @@ type
     destructor Destroy; override;
     procedure Attach(Session: TPdfSession);
     function StepReadingPage(Direction: Integer): Boolean;
+    procedure RevealDestination(const Destination: TPdfDestination);
     procedure MatchOverlay(const Items: TTextMatches; Current: Integer);
     procedure FocusMatch(const Match: TTextMatch);
     procedure ClearSelection;
@@ -259,7 +260,7 @@ procedure DrawPixels(DC: HDC; const Pixels: TPixels; X, Y: Integer);
 
 implementation
 
-uses LCLIntf, Win32Int, pcgeometry, pcfillmarks;
+uses LCLIntf, Win32Int, pcgeometry, pcfillmarks, pcmupdfapi;
 
 const
   FlowLayouts = [vlContinuous, vlTwoUpContinuous, vlTwoUpContinuousCover];
@@ -1075,6 +1076,67 @@ procedure TPageView.NavigatePage(Value: Integer);
 begin
   if Assigned(FOnNavigate) then FOnNavigate(Self, Value)
   else Page := Value;
+end;
+
+procedure TPageView.RevealDestination(const Destination: TPdfDestination);
+var
+  Doc: TPdfDocument;
+  Size: TPageSize;
+  Placement: TPagePlacement;
+  X, Y, W, H, Ratio, UserX, UserY, KeptX, KeptY: Double;
+  Pixel: TPoint;
+  Offset: TPoint;
+begin
+  if (FSession = nil) or (Destination.Page < 1) or (Destination.Page > Length(FSize)) then Exit;
+  Doc := FSession.Doc;
+  KeptX := 0;
+  KeptY := 0;
+  if (Destination.Kind = 0) and (Destination.HasX or Destination.HasY or (Destination.Zoom > 0)) and
+    (FPage >= 1) and (FPage <= Length(FSize)) then
+  begin
+    Placement := FSize[FPage - 1];
+    if (Placement.Width > 0) and (Placement.Height > 0) then
+    begin
+      Doc.PixelToPage(FPage, Placement.Width, Placement.Height, FRotation,
+        FOffsetX + PageGap - Placement.Left, FOffsetY - Placement.Top, UserX, UserY);
+      MapPoint(Doc.DisplayMatrix(FPage), UserX, UserY, KeptX, KeptY);
+    end;
+  end;
+  NavigatePage(Destination.Page);
+  Size := Doc.PageSize(FPage);
+  X := Destination.X;
+  Y := Destination.Y;
+  case Destination.Kind of
+    PCM_VIEW_FIT: Zoom := -1;
+    PCM_VIEW_WIDTH: Zoom := 0;
+    PCM_VIEW_HEIGHT: Zoom := -2;
+    PCM_VIEW_RECT:
+      begin
+        W := Destination.Width;
+        H := Destination.Height;
+        if Odd(FRotation) then Ratio := Min(ClientWidth / H, ClientHeight / W)
+        else Ratio := Min(ClientWidth / W, ClientHeight / H);
+        Zoom := Ratio * 72 / FDisplayPPI;
+        X := X + W / 2;
+        Y := Y + H / 2;
+      end;
+    else
+      begin
+        if Destination.Zoom > 0 then Zoom := Destination.Zoom;
+        if not Destination.HasX then X := KeptX;
+        if not Destination.HasY then Y := KeptY;
+      end;
+  end;
+  if not Destination.HasX and not Destination.HasY and (Destination.Zoom <= 0) then Exit;
+  Placement := FSize[FPage - 1];
+  X := EnsureRange(X, 0, Size.Width);
+  Y := EnsureRange(Y, 0, Size.Height);
+  MapPoint(Invert(Doc.DisplayMatrix(FPage)), X, Y, UserX, UserY);
+  Pixel := Doc.PageToPixel(FPage, Placement.Width, Placement.Height, FRotation, UserX, UserY);
+  if Destination.Kind = PCM_VIEW_RECT then Offset := Types.Point(ClientWidth div 2, ClientHeight div 2)
+  else Offset := Types.Point(PageGap, 0);
+  SetOffset(EnsureRange(Placement.Left + Pixel.X - Offset.X, 0, Placement.RowScrollWidth),
+    Placement.Top + Pixel.Y - Offset.Y, False);
 end;
 
 function TPageView.StepReadingPage(Direction: Integer): Boolean;

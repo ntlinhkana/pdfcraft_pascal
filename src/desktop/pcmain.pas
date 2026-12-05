@@ -3572,7 +3572,11 @@ begin
   if FBookmarkTree.Selected = nil then Exit;
   I := Integer(PtrUInt(FBookmarkTree.Selected.Data)) - 1;
   if (I >= 0) and (I <= High(FBookmarks)) and (FBookmarks[I].Page > 0) then
-    ViewerNavigate(Sender, FBookmarks[I].Page);
+  begin
+    FViewer.RevealDestination(FBookmarks[I].Destination);
+    RememberView;
+    UpdateStatus;
+  end;
 end;
 
 procedure TMainWindow.EditFieldEvent(Sender: TObject);
@@ -4234,7 +4238,7 @@ end;
 
 function TMainWindow.ViewerActivate(Sender: TObject; Page: Integer; X, Y: Double): Boolean;
 var
-  P: Integer;
+  Destination: TPdfDestination;
   F: TFormField;
   S: TPdfSession;
   Url: string;
@@ -4242,13 +4246,14 @@ begin
   Result := False;
   S := ActiveSession;
   if S = nil then Exit;
-  P := S.Doc.LinkPage(Page, X, Y);
-  if P > 0 then
+  Destination := S.Doc.LinkDestination(Page, X, Y, Url);
+  if Destination.Page > 0 then
   begin
-    ViewerNavigate(Sender, P);
+    FViewer.RevealDestination(Destination);
+    RememberView;
+    UpdateStatus;
     Exit(True);
   end;
-  Url := S.Doc.LinkUrl(Page, X, Y);
   if Url <> '' then
   begin
     if MessageDlg('Open this link in your browser?' + LineEnding + Url, mtConfirmation,
