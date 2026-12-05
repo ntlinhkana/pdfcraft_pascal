@@ -102,7 +102,7 @@ type
     FScrollSpeed: TScrollSpeed;
     FScrollAnimation: TScrollAnimation;
     FPageGaps, FPresentationFill: Boolean;
-    FWheelRemainderX, FWheelRemainderY: Integer;
+    FWheelRemainderX, FWheelRemainderY, FWheelPageDelta: Integer;
     FWheelAnimating: Boolean;
     FScrollStatistics: TScrollStatistics;
     FStamp, FTick: QWord;
@@ -157,6 +157,7 @@ type
     procedure SetOffset(X, Y: Integer; TrackPage: Boolean = True; FromWheel: Boolean = False);
     procedure SetPage(Value: Integer);
     procedure NavigatePage(Value: Integer);
+    function AtVerticalEdge(Direction: Integer): Boolean;
     function TurnAtVerticalEdge(Direction: Integer): Boolean;
     procedure ReadHorizontally(Direction, Distance: Integer; TurnImmediately: Boolean);
     procedure SetZoom(Value: Double);
@@ -1025,7 +1026,11 @@ var
   P: Integer;
   MovedX, MovedY: Boolean;
 begin
-  if not FromWheel then StopWheelScroll;
+  if not FromWheel then
+  begin
+    FWheelPageDelta := 0;
+    StopWheelScroll;
+  end;
   X := EnsureRange(X, 0, Max(0, FDocW - ClientWidth));
   Y := EnsureRange(Y, 0, Max(0, FDocH - ClientHeight));
   MovedX := FOffsetX <> X;
@@ -1055,6 +1060,7 @@ end;
 procedure TPageView.SetPage(Value: Integer);
 begin
   if Length(FBaseSize) = 0 then Exit;
+  FWheelPageDelta := 0;
   StopWheelScroll;
   Value := EnsureRange(Value, 1, Length(FBaseSize));
   if FLayout in FlowLayouts then
@@ -1160,13 +1166,16 @@ begin
   Result := True;
 end;
 
+function TPageView.AtVerticalEdge(Direction: Integer): Boolean;
+begin
+  Result := not (FLayout in FlowLayouts) and
+    (((Direction > 0) and (FOffsetY >= FDocH - ClientHeight)) or
+     ((Direction < 0) and (FOffsetY <= 0)));
+end;
+
 function TPageView.TurnAtVerticalEdge(Direction: Integer): Boolean;
 begin
-  Result := False;
-  if (FLayout in FlowLayouts) or
-    ((Direction > 0) and (FOffsetY < FDocH - ClientHeight)) or
-    ((Direction < 0) and (FOffsetY > 0)) then Exit;
-  Result := StepReadingPage(Direction);
+  Result := AtVerticalEdge(Direction) and StepReadingPage(Direction);
   if Result and (Direction < 0) then SetOffset(FOffsetX, FDocH - ClientHeight, False);
 end;
 
@@ -2288,15 +2297,36 @@ begin
 end;
 
 function TPageView.DoMouseWheel(Shift: TShiftState; WheelDelta: Integer; MousePos: TPoint): Boolean;
+var
+  Pending, Direction: Integer;
 begin
   Result := FSession <> nil;
   if not Result then Exit;
+  if (Shift * [ssCtrl, ssShift]) <> [] then FWheelPageDelta := 0;
   if ssCtrl in Shift then
     Zoom := FFit * Power(1.15, WheelDelta / 120)
   else if ssShift in Shift then
     AnimateWheel(WheelPixels(-WheelDelta, True), 0)
-  else if not TurnAtVerticalEdge(-Sign(WheelDelta)) then
-    AnimateWheel(0, WheelPixels(-WheelDelta, False));
+  else if WheelDelta <> 0 then
+  begin
+    Pending := WheelDelta;
+    if AtVerticalEdge(-Sign(WheelDelta)) then
+    begin
+      // High-resolution wheels may report a single detent in several messages.
+      // Accumulate the reported delta before turning a whole page or spread.
+      Inc(Pending, FWheelPageDelta);
+      Direction := -Sign(Pending);
+      while (Abs(Pending) >= WHEEL_DELTA) and TurnAtVerticalEdge(Direction) do
+        Inc(Pending, Direction * WHEEL_DELTA);
+      if (Pending = 0) or AtVerticalEdge(Direction) then
+      begin
+        FWheelPageDelta := Pending mod WHEEL_DELTA;
+        Exit;
+      end;
+    end;
+    FWheelPageDelta := 0;
+    AnimateWheel(0, WheelPixels(-Pending, False));
+  end;
 end;
 
 function TPageView.DoMouseWheelHorz(Shift: TShiftState; WheelDelta: Integer; MousePos: TPoint): Boolean;
