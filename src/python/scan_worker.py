@@ -2,6 +2,7 @@
 
 import ctypes
 from ctypes import wintypes
+from array import array
 import io
 from itertools import combinations
 import math
@@ -9,22 +10,28 @@ import struct
 import sys
 import zlib
 
-from PIL import Image, ImageChops, ImageFilter, ImageMath, ImageOps
+from PIL import Image, ImageChops, ImageFilter, ImageMath, ImageOps, ImageStat
 
 
-READY = b"PCS2"
+READY = b"PCS3"
 REQUEST = struct.Struct("<Q7I")
 REPLY = struct.Struct("<2I")
 UNCHANGED, CHANGED, IMAGE_ERROR = range(3)
 GRAY, RGB, BITONAL, JPEG_GRAY, JPEG_RGB = range(1, 6)
 DETECT_CORNERS, STRAIGHTEN_PHOTO = 6, 7
+SIGNATURE_PREVIEW, SIGNATURE_FRAME, SIGNATURE_AUTOSCAN = 8, 9, 10
 ORIGINAL, COLOUR, GREYSCALE, BLACK_WHITE = range(4)
 QUAD = struct.Struct("<8d")
 CAMERA_IMAGE = struct.Struct("<4I")
+PHOTO_RECT = struct.Struct("<4I")
+SIGNATURE_PHOTO = struct.Struct("<6I")
 EDGE_SHADOWS, DESPECKLE = 1, 2
 MAX_PIXELS = 32_000_000
 MAX_BYTES = 128 * 1024 * 1024
 MAX_ERROR = 1024
+MAX_PHOTO_BYTES = 4 * 1024 * 1024
+MAX_PHOTO_SIDE = 4096
+MAX_PHOTO_PIXELS = 4 * 1024 * 1024
 Image.MAX_IMAGE_PIXELS = MAX_PIXELS
 
 
@@ -404,6 +411,147 @@ def camera(data, width, height, kind, level, look):
     return straighten_photo(image, tuple(zip(coords[::2], coords[1::2])), level, look)
 
 
+def load_signature_photo(data):
+    if not 0 < len(data) <= MAX_PHOTO_BYTES:
+        raise ValueError("choose a PNG or JPEG photo up to 4 MiB")
+    with Image.open(io.BytesIO(data), formats=("PNG", "JPEG")) as source:
+        if max(source.size) > 8192 or source.width * source.height > MAX_PIXELS:
+            raise ValueError("choose a photo at most 8192 pixels per side and 32 megapixels")
+        scale = min(1, MAX_PHOTO_SIDE / max(source.size), math.sqrt(MAX_PHOTO_PIXELS / (source.width * source.height)))
+        if scale < 1:
+            source.thumbnail(tuple(max(1, int(v * scale)) for v in source.size), Image.Resampling.BILINEAR)
+        oriented = ImageOps.exif_transpose(source).convert("RGBA")
+    white = Image.new("RGB", oriented.size, "white")
+    white.paste(oriented, mask=oriented.getchannel("A"))
+    return white
+
+
+def signature_darkness(image, radius):
+    gray = image.convert("L")
+    # A closing estimates the paper behind pen marks. Do the expensive rank filters
+    # on a smaller image while preserving illumination changes and table edges.
+    scale = max(1, radius / 4)
+    proxy = gray.resize((max(1, round(gray.width / scale)), max(1, round(gray.height / scale))),
+                        Image.Resampling.BOX)
+    proxy = ImageChops.darker(proxy, proxy.filter(ImageFilter.BoxBlur(1)))
+    paper = proxy.filter(ImageFilter.MaxFilter(9)).filter(ImageFilter.MinFilter(9)).filter(ImageFilter.BoxBlur(1))
+    brightest = paper.filter(ImageFilter.MaxFilter(9)).resize(gray.size, Image.Resampling.BILINEAR)
+    darkest = paper.filter(ImageFilter.MinFilter(9)).resize(gray.size, Image.Resampling.BILINEAR)
+    paper = paper.resize(gray.size, Image.Resampling.BILINEAR)
+    darkness = Image.new("L", gray.size)
+
+    def relative(args):
+        actual = args["float"](args["actual"])
+        base = args["max"](args["paper"], 1)
+        shadow_edge = args["dark"] < args["bright"] * 0.45
+        return args["convert"](args["max"]((base - actual) * 255 / base, 0) * (1 - shadow_edge), "L")
+
+    strip = max(1, 262144 // gray.width)
+    for y in range(0, gray.height, strip):
+        box = (0, y, gray.width, min(gray.height, y + strip))
+        field = ImageMath.lambda_eval(relative, actual=gray.crop(box), paper=paper.crop(box),
+                                      dark=darkest.crop(box), bright=brightest.crop(box))
+        darkness.paste(field, (0, y))
+    return darkness
+
+
+def signature_alpha(image, sensitivity, radius, exclude_border=False):
+    darkness = signature_darkness(image, radius)
+    w, h = darkness.size
+    strengths = darkness.tobytes()
+    strong = 100 - sensitivity * 0.88
+    weak = strong / 2
+    allowed = bytearray(darkness.point([int(i >= weak) for i in range(256)]).tobytes())
+    opacity = [round(255 * k * k * (3 - 2 * k)) for k in (min(1, max(0, (i - weak) / weak)) for i in range(256))]
+    alpha = bytearray(w * h)
+    minimum = max(6, round(w * h * 0.00002))
+    for start, active in enumerate(allowed):
+        if not active:
+            continue
+        allowed[start] = 0
+        members = array("I", [start])
+        strong_pixels, touches = 0, False
+        for point in members:
+            x, y = point % w, point // w
+            if strengths[point] >= strong:
+                strong_pixels += 1
+            if x == 0 or y == 0 or x + 1 == w or y + 1 == h:
+                touches = True
+            for ny in range(max(0, y - 1), min(h, y + 2)):
+                for nx in range(max(0, x - 1), min(w, x + 2)):
+                    address = ny * w + nx
+                    if allowed[address]:
+                        allowed[address] = 0
+                        members.append(address)
+        if strong_pixels >= minimum and not (exclude_border and touches):
+            for point in members:
+                alpha[point] = opacity[strengths[point]]
+    return Image.frombytes("L", (w, h), bytes(alpha))
+
+
+def signature_frame(photo):
+    proxy = photo.copy()
+    proxy.thumbnail((900, 900), Image.Resampling.BILINEAR)
+    alpha = signature_alpha(proxy, 70, max(4, round(max(proxy.size) * 0.012)), exclude_border=True)
+    bounds = alpha.point([0] * 128 + [255] * 128).getbbox()
+    w, h = photo.size
+    if bounds is None:
+        return photo, (w // 7, h * 7 // 20, w * 6 // 7, h * 13 // 20)
+    x0, y0, x1, y1 = (round(value * size / small) for value, size, small in
+                      zip(bounds, (w, h, w, h), proxy.size * 2))
+    pad = max(8, round(max(w, h) * 0.035))
+    box = max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad)
+    if y1 - y0 > 2 * (x1 - x0):
+        x0, y0, x1, y1 = box
+        return photo.transpose(Image.Transpose.ROTATE_90), (y0, w - x1, y1, w - x0)
+    return photo, box
+
+
+def scan_signature_frame(photo, box, sensitivity):
+    if not 0 <= sensitivity <= 100:
+        raise ValueError("ink sensitivity must be from 0 to 100")
+    x0, y0, x1, y1 = box
+    if not (0 <= x0 < x1 <= photo.width and 0 <= y0 < y1 <= photo.height):
+        raise ValueError("the signature frame is outside the photo")
+    region = photo.crop(box)
+    region.thumbnail((2400, 2400), Image.Resampling.BILINEAR)
+    radius = max(4, round(max(photo.size) * 0.012 * region.width / (x1 - x0)))
+    alpha = signature_alpha(region, sensitivity, radius)
+    solid = alpha.point([0] * 128 + [255] * 128)
+    bounds = solid.getbbox()
+    if bounds is None:
+        raise ValueError("no signature was found in the frame; adjust it or raise the ink sensitivity")
+    x0, y0, x1, y1 = bounds
+    inner = (max(0, x0 - 8), max(0, y0 - 8), min(region.width, x1 + 8), min(region.height, y1 + 8))
+    color = tuple(round(c) for c in ImageStat.Stat(region, solid).mean)
+    result = Image.new("RGBA", (inner[2] - inner[0], inner[3] - inner[1]), (*color, 0))
+    result.putalpha(alpha.crop(inner))
+    result.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+    png = io.BytesIO()
+    result.save(png, "PNG", compress_level=4)
+    return png.getvalue()
+
+
+def scan_signature_photo(data, sensitivity):
+    photo, box = signature_frame(load_signature_photo(data))
+    return scan_signature_frame(photo, box, sensitivity)
+
+
+def signature(data, width, height, kind, level):
+    if kind == SIGNATURE_AUTOSCAN:
+        return scan_signature_photo(data, level)
+    if kind == SIGNATURE_PREVIEW:
+        photo, box = signature_frame(load_signature_photo(data))
+        return SIGNATURE_PHOTO.pack(*photo.size, *box) + photo.tobytes("raw", "BGRX")
+    if not (0 < width <= MAX_PHOTO_SIDE and 0 < height <= MAX_PHOTO_SIDE and width * height <= MAX_PHOTO_PIXELS):
+        raise ValueError("the photo is outside the signature image limits")
+    if len(data) != PHOTO_RECT.size + width * height * 4:
+        raise ValueError("the photo pixels do not match the supplied size")
+    frame = PHOTO_RECT.unpack_from(data)
+    photo = Image.frombytes("RGB", (width, height), memoryview(data)[PHOTO_RECT.size:], "raw", "BGRX")
+    return scan_signature_frame(photo, frame, level)
+
+
 def run():
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.MapViewOfFile.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t)
@@ -430,6 +578,8 @@ def run():
             data = ctypes.string_at(address, length)
             if kind in (DETECT_CORNERS, STRAIGHTEN_PHOTO):
                 clean = camera(data, w, h, kind, level, flags)
+            elif kind in (SIGNATURE_PREVIEW, SIGNATURE_FRAME, SIGNATURE_AUTOSCAN):
+                clean = signature(data, w, h, kind, level)
             else:
                 clean = enhance(data, w, h, kind, level, flags)
             if clean is None:

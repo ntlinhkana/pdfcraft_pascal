@@ -12,7 +12,7 @@ function PrepareSignature(Owner: TForm; Initials: Boolean; Saved: TJSONData; con
 implementation
 
 uses Classes, SysUtils, Types, Math, Windows, Controls, Graphics, ExtCtrls, StdCtrls, Dialogs,
-  LCLType, Base64, pcbase, pcedits, pcfillmarks, pcraster;
+  LCLType, Base64, pcbase, pcedits, pcfillmarks, pcraster, pcdialogs, pcsignaturephoto, pcsignatureview;
 
 const
   PadWidth = 534;
@@ -20,14 +20,14 @@ const
   StoredImageSide = 600;
 
 type
-  TSignatureMode = (smType, smDraw, smImage);
+  TSignatureMode = (smType, smDraw, smImage, smScan);
   TSignaturePad = class(TCustomControl)
   private
     FTheme: TChromeTheme;
     FMode: TSignatureMode;
     FName: string;
     FStrokes: TSignatureStrokes;
-    FImage: TPixels;
+    FImage, FScan: TPixels;
     FInStroke: Boolean;
     FOnChanged: TNotifyEvent;
     procedure AddPoint(X, Y: Integer);
@@ -43,14 +43,17 @@ type
     FTheme: TChromeTheme;
     FPad: TSignaturePad;
     FName: TEdit;
-    FImageData: string;
+    FImageData, FScanData: string;
+    FPhotoSource: TBytes;
     FInfo, FError: TLabel;
     FModes: array[TSignatureMode] of TChromeButton;
     FUndo, FClear, FBrowse, FPlace: TChromeButton;
+    FChoosePhoto, FPhotoPath, FAdjustPhoto: TChromeButton;
     FRemember: TCheckBox;
     procedure ChangeMode(Sender: TObject);
     procedure Changed(Sender: TObject);
     procedure Browse(Sender: TObject);
+    procedure ScanPhoto(Sender: TObject);
     procedure Clear(Sender: TObject);
     procedure Undo(Sender: TObject);
     procedure Accept(Sender: TObject);
@@ -71,6 +74,7 @@ var
   Factor: Double;
   Bounds: TRect;
   Bitmap: Windows.TBitmapInfo;
+  Picture: TPixels;
 begin
   Canvas.Brush.Color := clWhite;
   Canvas.FillRect(ClientRect);
@@ -110,22 +114,23 @@ begin
             else Canvas.LineTo(X, Y);
           end;
       end;
-    smImage:
-      if FImage.Width > 0 then
+    smImage, smScan:
       begin
-        Factor := Math.Min((ClientWidth - 32) / FImage.Width, (ClientHeight - 24) / FImage.Height);
-        X := Max(1, Round(FImage.Width * Factor));
-        Y := Max(1, Round(FImage.Height * Factor));
+        if FMode = smScan then Picture := FScan else Picture := FImage;
+        if Picture.Width <= 0 then Exit;
+        Factor := Math.Min((ClientWidth - 32) / Picture.Width, (ClientHeight - 24) / Picture.Height);
+        X := Max(1, Round(Picture.Width * Factor));
+        Y := Max(1, Round(Picture.Height * Factor));
         Bounds := BoundsRect;
         Bitmap := Default(Windows.TBitmapInfo);
         Bitmap.bmiHeader.biSize := SizeOf(Bitmap.bmiHeader);
-        Bitmap.bmiHeader.biWidth := FImage.Width;
-        Bitmap.bmiHeader.biHeight := -FImage.Height;
+        Bitmap.bmiHeader.biWidth := Picture.Width;
+        Bitmap.bmiHeader.biHeight := -Picture.Height;
         Bitmap.bmiHeader.biPlanes := 1;
         Bitmap.bmiHeader.biBitCount := 32;
         SetStretchBltMode(Canvas.Handle, HALFTONE);
         Windows.StretchDIBits(Canvas.Handle, (Bounds.Width - X) div 2, (Bounds.Height - Y) div 2, X, Y,
-          0, 0, FImage.Width, FImage.Height, Pointer(FImage.BGRA), Bitmap, DIB_RGB_COLORS, SRCCOPY);
+          0, 0, Picture.Width, Picture.Height, Pointer(Picture.BGRA), Bitmap, DIB_RGB_COLORS, SRCCOPY);
       end;
   end;
 end;
@@ -190,7 +195,7 @@ end;
 
 constructor TSignatureDialog.CreateDialog(AOwner: TForm; Initials: Boolean; Saved: TJSONData; const Theme: TChromeTheme);
 const
-  Labels: array[TSignatureMode] of string = ('Type', 'Draw', 'Image');
+  Labels: array[TSignatureMode] of string = ('Type', 'Draw', 'Image', 'Scan');
 var
   Mode, StartingMode: TSignatureMode;
   Heading: TLabel;
@@ -259,6 +264,9 @@ begin
   FUndo := Button('Undo stroke', 18, 116, 107, @Undo);
   FClear := Button('Clear drawing', 134, 116, 120, @Clear);
   FBrowse := Button('Choose image…', 18, 116, 145, @Browse);
+  FChoosePhoto := Button('Choose photo…', 18, 116, 145, @ScanPhoto);
+  FPhotoPath := Button('Enter photo path…', 172, 116, 145, @ScanPhoto);
+  FAdjustPhoto := Button('Adjust photo…', 326, 116, 145, @ScanPhoto);
   FRemember := TCheckBox.Create(Self);
   FRemember.Parent := Self;
   FRemember.SetBounds(18, 341, 180, 30);
@@ -321,15 +329,20 @@ begin
   FUndo.Visible := FPad.FMode = smDraw;
   FClear.Visible := FUndo.Visible;
   FBrowse.Visible := FPad.FMode = smImage;
+  FChoosePhoto.Visible := FPad.FMode = smScan;
+  FPhotoPath.Visible := FChoosePhoto.Visible;
+  FAdjustPhoto.Visible := FChoosePhoto.Visible;
   FPad.TabStop := FPad.FMode = smDraw;
   case FPad.FMode of
     smType: FInfo.Caption := 'Enter your name or initials';
     smDraw: FInfo.Caption := 'Draw in the box. Ctrl+Z takes back the last stroke.';
     smImage: FInfo.Caption := 'Choose a PNG or JPEG image of your signature';
+    smScan: FInfo.Caption := 'Choose a photo of a signature on paper';
   end;
   Changed(Self);
   if FName.Visible then ActiveControl := FName
   else if FBrowse.Visible then ActiveControl := FBrowse
+  else if FChoosePhoto.Visible then ActiveControl := FChoosePhoto
   else ActiveControl := FPad;
 end;
 
@@ -348,10 +361,55 @@ begin
     smType: FPlace.Enabled := Trim(FName.Text) <> '';
     smDraw: FPlace.Enabled := Count > 1;
     smImage: FPlace.Enabled := FPad.FImage.Width > 0;
+    smScan: FPlace.Enabled := FPad.FScan.Width > 0;
   end;
+  FAdjustPhoto.Enabled := Length(FPhotoSource) > 0;
   FUndo.Enabled := Count > 0;
   FClear.Enabled := Count > 0;
   FError.Caption := '';
+end;
+
+procedure TSignatureDialog.ScanPhoto(Sender: TObject);
+var
+  Picker: TOpenDialog;
+  Source, Ink: TBytes;
+  Fields: TDialogFields;
+  Path: string;
+begin
+  try
+    Source := FPhotoSource;
+    if Sender <> FAdjustPhoto then
+    begin
+      if Sender = FPhotoPath then
+      begin
+        Fields := TDialogFields.Create(Field('Photo path', ''));
+        if not EditFields(Self, 'Open signature photo', Fields, 'Open photo') then Exit;
+        Path := Trim(Fields[0].Value);
+      end
+      else
+      begin
+        Picker := TOpenDialog.Create(Self);
+        try
+          Picker.Title := 'Open signature photo';
+          Picker.Filter := 'Signature photos|*.png;*.jpg;*.jpeg';
+          Picker.Options := [ofFileMustExist, ofPathMustExist, ofNoChangeDir];
+          if not Picker.Execute then Exit;
+          Path := Picker.FileName;
+        finally
+          Picker.Free;
+        end;
+      end;
+      Source := ReadBytes(Path, SignaturePhotoBytes);
+    end;
+    if not ScanSignatureDialog(Self, FTheme, Source, Ink) then Exit;
+    FPad.FScan := WhitePreview(ReadSignatureImage(Ink, StoredImageSide));
+    FScanData := EncodeStringBase64(BytesString(Ink));
+    FPhotoSource := Source;
+    Changed(Self);
+    ActiveControl := FPlace;
+  except
+    on E: Exception do FError.Caption := E.Message;
+  end;
 end;
 
 procedure TSignatureDialog.Browse(Sender: TObject);
@@ -447,6 +505,7 @@ begin
           end;
         end;
       smImage: Result.Add('image_data', FImageData);
+      smScan: Result.Add('image_data', FScanData);
     end;
   except
     Result.Free;

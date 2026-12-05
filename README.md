@@ -50,6 +50,8 @@ Choose **Editable text PDF** in OCR to save verified words as editable page text
 
 **Fill & Sign** places text, dates, checkmarks and other marks on the page. Type a signature, draw one, or choose a PNG or JPEG. Click the PDF or press Enter to place the item. Drag to move it and use a corner to resize it. **Lock Fill & Sign items** bakes the marks into the page while retaining form fields and review comments. Set `flatten_fill_sign: true` in `doc_save` to lock marks when saving through automation.
 
+Choose **Place signature → Scan** to remove paper and shadows from a signature photo. Adjust the crop and ink sensitivity, then choose **Use scan** and **Use signature**. The background stays transparent when placed on the page. Automation accepts `scan: true` with a photo `path` and an optional `sensitivity` from 0 to 100.
+
 **Print** previews each output sheet. Choose a Windows printer or save an imposed PDF with selectable text. **Print selected area** accepts a rectangle drawn on the page or entered in points and previews it before printing or saving it as an image PDF.
 
 Office import uses a separately installed LibreOffice. To select a specific installation, set `PDFCRAFT_SOFFICE` to the full path to `soffice.com` or `soffice.exe`.

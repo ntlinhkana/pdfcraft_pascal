@@ -76,7 +76,7 @@ uses Math, Types, StrUtils, JSONParser, JSONScanner, Base64, pcpages, pcedits, p
   pcstructure, pcprinting, pcsign, pcforms, pcrevisions, pcgeometry, pcartwork, pcformdata,
   pcredact, pcinitialview, pcoffice, pcfieldedit, pcqpdf, pcqpdfapi, pcannotdata, pcxfa, pcsource,
   pcredactsearch, pcfillmarks, pcscanclean, pcdecorative, pcformtags, pcmpedittext, pccamera,
-  pcpagelabels;
+  pcpagelabels, pcsignaturephoto;
 
 const
   ToolSpecs: array[0..38] of TToolSpec = (
@@ -258,8 +258,8 @@ const
       Description:'Export editable DOCX, HTML, Markdown or RTF, or page images on PPTX slides.';
       Arguments:'doc:i path:s! html_mode:s'; ReadOnly:False; Compact:False),
     (Name:'fill_sign_add'; Title:'Place Fill & Sign item';
-      Description:'Place text, a date, a check, cross, dot or line, or a typed, drawn, or image signature or initials. Position is in points from the displayed top left.';
-      Arguments:'doc:i page:i type:s! at:a! text:s path:s image_data:s strokes:a font_size:n color:s border:n border_color:s border_shape:s author:s format:s language:s';
+      Description:'Place text, a date, a check, cross, dot or line, or typed, drawn, image or scanned signatures and initials. Position is in points from the displayed top left.';
+      Arguments:'doc:i page:i type:s! at:a! text:s path:s scan:b sensitivity:i image_data:s strokes:a font_size:n color:s border:n border_color:s border_shape:s author:s format:s language:s';
       ReadOnly:False; Compact:False),
     (Name:'fill_sign_list'; Title:'List Fill & Sign items'; Description:'Read visible items on a page and their displayed rectangles.';
       Arguments:'doc:i page:i'; ReadOnly:True; Compact:False),
@@ -964,7 +964,7 @@ var
   Lease, Secondary: TPathLease;
   Path, Id, Pattern, Language, TextValue: string;
   Reply: TJSONObject;
-  HasImage: Boolean;
+  HasImage, Scan: Boolean;
 begin
   if Tool = 'fill_sign_date_format' then
   begin
@@ -1032,6 +1032,11 @@ begin
   end
   else if (Args.Find('format') <> nil) or (Args.Find('language') <> nil) then
     raise EPdf.Create('Date formatting applies to dates');
+  Scan := Args.Get('scan', False);
+  if (Scan or (Args.Find('sensitivity') <> nil)) and (Args.Find('path') = nil) then
+    raise EPdf.Create('Choose a signature photo path for scanning');
+  if (Args.Find('sensitivity') <> nil) and not Scan then
+    raise EPdf.Create('Ink sensitivity applies when scanning a signature photo');
   HasImage := (Args.Find('path') <> nil) or (Args.Find('image_data') <> nil);
   if HasImage or (Args.Find('strokes') <> nil) then
   begin
@@ -1045,11 +1050,14 @@ begin
   begin
     Path := ResolvePath(Args.Strings['path'], False, False, Lease, Secondary);
     try
-      Mark.Image := ReadSignatureImage(ReadBytes(Path, 4 * 1024 * 1024, Lease <> nil));
+      Data := ReadBytes(Path, SignaturePhotoBytes, Lease <> nil);
     finally
       Lease.Free;
       Secondary.Free;
     end;
+    if Scan then
+      Data := ScanSignaturePhoto(Data, IntArg(Args, 'sensitivity', SignatureInkSensitivity, 0, 100), FCancelled);
+    Mark.Image := ReadSignatureImage(Data);
   end
   else if Args.Find('image_data') <> nil then
   begin

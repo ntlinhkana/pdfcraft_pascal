@@ -23,6 +23,7 @@ type
   TScanCleanCancelled = function: Boolean of object;
   EPdfScanCancelled = class(EPdf);
   TCameraImageOperation = (cioDetect, cioStraighten);
+  TSignatureImageOperation = (sioPrepare, sioFramed, sioAutomatic);
 
 function DefaultScanCleanOptions: TScanCleanOptions;
 function CleanScannedPages(Doc: TPdfDocument; const Pages: TIntArray;
@@ -30,6 +31,8 @@ function CleanScannedPages(Doc: TPdfDocument; const Pages: TIntArray;
 function ScanCleanSummary(const Report: TScanCleanReport): string;
 function ProcessCameraImage(const Image: TPixels; Operation: TCameraImageOperation;
   Level, Mode: Integer; const Parameters: RawByteString; Cancel: TScanCleanCancelled): RawByteString;
+function ProcessSignatureImage(const Samples: TBytes; Width, Height, Sensitivity: Integer;
+  Operation: TSignatureImageOperation; const Parameters: RawByteString; Cancel: TScanCleanCancelled): RawByteString;
 
 implementation
 
@@ -49,6 +52,9 @@ const
   RGBJPEG = 5;
   DetectCameraCorners = 6;
   StraightenCameraPhoto = 7;
+  PreviewSignature = 8;
+  ScanSignatureFrame = 9;
+  ScanSignatureAuto = 10;
   NoChange = 0;
   ImageChanged = 1;
   ImageInvalid = 2;
@@ -85,7 +91,7 @@ type
     procedure EnsureMapping(Bytes: LongWord);
     procedure ReadReply(var Buffer; Size: LongWord; Deadline: QWord);
     function Transform(Samples: Pointer; SampleBytes: LongWord; Width, Height,
-      Kind, Level, Flags: Integer; const Parameters: RawByteString): RawByteString;
+      Kind, Level, Flags: Integer; const Parameters: RawByteString; MinReplyBytes: LongWord = 0): RawByteString;
   public
     constructor Create(Cancelled: TScanCleanCancelled);
     destructor Destroy; override;
@@ -135,7 +141,7 @@ begin
   if not AssignProcessToJobObject(FJob, FProcess.ProcessHandle) then RaiseLastOSError;
   ReadReply(Ready, SizeOf(Ready), GetTickCount64 + 10000);
   FBusy := False;
-  if (Ready[0] <> 'P') or (Ready[1] <> 'C') or (Ready[2] <> 'S') or (Ready[3] <> '2') then
+  if (Ready[0] <> 'P') or (Ready[1] <> 'C') or (Ready[2] <> 'S') or (Ready[3] <> '3') then
     raise EPdf.Create('The scan image worker has an incompatible protocol version');
 end;
 
@@ -204,7 +210,7 @@ begin
 end;
 
 function TScanWorker.Transform(Samples: Pointer; SampleBytes: LongWord;
-  Width, Height, Kind, Level, Flags: Integer; const Parameters: RawByteString): RawByteString;
+  Width, Height, Kind, Level, Flags: Integer; const Parameters: RawByteString; MinReplyBytes: LongWord): RawByteString;
 var
   Request: TScanRequest;
   Reply: TScanReply;
@@ -216,7 +222,7 @@ begin
   Result := '';
   CheckCancelled(FCancelled);
   InputSize := Int64(SampleBytes) + Length(Parameters);
-  Capacity := Max(InputSize, Int64(Width) * Height * 3 + 131072);
+  Capacity := Max(Int64(MinReplyBytes), Max(InputSize, Int64(Width) * Height * 3 + 131072));
   if (SampleBytes = 0) or (Capacity > MaxWorkerBytes) then
     raise EScanImage.Create('the image exceeds the cleanup buffer limit');
   EnsureMapping(Capacity);
@@ -310,6 +316,23 @@ begin
   try
     Result := Worker.Transform(Pointer(Image.BGRA), Length(Image.BGRA), Image.Width, Image.Height,
       CameraCommands[Operation], Level, Mode, Parameters);
+  finally
+    ReleaseWorker(Worker, not Worker.FBusy);
+  end;
+end;
+
+function ProcessSignatureImage(const Samples: TBytes; Width, Height, Sensitivity: Integer;
+  Operation: TSignatureImageOperation; const Parameters: RawByteString; Cancel: TScanCleanCancelled): RawByteString;
+const
+  SignatureCommands: array[TSignatureImageOperation] of Integer = (PreviewSignature, ScanSignatureFrame, ScanSignatureAuto);
+  ReplyBytes: array[TSignatureImageOperation] of LongWord = (16 * 1024 * 1024 + 24, 4 * 1024 * 1024, 4 * 1024 * 1024);
+var
+  Worker: TScanWorker;
+begin
+  Worker := AcquireWorker(Cancel);
+  try
+    Result := Worker.Transform(Pointer(Samples), Length(Samples), Width, Height,
+      SignatureCommands[Operation], Sensitivity, 0, Parameters, ReplyBytes[Operation]);
   finally
     ReleaseWorker(Worker, not Worker.FBusy);
   end;
