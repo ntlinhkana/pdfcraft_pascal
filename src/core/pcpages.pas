@@ -30,7 +30,7 @@ function PageDestination(Q: TQPdf; Page: TQObj): TQObj;
 
 implementation
 
-uses FGL, Math;
+uses FGL, Math, pcpagelabels;
 
 type
   TObjectMap = specialize TFPGMap<Int64, TQObj>;
@@ -85,25 +85,6 @@ begin
     if Seen[P] then raise EPdf.Create('A page can appear only once in a selection');
     Seen[P] := True;
   end;
-end;
-
-procedure SetLabels(Q: TQPdf; const Labels: TStringArray);
-var
-  Root, Entries, Item: TQObj;
-  I: Integer;
-begin
-  if Length(Labels) = 0 then Exit;
-  Root := Q.NewDict;
-  Entries := Q.NewArray;
-  Q.Put(Root, '/Nums', Entries);
-  for I := 0 to High(Labels) do
-  begin
-    Item := Q.NewDict;
-    Q.Put(Item, '/P', Q.NewText(Labels[I]));
-    Q.Add(Entries, Q.NewInt(I));
-    Q.Add(Entries, Item);
-  end;
-  Q.Put(Q.Root, '/PageLabels', Root);
 end;
 
 procedure CollectNames(Q: TQPdf; Node: TQObj; Names: TStringList; Depth: Integer);
@@ -455,7 +436,8 @@ var
   Q: TQPdf;
   Pages: TObjectMap;
   Names, OutNames: TStringList;
-  Labels: TStringArray;
+  Ranges: TPageLabelRanges;
+  Labels: TPageLabelOutput;
   Outlines, OldOutlines, Page: TQObj;
   I, Budget, Visible: Integer;
   Identity: Boolean;
@@ -468,14 +450,15 @@ begin
   if Identity then Exit(Doc.Bytes);
   Q := Doc.OpenObjects;
   try
-    Labels := nil;
-    if Q.Has(Q.Root, '/PageLabels') then
-    begin
-      SetLength(Labels, Length(Order));
-      for I := 0 to High(Order) do Labels[I] := Doc.PageLabel(Order[I]);
-    end;
+    if FullOutput or (Length(Order) <> Doc.PageCount) then Ranges := ReadPageLabelRanges(Q);
     AdjustPageTree(Q, Order);
-    SetLabels(Q, Labels);
+    if FullOutput then
+    begin
+      Labels := Default(TPageLabelOutput);
+      AppendPageLabels(Labels, Ranges, Order);
+      WritePageLabels(Q, Labels);
+    end
+    else if Length(Order) <> Doc.PageCount then AdjustDeletedPageLabels(Q, Ranges, Order);
     if Length(Order) <> Doc.PageCount then
     begin
       Pages := PageMap(Q);
@@ -550,26 +533,16 @@ end;
 function InsertBlankPdf(Doc: TPdfDocument; BeforePage: Integer; Width, Height: Double): TBytes;
 var
   Q: TQPdf;
-  Labels: TStringArray;
-  I, Shift: Integer;
+  Labels: TQObj;
 begin
   Doc.Require(pcAssemble);
   if (BeforePage < 1) or (BeforePage > Doc.PageCount + 1) or (Doc.PageCount >= MaxPages) then
     raise EPdf.Create('Insertion position is out of range');
   Q := Doc.OpenObjects;
   try
-    if Q.Has(Q.Root, '/PageLabels') then
-    begin
-      SetLength(Labels, Doc.PageCount + 1);
-      for I := 1 to Doc.PageCount do
-      begin
-        Shift := Ord(I >= BeforePage);
-        Labels[I + Shift - 1] := Doc.PageLabel(I);
-      end;
-      Labels[BeforePage - 1] := IntToStr(BeforePage);
-      SetLabels(Q, Labels);
-    end;
+    Labels := DetachPageLabels(Q);
     AddBlank(Q, BeforePage, Width, Height);
+    if Labels <> 0 then Q.Put(Q.Root, '/PageLabels', Labels);
     Result := Q.Edited;
   finally
     Q.Free;
@@ -932,8 +905,9 @@ var
   Pdfs: array of TQPdf;
   Dest: TQPdf;
   Destinations, Attachments: TStringList;
-  Labels: TStringArray;
-  I, J, Posn, Total: Integer;
+  Labels: TPageLabelOutput;
+  SourcePages: TIntArray;
+  I, Posn, Total: Integer;
   Outlines: TQObj;
   KnownNames: TFieldNames;
 begin
@@ -953,7 +927,7 @@ begin
       if Total > MaxPages then raise EPdf.Create('Combined PDF exceeds the page limit');
       Pdfs[I] := Docs[I].OpenObjects;
     end;
-    SetLength(Labels, Total);
+    Labels := Default(TPageLabelOutput);
     Dest := Pdfs[0];
     Outlines := OutlineRoot(Dest);
     Destinations := TStringList.Create;
@@ -967,18 +941,17 @@ begin
     Posn := 1;
     for I := 0 to High(Docs) do
     begin
-      ImportDocument(Dest, Pdfs[I], AllPages(Docs[I].PageCount), Posn,
+      SourcePages := AllPages(Docs[I].PageCount);
+      AppendPageLabels(Labels, ReadPageLabelRanges(Pdfs[I]), SourcePages);
+      if I = 0 then DetachPageLabels(Dest);
+      ImportDocument(Dest, Pdfs[I], SourcePages, Posn,
         Titles[I], Outlines, Destinations, Attachments, KnownNames);
-      for J := 1 to Docs[I].PageCount do
-      begin
-        Labels[Posn - 1] := Docs[I].PageLabel(J);
-        Inc(Posn);
-      end;
+      Inc(Posn, Length(SourcePages));
     end;
     if Destinations.Count > 0 then WriteNameTree(Dest, '/Dests', Destinations);
     if Attachments.Count > 0 then WriteNameTree(Dest, '/EmbeddedFiles', Attachments);
     Dest.Put(Dest.Root, '/Outlines', Outlines);
-    SetLabels(Dest, Labels);
+    WritePageLabels(Dest, Labels);
     Dest.BeginWrite;
     qpdf_set_preserve_encryption(Dest.Handle, 0);
     Result := Dest.EndWrite;
@@ -998,8 +971,7 @@ var
   SourcePages: TIntArray;
   Outlines: TQObj;
   Destinations, Attachments: TStringList;
-  Labels: TStringArray;
-  I, Shift: Integer;
+  Labels: TQObj;
 begin
   Doc.Require(pcAssemble);
   Source.Require(pcCopy);
@@ -1020,19 +992,13 @@ begin
     Attachments := NameTree(Dest, '/EmbeddedFiles');
     Outlines := Dest.Key(Dest.Root, '/Outlines');
     if not Dest.IsDict(Outlines) then Outlines := OutlineRoot(Dest);
+    Labels := DetachPageLabels(Dest);
     ImportDocument(Dest, Src, SourcePages, BeforePage, SourceTitle, Outlines,
       Destinations, Attachments, nil, Doc <> Source);
     if Destinations.Count > 0 then WriteNameTree(Dest, '/Dests', Destinations);
     if Attachments.Count > 0 then WriteNameTree(Dest, '/EmbeddedFiles', Attachments);
     if Dest.Has(Outlines, '/First') then Dest.Put(Dest.Root, '/Outlines', Outlines);
-    SetLength(Labels, Doc.PageCount + Subset.PageCount);
-    for I := 1 to Doc.PageCount do
-    begin
-      Shift := Ord(I >= BeforePage) * Subset.PageCount;
-      Labels[I + Shift - 1] := Doc.PageLabel(I);
-    end;
-    for I := 1 to Subset.PageCount do Labels[BeforePage + I - 2] := Subset.PageLabel(I);
-    SetLabels(Dest, Labels);
+    if Labels <> 0 then Dest.Put(Dest.Root, '/PageLabels', Labels);
     Result := Dest.Edited;
   finally
     Attachments.Free;
