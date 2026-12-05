@@ -7,7 +7,7 @@ interface
 uses Classes, SysUtils, Types, Controls, Graphics, Forms, StdCtrls, ExtCtrls,
   ComCtrls, Dialogs, Menus, ActnList, LCLType, LMessages, fpjson, pcbase, pcdocument, pcsession,
   pccommands, pccontrol, pcview, pcgrid, pcdialogs, pcsettings, pcedits, pcchrome, pcbookmarktree, pcreviewpanel, pcfind,
-  pctoolbaredit;
+  pctoolbaredit, pcworkbenchstate;
 
 type
   TDesktopAction = (daOpen, daNew, daSave, daSaveAs, daClose, daReopen, daReveal,
@@ -1387,20 +1387,18 @@ end;
 
 procedure TMainWindow.FitSidePanels(Sender: TObject);
 var
-  Available, ToolsWidth, InspectorWidth, Excess, Reduced: Integer;
+  Available, ToolsWidth, InspectorWidth: Integer;
 begin
   if (FPreferredTools <= 0) or (FPreferredInspector <= 0) then Exit;
   ToolsWidth := FPreferredTools;
   InspectorWidth := FPreferredInspector;
-  // Keep a readable column when the window narrows. The user's preferred
-  // widths stay available when the window grows or the other panel closes.
-  if FTools.Visible and FInspector.Visible then
+  // Keep a readable document column whenever either rail is open. The pure
+  // sizing rule also clamps a panel restored from an oversized old profile.
+  if FTools.Visible or FInspector.Visible then
   begin
-    Available := ScaleFormTo96(FBody.ClientWidth - FInspectorRail.Width) - 360;
-    Excess := Max(0, ToolsWidth + InspectorWidth - Available);
-    Reduced := Min(Excess, Max(0, ToolsWidth - 182));
-    Dec(ToolsWidth, Reduced);
-    InspectorWidth := Max(Min(InspectorWidth, 200), InspectorWidth - (Excess - Reduced));
+    Available := ScaleFormTo96(FBody.ClientWidth - FInspectorRail.Width);
+    FitWorkbenchPanels(Available, ToolsWidth, InspectorWidth, 182, 200, 360,
+      FTools.Visible, FInspector.Visible, ToolsWidth, InspectorWidth);
   end;
   FTools.Width := Scale96ToForm(ToolsWidth);
   FInspector.Width := Scale96ToForm(InspectorWidth);
@@ -2828,6 +2826,9 @@ begin
     'select': FQuickTools.SelectTool(Ord(daSelect));
     'hand': FQuickTools.SelectTool(Ord(daHand));
     'note': FQuickTools.SelectTool(Ord(daNote));
+    'highlight': FQuickTools.SelectTool(Ord(daHighlight));
+    'underline': FQuickTools.SelectTool(Ord(daUnderline));
+    'strikeout': FQuickTools.SelectTool(Ord(daStrikeout));
     'ink': FQuickTools.SelectTool(Ord(daInk));
     'freehand_highlight': FQuickTools.SelectTool(Ord(daFreehandHighlight));
     'edit content': FQuickTools.SelectTool(Ord(daEditContent));

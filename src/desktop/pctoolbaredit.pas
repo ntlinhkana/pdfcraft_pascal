@@ -70,7 +70,7 @@ type
 
 implementation
 
-uses Math, LCLType;
+uses Math, LCLType, pcworkbenchstate;
 
 type
   TToolbarSlot = class(TChromeButton)
@@ -312,12 +312,39 @@ end;
 
 procedure TQuickToolbar.SelectTool(Id: Integer);
 var
-  I: Integer;
+  I, Root, Chosen: Integer;
+  Slot: TChromeButton;
 begin
+  // A grouped slot remembers the last alternative chosen from its menu. Rust's
+  // rail does this through LastUsed; keep the same behaviour in the LCL slot by
+  // rebinding the fixed button's action and accessible label to the active item.
+  Root := Id;
+  for I := 0 to High(FCommands) do
+    if Length(FCommands[I].Alternatives) > 0 then
+      for Chosen in FCommands[I].Alternatives do
+        if Chosen = Id then
+        begin
+          Root := I;
+          Break;
+        end;
+  if (Root >= 0) and (Root <= High(FCommands)) and
+    (Length(FCommands[Root].Alternatives) > 0) then
+  begin
+    Slot := FFixedSlots[Root];
+    if Slot <> nil then
+    begin
+      Chosen := ToolbarGroupCommand(Root, Root, Id, FCommands[Root].Alternatives);
+      Slot.Action := FCommands[Chosen].Action;
+      Slot.Glyph := FCommands[Chosen].Glyph;
+      Slot.AccessibleName := FCommands[Chosen].LabelText;
+      Slot.Hint := FCommands[Chosen].LabelText;
+      Slot.Selected := True;
+    end;
+  end;
   for I := 0 to High(FSlots) do
     if FSlots[I] <> nil then FSlots[I].Selected := I = Id;
   for I := 0 to High(FFixedSlots) do
-    if FFixedSlots[I] <> nil then FFixedSlots[I].Selected := I = Id;
+    if (FFixedSlots[I] <> nil) and (I <> Root) then FFixedSlots[I].Selected := I = Id;
 end;
 
 procedure TQuickToolbar.MakeEditor;
