@@ -66,7 +66,7 @@ function WinAnsiHex(const S: string): RawByteString;
 
 implementation
 
-uses Windows, Math, DateUtils, pcpages, pcformappearance;
+uses Windows, Math, DateUtils, pcpages, pcpagelabels, pcformappearance;
 
 function SaveObjects(Doc: TPdfDocument; Q: TQPdf; const Changed: TQObjects): TBytes;
 begin
@@ -200,35 +200,12 @@ begin
 end;
 
 function SetPageLabelPdf(Doc: TPdfDocument; Page: Integer; const LabelText: string): TBytes;
-var
-  Q: TQPdf;
-  Labels, Nums, Item, Root: TQObj;
-  I: Integer;
-  S: string;
 begin
   Doc.Require(pcAssemble);
   if (Page < 1) or (Page > Doc.PageCount) then raise EPdf.Create('Page number is out of range');
   if (LabelText = '') or (Length(LabelText) > 1024) then raise EPdf.Create('A page label is required');
   if LabelText = Doc.PageLabel(Page) then Exit(Doc.Bytes);
-  Q := Doc.OpenObjects;
-  try
-    Root := Q.Root;
-    Labels := Q.NewDict;
-    Nums := Q.NewArray;
-    for I := 1 to Doc.PageCount do
-    begin
-      if I = Page then S := LabelText else S := Doc.PageLabel(I);
-      Item := Q.NewDict;
-      Q.Put(Item, '/P', Q.NewText(S));
-      Q.Add(Nums, Q.NewInt(I - 1));
-      Q.Add(Nums, Item);
-    end;
-    Q.Put(Labels, '/Nums', Nums);
-    Q.Put(Root, '/PageLabels', Labels);
-    Result := SaveObjects(Doc, Q, TQObjects.Create(Root));
-  finally
-    Q.Free;
-  end;
+  Result := NumberPagesPdf(Doc, Page, Page, 'none', LabelText, 1);
 end;
 
 function ProtectPdf(Doc: TPdfDocument; const UserPass, OwnerPass: UTF8String;

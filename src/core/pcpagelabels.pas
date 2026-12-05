@@ -4,7 +4,11 @@ unit pcpagelabels;
 
 interface
 
-uses SysUtils, pcbase, pcqpdf, pcqpdfapi;
+uses SysUtils, pcbase, pcqpdf, pcqpdfapi, pcdocument;
+
+const
+  NumberingStyles: array[0..5] of string = ('decimal', 'lower-roman', 'upper-roman',
+    'lower-alpha', 'upper-alpha', 'none');
 
 type
   TPageLabelRange = record
@@ -25,6 +29,9 @@ procedure AppendPageLabels(var Output: TPageLabelOutput; const Ranges: TPageLabe
   const Selection: TIntArray);
 procedure WritePageLabels(Q: TQPdf; const Output: TPageLabelOutput);
 procedure AdjustDeletedPageLabels(Q: TQPdf; const Ranges: TPageLabelRanges; const Kept: TIntArray);
+function NumberPagesPdf(Doc: TPdfDocument; FromPage, ToPage: Integer;
+  const Style, Prefix: string; StartNumber: Int64): TBytes;
+function NumberingPreview(FromPage, ToPage: Integer; const Style, Prefix: string; StartNumber: Int64): string;
 
 implementation
 
@@ -33,6 +40,8 @@ uses Math, FGL;
 const
   MaxRangeWork = 400000;
   MaxPrefixBytes = 4 * 1024 * 1024;
+  MaxLabelBytes = 1024;
+  StyleNames: array[0..5] of string = ('/D', '/r', '/R', '/a', '/A', '');
 
 function DetachPageLabels(Q: TQPdf): TQObj;
 begin
@@ -228,6 +237,147 @@ begin
     AddRange(OutLabels, Value);
   end;
   WritePageLabels(Q, OutLabels);
+end;
+
+function NewSection(StartPage: Integer; const Style, Prefix: string; First: Int64): TPageLabelRange;
+var
+  I: Integer;
+begin
+  if (First < 1) or (First > High(LongWord)) then raise EPdf.Create('The first page number is out of range');
+  if Length(Prefix) > MaxLabelBytes then raise EPdf.Create('The page number prefix exceeds 1024 UTF-8 bytes');
+  Result.StartPage := StartPage;
+  Result.First := First;
+  Result.Prefix := Prefix;
+  for I := Low(NumberingStyles) to High(NumberingStyles) do
+    if Style = NumberingStyles[I] then
+    begin
+      Result.Style := StyleNames[I];
+      Exit;
+    end;
+  raise EPdf.Create('Choose a supported page numbering style');
+end;
+
+function SectionLabel(const Range: TPageLabelRange; Page: Integer): string;
+const
+  Ones: array[0..9] of string = ('','I','II','III','IV','V','VI','VII','VIII','IX');
+  Tens: array[0..9] of string = ('','X','XX','XXX','XL','L','LX','LXX','LXXX','XC');
+  Hundreds: array[0..9] of string = ('','C','CC','CCC','CD','D','DC','DCC','DCCC','CM');
+var
+  N, Copies: Int64;
+  Numeral: string;
+begin
+  if Range.Style = '' then Exit(Range.Prefix);
+  if Range.First > Int64(High(LongWord)) - (Page - Range.StartPage) then
+    raise EPdf.Create('The page numbers exceed the supported integer range');
+  N := Range.First + (Page - Range.StartPage);
+  if (N < 1) or (N > High(LongWord)) then raise EPdf.Create('The page numbers exceed the supported integer range');
+  if Range.Style = '/D' then Numeral := IntToStr(N)
+  else if (Range.Style = '/A') or (Range.Style = '/a') then
+  begin
+    Copies := (N - 1) div 26 + 1;
+    if Copies > MaxLabelBytes - Length(Range.Prefix) then raise EPdf.Create('An alphabetic page label exceeds 1024 UTF-8 bytes');
+    Numeral := StringOfChar(Chr(Ord('A') + (N - 1) mod 26), Copies);
+  end
+  else begin
+    Copies := N div 1000;
+    if Copies > MaxLabelBytes - Length(Range.Prefix) then raise EPdf.Create('A Roman page label exceeds 1024 UTF-8 bytes');
+    Numeral := StringOfChar('M', Copies) + Hundreds[N div 100 mod 10] + Tens[N div 10 mod 10] + Ones[N mod 10];
+  end;
+  if (Range.Style = '/r') or (Range.Style = '/a') then Numeral := LowerCase(Numeral);
+  Result := Range.Prefix + Numeral;
+  if Length(Result) > MaxLabelBytes then raise EPdf.Create('A page label exceeds 1024 UTF-8 bytes');
+end;
+
+procedure CheckSection(const Range: TPageLabelRange; LastPage: Integer);
+const
+  RomanDigitLength: array[0..9] of Integer = (0, 1, 2, 3, 2, 1, 2, 3, 4, 2);
+var
+  I: Integer;
+  N, Last: Int64;
+begin
+  if LastPage < Range.StartPage then Exit;
+  SectionLabel(Range, LastPage);
+  if (Range.Style <> '/r') and (Range.Style <> '/R') then Exit;
+  Last := Range.First + LastPage - Range.StartPage;
+  if Length(Range.Prefix) + Last div 1000 + 12 <= MaxLabelBytes then Exit;
+  // Any earlier complete thousand has a smaller longest numeral than the latest
+  // complete thousand. Only that thousand and the final partial one can overflow.
+  for I := Max(Range.StartPage, LastPage - Integer(Last mod 1000) - 1000) to LastPage - 1 do
+  begin
+    N := Range.First + I - Range.StartPage;
+    if Length(Range.Prefix) + N div 1000 + RomanDigitLength[N div 100 mod 10] +
+      RomanDigitLength[N div 10 mod 10] + RomanDigitLength[N mod 10] > MaxLabelBytes then
+      raise EPdf.Create('A Roman page label exceeds 1024 UTF-8 bytes');
+  end;
+end;
+
+function NumberingPreview(FromPage, ToPage: Integer; const Style, Prefix: string; StartNumber: Int64): string;
+var
+  Range: TPageLabelRange;
+begin
+  if (FromPage < 1) or (ToPage < FromPage) then raise EPdf.Create('The first page must precede or equal the last page');
+  Range := NewSection(FromPage, Style, Prefix, StartNumber);
+  CheckSection(Range, ToPage);
+  Result := SectionLabel(Range, FromPage);
+  if FromPage < ToPage then Result := Result + ', ' + SectionLabel(Range, FromPage + 1);
+  if FromPage + 1 < ToPage then Result := Result + UTF8String(' … ') + SectionLabel(Range, ToPage);
+end;
+
+function NumberPagesPdf(Doc: TPdfDocument; FromPage, ToPage: Integer;
+  const Style, Prefix: string; StartNumber: Int64): TBytes;
+var
+  Q: TQPdf;
+  Old: TPageLabelRanges;
+  Output: TPageLabelOutput;
+  Updated, Following, Physical: TPageLabelRange;
+  I, LastPage: Integer;
+begin
+  Doc.Require(pcAssemble);
+  if (FromPage < 1) or (ToPage < FromPage) or (ToPage > Doc.PageCount) then
+    raise EPdf.Create('Choose a page range within the document');
+  Updated := NewSection(FromPage, Style, Prefix, StartNumber);
+  Physical := NewSection(1, 'decimal', '', 1);
+  Q := Doc.OpenObjects;
+  try
+    Old := ReadPageLabelRanges(Q);
+    Output := Default(TPageLabelOutput);
+    Output.HasLabels := True;
+    Following := Physical;
+    if (FromPage > 1) and ((Length(Old) = 0) or (Old[0].StartPage > 1)) then AddRange(Output, Physical);
+    for I := 0 to High(Old) do
+    begin
+      if Old[I].StartPage > ToPage + 1 then Break;
+      if Old[I].StartPage < FromPage then AddRange(Output, Old[I]);
+      Following := Old[I];
+    end;
+    AddRange(Output, Updated);
+    if ToPage < Doc.PageCount then
+    begin
+      if Following.Style <> '' then
+      begin
+        if Following.First > Int64(High(LongWord)) - (ToPage + 1 - Following.StartPage) then
+          raise EPdf.Create('The following page number exceeds the supported integer range');
+        Inc(Following.First, ToPage + 1 - Following.StartPage);
+      end;
+      Following.StartPage := ToPage + 1;
+      AddRange(Output, Following);
+      for I := 0 to High(Old) do
+        if Old[I].StartPage > ToPage + 1 then AddRange(Output, Old[I]);
+    end;
+    for I := 0 to Output.Used - 1 do
+    begin
+      LastPage := Doc.PageCount;
+      if I + 1 < Output.Used then LastPage := Min(LastPage, Output.Ranges[I + 1].StartPage - 1);
+      CheckSection(Output.Ranges[I], LastPage);
+    end;
+    if (Output.Used = 1) and (Output.Ranges[0].Style = '/D') and (Output.Ranges[0].Prefix = '') and
+      (Output.Ranges[0].First = 1) then Output.HasLabels := False;
+    if not Output.HasLabels and not Q.Has(Q.Root, '/PageLabels') then Exit(Doc.Bytes);
+    WritePageLabels(Q, Output);
+    Result := Q.Edited;
+  finally
+    Q.Free;
+  end;
 end;
 
 end.

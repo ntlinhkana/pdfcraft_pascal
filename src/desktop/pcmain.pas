@@ -32,7 +32,7 @@ type
     daCommentAuthor, daFillInitials, daFillText, daFillDate, daFillCheck, daFillCross,
     daFillDot, daFillLine, daFillLock, daFillPreferences, daFillMove, daPrintArea, daPreviousView,
     daNextView, daEnhanceScan, daScrollSpeed, daA11yAlt, daFindReplace, daShortcuts, daSecurityInfo, daEditToolbar,
-    daPreferences, daFreehandHighlight, daPresentation, daEnhanceCamera);
+    daPreferences, daFreehandHighlight, daPresentation, daEnhanceCamera, daNumberPages);
   TChromeButtonArray = array of TChromeButton;
   TToolMode = (tmAll, tmRead, tmEdit, tmConvert, tmSign);
   TDesktopScreenMode = (smWindowed, smFullMenu, smPresentation);
@@ -337,7 +337,7 @@ implementation
 uses Windows, Math, StrUtils, LCLProc, Registry, Clipbrd, ShellApi, LCLIntf, Win32Int, Base64, pcpages, pcocr, pcocrview,
   pcwindowframe, pcprinting, pcextradialogs, pcforms, pcicons, pcgeometry, pcredactview, pcinitialview, pcprintview, pcsource,
   pcpreferences,
-  pcfillmarks, pcfilldialog, pcscanclean, pcscancleanview, pcmpedittext, pccameraview;
+  pcfillmarks, pcfilldialog, pcscanclean, pcscancleanview, pcmpedittext, pccameraview, pcnumberpages;
 
 type
   TArtworkMenuAction = (amMove, amRotate, amRotateAngle, amFlipHorizontal, amFlipVertical,
@@ -376,7 +376,7 @@ const
     'Place line', 'Lock Fill & Sign items', 'Fill & Sign settings…', 'Move or resize placed item…', 'Print selected area',
     'Previous view', 'Next view', 'Enhance scanned file…', 'Scroll speed…', 'Add alternate text…', 'Find and replace',
     'Keyboard shortcuts…', 'Security settings', 'Edit toolbar', 'Preferences', 'Freehand-Highlight',
-    'Full screen mode', 'Enhance camera image…');
+    'Full screen mode', 'Enhance camera image…', 'Number pages…');
 
   HomeTools: array[0..18] of TDesktopAction = (
     daExportText, daTypedSignature, daEditContent, daNew, daCombine, daOrganize,
@@ -441,7 +441,7 @@ const
     'sign.fill.cross', 'sign.fill.dot', 'sign.fill.line', 'sign.fill.lock', 'sign.fill.preferences', 'sign.fill.move',
     'doc.print-area', 'view.previous_view', 'view.next_view', 'ocr.enhance', 'view.scroll_speed', 'a11y.alt_text',
     'edit.replace', 'help.shortcuts', 'doc.security-settings', 'ui.edit-toolbar', 'ui.preferences',
-    'comment.freehand_highlight', 'view.full_screen', 'ocr.enhance_camera');
+    'comment.freehand_highlight', 'view.full_screen', 'ocr.enhance_camera', 'page.number');
   LayoutNames: array[TViewLayout] of string = ('continuous', 'single', 'two-up', 'two-up-continuous',
     'two-up-cover', 'two-up-continuous-cover');
   ScrollSpeedNames: array[TScrollSpeed] of string = ('Slow', 'Normal', 'Fast');
@@ -725,7 +725,7 @@ begin
   Sub := MakeMenuItem(FMenu, EditGroup, '&Pages');
   Put(Sub, [daOrganize, daRotatePages, daDeletePages, daMoveEarlier, daMoveLater,
     daDuplicatePages, daReversePages, daReplacePages, daInsertBlank, daInsertPdf,
-    daCombine, daExtract, daSplit, daPageLabel, daCrop,
+    daCombine, daExtract, daSplit, daNumberPages, daPageLabel, daCrop,
     daAddBookmark, daEditBookmark, daDeleteBookmark]);
   Sub := MakeMenuItem(FMenu, EditGroup, '&Review');
   Put(Sub, [daSelect, daHand, daNote, daHighlight, daFreehandHighlight, daUnderline, daStrikeout, daSquare,
@@ -765,7 +765,7 @@ begin
     daCommentImport, daCommentExport, daCommentExportSelected, daCommentAuthor] do
     MakeMenuItem(FReviewMenu, FReviewMenu.Items, '').Action := FActions[A];
   for A in [daRotatePages, daDeletePages, daDuplicatePages, daReversePages, daReplacePages,
-    daExtract, daInsertBlank, daInsertPdf, daCrop] do
+    daExtract, daInsertBlank, daInsertPdf, daNumberPages, daCrop] do
     MakeMenuItem(FPageMenu, FPageMenu.Items, '').Action := FActions[A];
 end;
 
@@ -2265,7 +2265,7 @@ begin
         daCombine: Add([daCombine, daInsertPdf]);
         daOrganize: Add([daOrganize, daRotatePages, daDeletePages, daMoveEarlier, daMoveLater,
           daDuplicatePages, daReversePages, daReplacePages, daInsertBlank, daInsertPdf,
-          daExtract, daSplit, daPageLabel, daCrop]);
+          daExtract, daSplit, daNumberPages, daPageLabel, daCrop]);
         daNote: Add([daNote, daHighlight, daUnderline, daStrikeout, daTextBox, daInk, daLine,
           daSquare, daCircle, daReply, daEditComment, daDeleteComment, daFlatten]);
         daOcr: Add([daOcr, daOcrFolder, daEnhanceScan, daEnhanceCamera]);
@@ -2760,7 +2760,7 @@ begin
     daReveal, daRenameTab, daReloadFile: Result := S.Path <> '';
     daRevisions: Result := Length(S.SavedBytes) > 0;
     daCopy, daExportPng, daExportText, daAttachment, daOpenAttachment: Result := pcCopy in S.Doc.Access.Allowed;
-    daRotatePages, daMoveEarlier, daMoveLater, daInsertBlank, daInsertPdf, daPageLabel, daDeletePages,
+    daRotatePages, daMoveEarlier, daMoveLater, daInsertBlank, daInsertPdf, daPageLabel, daNumberPages, daDeletePages,
     daCrop, daAddBookmark, daEditBookmark, daDeleteBookmark, daDuplicatePages, daReplacePages:
       Result := pcAssemble in S.Doc.Access.Allowed;
     daEnhanceCamera: Result := [pcModify, pcAssemble] <= S.Doc.Access.Allowed;
@@ -3986,6 +3986,7 @@ end;
 procedure TMainWindow.MutatePages(CommandAction: TDesktopAction);
 var
   Pages: TIntArray;
+  Options: TJSONObject;
   Fields: TDialogFields;
   Files: TStringArray;
   S: TPdfSession;
@@ -4056,6 +4057,12 @@ begin
         Fields := TDialogFields.Create(Field('Label', S.Doc.PageLabel(FViewer.Page)));
         if EditFields(Self, 'Set page label', Fields, 'Apply') then
           Apply('page_set_label', TJSONObject.Create(['page', FViewer.Page, 'label', Fields[0].Value]));
+      end;
+    daNumberPages:
+      if NumberPagesDialog(Self, FTheme, S.Doc.PageCount, FViewer.Page, Pages, Options) then
+      begin
+        Options.Add('doc', S.Number);
+        Apply('page_number', Options);
       end;
   end;
 end;
@@ -4766,7 +4773,7 @@ begin
         if FOrganizing then FReading := False;
       end;
     daRotatePages, daDeletePages, daMoveEarlier, daMoveLater, daInsertBlank, daInsertPdf, daPageLabel,
-    daReversePages, daDuplicatePages, daReplacePages:
+    daReversePages, daDuplicatePages, daReplacePages, daNumberPages:
       MutatePages(CommandAction);
     daCombine: Combine;
     daCompare: CompareFiles;

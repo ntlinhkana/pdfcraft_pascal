@@ -75,10 +75,11 @@ implementation
 uses Math, Types, StrUtils, JSONParser, JSONScanner, Base64, pcpages, pcedits, pccontent, pcraster,
   pcstructure, pcprinting, pcsign, pcforms, pcrevisions, pcgeometry, pcartwork, pcformdata,
   pcredact, pcinitialview, pcoffice, pcfieldedit, pcqpdf, pcqpdfapi, pcannotdata, pcxfa, pcsource,
-  pcredactsearch, pcfillmarks, pcscanclean, pcdecorative, pcformtags, pcmpedittext, pccamera;
+  pcredactsearch, pcfillmarks, pcscanclean, pcdecorative, pcformtags, pcmpedittext, pccamera,
+  pcpagelabels;
 
 const
-  ToolSpecs: array[0..37] of TToolSpec = (
+  ToolSpecs: array[0..38] of TToolSpec = (
     (Name:'doc_open'; Title:'Open PDF'; Description:'Open a PDF in the current workspace.';
       Arguments:'path:s! password:s'; ReadOnly:False; Compact:True),
     (Name:'doc_create'; Title:'Create PDF'; Description:'Create a blank PDF or convert a text, image, or Office file.';
@@ -114,6 +115,9 @@ const
       Arguments:'doc:i'; ReadOnly:True; Compact:False),
     (Name:'page_set_label'; Title:'Set a page label'; Description:'Set the label of one page, preserving other labels.';
       Arguments:'doc:i page:i! label:s!'; ReadOnly:False; Compact:False),
+    (Name:'page_number'; Title:'Number pages';
+      Description:'Label a range of pages using decimal, Roman, alphabetic or prefix-only numbering. Later pages keep their labels. Undoable.';
+      Arguments:'doc:i! from:i! to:i! style:s prefix:s start:i'; ReadOnly:False; Compact:False),
     (Name:'text_extract'; Title:'Extract text'; Description:'Extract text and logical page labels for the requested pages.';
       Arguments:'doc:i page:i pages:p'; ReadOnly:True; Compact:True),
     (Name:'text_find'; Title:'Find text'; Description:'Search pages for text and return match coordinates in PDF points.';
@@ -3563,6 +3567,10 @@ begin
     'page_set_label':
       Session.Change('Set page label', SetPageLabelPdf(Session.Doc,
         IntArg(Args, 'page', 1, 1, Session.Doc.PageCount), Args.Strings['label']));
+    'page_number':
+      Session.Change('Number pages', NumberPagesPdf(Session.Doc,
+        IntArg(Args, 'from', 1, 1, Session.Doc.PageCount), IntArg(Args, 'to', 1, 1, Session.Doc.PageCount),
+        Args.Get('style', 'decimal'), Args.Get('prefix', ''), Args.Get('start', Int64(1))));
     'layer_set':
       Session.Change('Change layer visibility', SetLayerPdf(Session.Doc,
         IntArg(Args, 'index', 0, 1, 10000), Args.Booleans['visible']));
