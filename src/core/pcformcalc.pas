@@ -23,7 +23,7 @@ type
     constructor Create;
     destructor Destroy; override;
     procedure RegisterField(Q: TQPdf; Field, Kids: TQObj; const Name: string);
-    procedure Apply(Q: TQPdf; Form: TQObj; var PixelBudget: Int64);
+    procedure Apply(Q: TQPdf; Form: TQObj; var PixelBudget: Int64; var Changed: Boolean);
   end;
 
 procedure UpdateFilledAppearances(Q: TQPdf; Form, Field: TQObj; var PixelBudget: Int64);
@@ -412,7 +412,7 @@ begin
   if string(qpdf_get_pdf_version(Q.Handle)) < '1.4' then Q.Put(Q.Root, '/Version', Q.NewName('/1.4'));
 end;
 
-procedure TFormCalculations.Apply(Q: TQPdf; Form: TQObj; var PixelBudget: Int64);
+procedure TFormCalculations.Apply(Q: TQPdf; Form: TQObj; var PixelBudget: Int64; var Changed: Boolean);
 var
   Order: TQObj;
   Names: TStringList;
@@ -546,6 +546,7 @@ var
     Q.Put(Entry.Field, '/V', Q.NewText(Text));
     if Q.Has(Entry.Field, '/RV') then Q.Remove(Entry.Field, '/RV');
     UpdateFilledAppearances(Q, Form, Entry.Field, PixelBudget);
+    Changed := True;
   end;
 
 begin

@@ -79,7 +79,7 @@ uses Math, Types, StrUtils, JSONParser, JSONScanner, Base64, pcpages, pcedits, p
   pcpagelabels, pcsignaturephoto;
 
 const
-  ToolSpecs: array[0..38] of TToolSpec = (
+  ToolSpecs: array[0..39] of TToolSpec = (
     (Name:'doc_open'; Title:'Open PDF'; Description:'Open a PDF in the current workspace.';
       Arguments:'path:s! password:s'; ReadOnly:False; Compact:True),
     (Name:'doc_create'; Title:'Create PDF'; Description:'Create a blank PDF or convert a text, image, or Office file.';
@@ -156,6 +156,8 @@ const
       Arguments:'doc:i values:o field:s value:s'; ReadOnly:False; Compact:False),
     (Name:'form_clear'; Title:'Clear form'; Description:'Reset editable fields to their document-defined default values.';
       Arguments:'doc:i'; ReadOnly:False; Compact:False),
+    (Name:'form_reset'; Title:'Reset form fields'; Description:'Restore all fields or selected named fields to their defaults. Undoable.';
+      Arguments:'doc:i! fields:a'; ReadOnly:False; Compact:False),
     (Name:'comment_list'; Title:'Comments'; Description:'List markup, replies, and review states. Filter by text, author, type, or status.';
       Arguments:'doc:i page:i all:b include_history:b query:s author:s type:s status:s marked:b'; ReadOnly:True; Compact:False),
     (Name:'comment_add'; Title:'Add comment'; Description:'Add markup or a reply. rect and points use PDF user space. strokes uses displayed page points from the top left for ink or freehand_highlight.';
@@ -3596,7 +3598,13 @@ begin
         Session.Change('Fill form field', SetFormPdf(Session.Doc, Args.Strings['field'], Args.Strings['value'], False));
       end;
     'form_clear':
-      Session.Change('Clear form', SetFormPdf(Session.Doc, '', '', True));
+      Session.Change('Clear form', ResetFormFieldsPdf(Session.Doc, nil));
+    'form_reset':
+      begin
+        A := nil;
+        if Args.Find('fields') <> nil then A := Args.Arrays['fields'];
+        Session.Change('Clear form', ResetFormFieldsPdf(Session.Doc, A));
+      end;
     else raise EPdf.Create('Unknown tool ' + Tool);
   end;
   Result := SessionSummary(Session);

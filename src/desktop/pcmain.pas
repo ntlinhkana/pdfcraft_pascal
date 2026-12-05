@@ -4243,6 +4243,8 @@ var
   F: TFormField;
   S: TPdfSession;
   Url: string;
+  ResetFields: TJSONArray;
+  Arguments: TJSONObject;
 begin
   Result := False;
   S := ActiveSession;
@@ -4268,7 +4270,23 @@ begin
       (Y >= F.Bounds.Bottom) and (Y <= F.Bounds.Top) then
     begin
       FViewer.Page := Page;
-      if (F.Kind = 1) and IsResetFormButton(S.Doc, Page, F.Name) then DispatchAction(daClearForm)
+      if (F.Kind = 1) and TryResetFormButton(S.Doc, Page, F.Name, X, Y, ResetFields) then
+      begin
+        try
+          S.Doc.Require(pcForm);
+          if ConfirmPdfAction(Self, 'Reset form fields', 'Restore the fields this button controls to their defaults?',
+            'Reset fields', 'Cancel', False, FTheme) <> mrYes then Exit(True);
+          Arguments := TJSONObject.Create(['doc', S.Number]);
+          if ResetFields <> nil then
+          begin
+            Arguments.Add('fields', ResetFields);
+            ResetFields := nil;
+          end;
+          Apply('form_reset', Arguments);
+        finally
+          ResetFields.Free;
+        end;
+      end
       else if (F.Kind = 7) and (F.Value = '') then EditSignature(daSignCertificate, F.Name)
       else if F.Kind in [2..6] then EditField(Page, F);
       Exit(True);
