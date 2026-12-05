@@ -3,6 +3,8 @@
 import ctypes
 from ctypes import wintypes
 import io
+from itertools import combinations
+import math
 import struct
 import sys
 import zlib
@@ -10,11 +12,15 @@ import zlib
 from PIL import Image, ImageChops, ImageFilter, ImageMath, ImageOps
 
 
-READY = b"PCS1"
+READY = b"PCS2"
 REQUEST = struct.Struct("<Q7I")
 REPLY = struct.Struct("<2I")
 UNCHANGED, CHANGED, IMAGE_ERROR = range(3)
 GRAY, RGB, BITONAL, JPEG_GRAY, JPEG_RGB = range(1, 6)
+DETECT_CORNERS, STRAIGHTEN_PHOTO = 6, 7
+ORIGINAL, COLOUR, GREYSCALE, BLACK_WHITE = range(4)
+QUAD = struct.Struct("<8d")
+CAMERA_IMAGE = struct.Struct("<4I")
 EDGE_SHADOWS, DESPECKLE = 1, 2
 MAX_PIXELS = 32_000_000
 MAX_BYTES = 128 * 1024 * 1024
@@ -191,6 +197,213 @@ def enhance(data, width, height, kind, level, flags):
     return zlib.compress(image.tobytes(), 6)
 
 
+def ordered_corners(points):
+    if not all(math.isfinite(x) and math.isfinite(y) for x, y in points):
+        raise ValueError("the corners are out of range")
+    cx = sum(x for x, _ in points) / 4
+    cy = sum(y for _, y in points) / 4
+    ring = sorted(points, key=lambda p: math.atan2(p[1] - cy, p[0] - cx))
+    span = max(x for x, _ in ring) - min(x for x, _ in ring)
+    rise = max(y for _, y in ring) - min(y for _, y in ring)
+    turns = [(b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
+             for a, b, c in zip(ring, ring[1:] + ring[:1], ring[2:] + ring[:2])]
+    largest = max(span, rise) ** 2
+    if min(turns) <= largest * 1e-9 or sum(turns) <= largest * 2e-6:
+        raise ValueError("the four corners must form a convex quadrilateral")
+
+    def corner_score(i):
+        tl, tr, bl = ring[i], ring[(i + 1) % 4], ring[i - 1]
+        return (tl[0] + bl[0]) / span + (tl[1] + tr[1]) / rise
+
+    top_left = min(range(4), key=corner_score)
+    return ring[top_left:] + ring[:top_left]
+
+
+def edge_lines(image):
+    # Work on downsampled luminance. Keeping the Sobel response signed gives
+    # each vote a direction and suppresses lines through unrelated edges.
+    gray = image.convert("L")
+    gray.thumbnail((360, 360), Image.Resampling.BOX)
+    gray = gray.filter(ImageFilter.GaussianBlur(0.9))
+    w, h = gray.size
+    gx = gray.filter(ImageFilter.Kernel((3, 3), (-1, 0, 1, -2, 0, 2, -1, 0, 1), 8, 128)).tobytes()
+    gy = gray.filter(ImageFilter.Kernel((3, 3), (1, 2, 1, 0, 0, 0, -1, -2, -1), 8, 128)).tobytes()
+    strengths = [math.hypot(x - 128, y - 128) for x, y in zip(gx, gy)]
+    threshold = max(3.0, sorted(strengths)[w * h * 98 // 100] / 4)
+    directions = bytearray([255]) * (w * h)
+    trig = [(math.cos(math.radians(a)), math.sin(math.radians(a))) for a in range(180)]
+    votes = {}
+    for y in range(2, h - 2):
+        for x in range(2, w - 2):
+            i = y * w + x
+            strength = strengths[i]
+            if strength < threshold:
+                continue
+            dx, dy = gx[i] - 128, gy[i] - 128
+            step = round(dx / strength) + round(dy / strength) * w
+            if strength < max(strengths[i - step], strengths[i + step]):
+                continue
+            angle = round(math.degrees(math.atan2(dy, dx))) % 180
+            directions[i] = angle
+            for t in range(angle - 6, angle + 7):
+                t %= 180
+                cos, sin = trig[t]
+                key = t, round(x * cos + y * sin)
+                votes[key] = votes.get(key, 0) + strength
+    lines = []
+    minimum = max(votes.values(), default=0) * 0.08
+    for (angle, rho), weight in sorted(votes.items(), key=lambda pair: -pair[1]):
+        if weight < minimum or len(lines) == 24:
+            break
+        if any((abs(angle - t) <= 6 and abs(rho - r) <= 6)
+               or (abs(angle - t) >= 174 and abs(rho + r) <= 6) for t, r in lines):
+            continue
+        lines.append((angle, rho))
+    return w, h, directions, trig, lines
+
+
+def detect_corners(image):
+    if min(image.size) < 16:
+        return None
+    w, h, directions, trig, lines = edge_lines(image)
+
+    def crossing(a, b):
+        c1, s1, r1 = a
+        c2, s2, r2 = b
+        det = c1 * s2 - s1 * c2
+        if abs(det) < 0.1:
+            return None
+        return (r1 * s2 - r2 * s1) / det, (c1 * r2 - c2 * r1) / det
+
+    def intersection(a, b):
+        return crossing((*trig[a[0]], a[1]), (*trig[b[0]], b[1]))
+
+    def edge_samples(a, b):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        length = math.hypot(dx, dy)
+        nx, ny = -dy / length, dx / length
+        angle = math.degrees(math.atan2(ny, nx)) % 180
+        count = min(90, max(8, int(length / 2)))
+        samples = []
+        for i in range(count):
+            t = 0.05 + 0.9 * (i + 0.5) / count
+            x, y = a[0] + dx * t, a[1] + dy * t
+            for offset in (0, 1, -1, 2, -2):
+                px, py = round(x + nx * offset), round(y + ny * offset)
+                if 0 <= px < w and 0 <= py < h:
+                    direction = directions[py * w + px]
+                    if direction != 255 and abs((direction - angle + 90) % 180 - 90) <= 22:
+                        samples.append((px, py))
+                        break
+        return samples, count
+
+    def refine(corners):
+        fitted = []
+        for a, b in zip(corners, corners[1:] + corners[:1]):
+            samples, _ = edge_samples(a, b)
+            if len(samples) < 6:
+                return corners
+            mean_x = sum(x for x, _ in samples) / len(samples)
+            mean_y = sum(y for _, y in samples) / len(samples)
+            centered = [(x - mean_x, y - mean_y) for x, y in samples]
+            angle = math.atan2(2 * sum(x * y for x, y in centered),
+                               sum(x * x - y * y for x, y in centered)) / 2
+            nx, ny = -math.sin(angle), math.cos(angle)
+            fitted.append((nx, ny, nx * mean_x + ny * mean_y))
+        refined = [crossing(first, last) for first, last in zip(fitted[-1:] + fitted[:-1], fitted)]
+        if any(p is None for p in refined):
+            return corners
+        try:
+            return ordered_corners(refined)
+        except ValueError:
+            return corners
+
+    horizontal = [line for line in lines if 45 <= line[0] <= 135]
+    vertical = [line for line in lines if line not in horizontal]
+    best, score = None, 0
+    for first, last in combinations(horizontal, 2):
+        for left, right in combinations(vertical, 2):
+            corners = [intersection(first, left), intersection(first, right),
+                       intersection(last, right), intersection(last, left)]
+            if any(p is None or not (-0.02 * w <= p[0] <= 1.02 * w and -0.02 * h <= p[1] <= 1.02 * h)
+                   for p in corners):
+                continue
+            try:
+                corners = ordered_corners(corners)
+            except ValueError:
+                continue
+            sides = tuple(zip(corners, corners[1:] + corners[:1]))
+            area = sum(a[0] * b[1] - a[1] * b[0] for a, b in sides) / 2
+            if area <= max(w * h * 0.12, score):
+                continue
+            support = []
+            for a, b in sides:
+                samples, count = edge_samples(a, b)
+                amount = len(samples) / count
+                if amount < 0.55:
+                    break
+                support.append(amount)
+            if len(support) == 4 and (value := area * (sum(support) / 4) ** 2) > score:
+                best, score = corners, value
+    if best is None:
+        return None
+    return [coordinate for x, y in refine(best)
+            for coordinate in ((x + 0.5) * image.width / w, (y + 0.5) * image.height / h)]
+
+
+def straighten_photo(image, quad, level, look):
+    if not (0 <= level <= 100 and look in (ORIGINAL, COLOUR, GREYSCALE, BLACK_WHITE)):
+        raise ValueError("invalid camera cleanup settings")
+    a, b, c, d = ordered_corners(quad)
+    width = max(math.dist(a, b), math.dist(d, c))
+    height = max(math.dist(a, d), math.dist(b, c))
+    scale = min(1, math.sqrt(MAX_PIXELS / (width * height)), 32768 / max(width, height))
+    w, h = max(1, int(width * scale)), max(1, int(height * scale))
+    # Inverse homography maps Pillow's output coordinates into the photo.
+    dx1, dx2, dx3 = b[0] - c[0], d[0] - c[0], a[0] - b[0] + c[0] - d[0]
+    dy1, dy2, dy3 = b[1] - c[1], d[1] - c[1], a[1] - b[1] + c[1] - d[1]
+    det = dx1 * dy2 - dx2 * dy1
+    if abs(det) < 0.001:
+        raise ValueError("the four corners must enclose an area")
+    g = (dx3 * dy2 - dx2 * dy3) / det
+    k = (dx1 * dy3 - dx3 * dy1) / det
+    coeff = (((1 + g) * b[0] - a[0]) / w, ((1 + k) * d[0] - a[0]) / h, a[0],
+             ((1 + g) * b[1] - a[1]) / w, ((1 + k) * d[1] - a[1]) / h, a[1], g / w, k / h)
+    result = image.transform((w, h), Image.Transform.PERSPECTIVE, coeff,
+                             Image.Resampling.BILINEAR, fillcolor=(255, 255, 255))
+    strength = 50 if look == BLACK_WHITE else level
+    if strength and look != ORIGINAL:
+        result = Image.merge("RGB", [remove_background(channel, strength) for channel in result.split()])
+    if look in (COLOUR, GREYSCALE) and level >= 60:
+        remove_specks(result)
+    if look in (GREYSCALE, BLACK_WHITE):
+        result = result.convert("L")
+    if look == BLACK_WHITE:
+        limit = 255 * (0.45 + level * 0.004)
+        result = result.point([0 if value < limit else 255 for value in range(256)])
+        remove_specks(result)
+        return CAMERA_IMAGE.pack(w, h, 1, 1) + zlib.compress(result.convert("1", dither=Image.Dither.NONE).tobytes())
+    output = io.BytesIO()
+    result.save(output, "JPEG", quality=90)
+    return CAMERA_IMAGE.pack(w, h, 8, len(result.getbands())) + output.getvalue()
+
+
+def camera(data, width, height, kind, level, look):
+    header = QUAD.size if kind == STRAIGHTEN_PHOTO else 0
+    if not (1 < width <= 32768 and 1 < height <= 32768 and width * height <= MAX_PIXELS):
+        raise ValueError("the camera image exceeds the sample limit")
+    if len(data) != header + width * height * 4:
+        raise ValueError("the camera pixels do not match the page dimensions")
+    image = Image.frombytes("RGB", (width, height), memoryview(data)[header:], "raw", "BGRX")
+    if kind == DETECT_CORNERS:
+        corners = detect_corners(image)
+        return QUAD.pack(*corners) if corners is not None else None
+    coords = QUAD.unpack_from(data)
+    if any(abs(value) > max(width, height) * 4 for value in coords):
+        raise ValueError("the corners are out of range")
+    return straighten_photo(image, tuple(zip(coords[::2], coords[1::2])), level, look)
+
+
 def run():
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.MapViewOfFile.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t)
@@ -214,7 +427,11 @@ def run():
             address = kernel.MapViewOfFile(mapping, 0x0002, 0, 0, capacity)
             if not address:
                 raise ctypes.WinError(ctypes.get_last_error())
-            clean = enhance(ctypes.string_at(address, length), w, h, kind, level, flags)
+            data = ctypes.string_at(address, length)
+            if kind in (DETECT_CORNERS, STRAIGHTEN_PHOTO):
+                clean = camera(data, w, h, kind, level, flags)
+            else:
+                clean = enhance(data, w, h, kind, level, flags)
             if clean is None:
                 reply.write(REPLY.pack(UNCHANGED, 0))
             else:

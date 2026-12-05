@@ -38,6 +38,8 @@ Open **Compare files** from Home or the **File** menu. Pick both versions in the
 
 Use **Scan & OCR → Enhance scanned file** to reduce shadows or speckles in full-page scans without clearing their searchable text, links, or comments. Choose the pages and apply the cleanup. Undo restores the source scans.
 
+Open **Convert → Enhance camera image** to straighten a photographed document. Adjust the four corners in the preview, choose the appearance, then click **Enhance page**. Save keeps the change and Undo restores the original page. Automation exposes the same operation as `page_enhance_camera`.
+
 **Recognize text** supports Arabic, Chinese (Simplified), English, French, German, Hebrew, Japanese, vertical Japanese, Spanish and Vietnamese. Hold Ctrl when choosing languages for a multilingual scan. In automation, pass a language such as `eng+vie` to `ocr_recognize`.
 
 OCR skips pages that already contain text by default. Verify opens at the first page with recognized words and marks skipped pages in its page list. Use region OCR in Verify or set `allow_existing_text: true` in automation to recognize text on those pages. Each requested language model must load before recognition begins.

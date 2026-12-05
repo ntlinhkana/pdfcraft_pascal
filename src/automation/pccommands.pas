@@ -43,6 +43,7 @@ type
     function OcrWords(Args: TJSONObject): TJSONData;
     function ApplyOcrReview(Args: TJSONObject): TJSONData;
     function EnhanceScan(Args: TJSONObject): TJSONData;
+    function EnhanceCamera(Args: TJSONObject): TJSONData;
     function Content(const Tool: string; Args: TJSONObject): TJSONData;
     function Artwork(const Tool: string; Args: TJSONObject): TJSONData;
     function Structure(const Tool: string; Args: TJSONObject): TJSONData;
@@ -74,7 +75,7 @@ implementation
 uses Math, Types, StrUtils, JSONParser, JSONScanner, Base64, pcpages, pcedits, pccontent, pcraster,
   pcstructure, pcprinting, pcsign, pcforms, pcrevisions, pcgeometry, pcartwork, pcformdata,
   pcredact, pcinitialview, pcoffice, pcfieldedit, pcqpdf, pcqpdfapi, pcannotdata, pcxfa, pcsource,
-  pcredactsearch, pcfillmarks, pcscanclean, pcdecorative, pcformtags, pcmpedittext;
+  pcredactsearch, pcfillmarks, pcscanclean, pcdecorative, pcformtags, pcmpedittext, pccamera;
 
 const
   ToolSpecs: array[0..37] of TToolSpec = (
@@ -181,7 +182,7 @@ const
       Description:'Write a new redacted PDF. Set raster:false with a new path to remove marked PDF content and preserve unmarked text. Set raster:true to rebuild the PDF from covered page pixels.';
       Arguments:'doc:i path:s pages:p raster:b! dpi:i'; ReadOnly:False; Compact:False)
   );
-  OcrSpecs: array[0..5] of TToolSpec = (
+  OcrSpecs: array[0..6] of TToolSpec = (
     (Name:'ocr_languages'; Title:'OCR languages'; Description:'List installed recognition language models.';
       Arguments:''; ReadOnly:True; Compact:False),
     (Name:'ocr_recognize'; Title:'Recognize text'; Description:'Recognize scans, add a searchable text layer, or write a separate editable PDF.';
@@ -200,7 +201,10 @@ const
       Arguments:'doc:i! review:i! corrections:a output_mode:s out:s discard:b'; ReadOnly:False; Compact:False),
     (Name:'page_enhance_scan'; Title:'Enhance scanned file';
       Description:'Clean the scanned images on selected pages in place while preserving recognized text, comments and links.';
-      Arguments:'doc:i pages:p level:i edge_shadows:b despeckle:b'; ReadOnly:False; Compact:False)
+      Arguments:'doc:i pages:p level:i edge_shadows:b despeckle:b'; ReadOnly:False; Compact:False),
+    (Name:'page_enhance_camera'; Title:'Enhance camera image';
+      Description:'Straighten a photographed page using eight corner coordinates in displayed page points, or detect the edges automatically. Changes can be undone.';
+      Arguments:'doc:i page:i corners:a mode:s level:i'; ReadOnly:False; Compact:False)
   );
   ContentSpecs: array[0..20] of TToolSpec = (
     (Name:'content_list'; Title:'Page text objects'; Description:'List editable PDF text objects or aligned paragraphs on a page.';
@@ -3330,6 +3334,51 @@ begin
   end;
 end;
 
+function TPdfCommands.EnhanceCamera(Args: TJSONObject): TJSONData;
+var
+  Session: TPdfSession;
+  Corners: TCameraQuad;
+  Point: TCameraPoint;
+  Given, Used: TJSONArray;
+  I, Page, Level: Integer;
+  Mode: TCameraLook;
+  Detect: Boolean;
+  Info: TJSONObject;
+begin
+  Session := Document(Args);
+  Page := IntArg(Args, 'page', 1, 1, Session.Doc.PageCount);
+  Level := IntArg(Args, 'level', 0, 0, 100);
+  Mode := CameraLook(Args.Get('mode', 'colour'));
+  Corners := Default(TCameraQuad);
+  Detect := Args.Find('corners') = nil;
+  if not Detect then
+  begin
+    Given := Args.Arrays['corners'];
+    if Given.Count <> 8 then raise EPdf.Create('Supply four camera corners as eight numbers');
+    for I := Low(Corners) to High(Corners) do
+    begin
+      Corners[I].X := NumberAt(Given, I * 2);
+      Corners[I].Y := NumberAt(Given, I * 2 + 1);
+    end;
+  end;
+  Session.Change('Enhance camera image', EnhanceCameraPage(Session.Doc, Page, Corners, Detect, Mode, Level, FCancelled));
+  Info := SessionSummary(Session);
+  try
+    Used := TJSONArray.Create;
+    Info.Add('corners', Used);
+    for Point in Corners do
+    begin
+      Used.Add(Round(Point.X * 100) / 100);
+      Used.Add(Round(Point.Y * 100) / 100);
+    end;
+    Info.Add('detected', Detect);
+    Result := Info;
+    Info := nil;
+  finally
+    Info.Free;
+  end;
+end;
+
 function TPdfCommands.RunInternal(const Tool: string; Args: TJSONObject): TJSONData;
 var
   Session: TPdfSession;
@@ -3401,6 +3450,7 @@ begin
     'ocr_words': Exit(OcrWords(Args));
     'ocr_review_apply': Exit(ApplyOcrReview(Args));
     'page_enhance_scan': Exit(EnhanceScan(Args));
+    'page_enhance_camera': Exit(EnhanceCamera(Args));
     'doc_print', 'doc_print_preview': Exit(Printing(Tool, Args));
     'bookmark_add', 'bookmark_edit', 'bookmark_delete', 'attachment_add', 'attachment_delete',
     'doc_set_language', 'doc_initial_view', 'doc_sanitize', 'doc_compare', 'accessibility_check',

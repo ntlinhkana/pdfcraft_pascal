@@ -22,11 +22,14 @@ type
   end;
   TScanCleanCancelled = function: Boolean of object;
   EPdfScanCancelled = class(EPdf);
+  TCameraImageOperation = (cioDetect, cioStraighten);
 
 function DefaultScanCleanOptions: TScanCleanOptions;
 function CleanScannedPages(Doc: TPdfDocument; const Pages: TIntArray;
   const Options: TScanCleanOptions; Cancel: TScanCleanCancelled; out Report: TScanCleanReport): TBytes;
 function ScanCleanSummary(const Report: TScanCleanReport): string;
+function ProcessCameraImage(const Image: TPixels; Operation: TCameraImageOperation;
+  Level, Mode: Integer; const Parameters: RawByteString; Cancel: TScanCleanCancelled): RawByteString;
 
 implementation
 
@@ -44,6 +47,8 @@ const
   BitonalSamples = 3;
   GrayJPEG = 4;
   RGBJPEG = 5;
+  DetectCameraCorners = 6;
+  StraightenCameraPhoto = 7;
   NoChange = 0;
   ImageChanged = 1;
   ImageInvalid = 2;
@@ -79,6 +84,8 @@ type
     procedure DropMapping;
     procedure EnsureMapping(Bytes: LongWord);
     procedure ReadReply(var Buffer; Size: LongWord; Deadline: QWord);
+    function Transform(Samples: Pointer; SampleBytes: LongWord; Width, Height,
+      Kind, Level, Flags: Integer; const Parameters: RawByteString): RawByteString;
   public
     constructor Create(Cancelled: TScanCleanCancelled);
     destructor Destroy; override;
@@ -128,8 +135,8 @@ begin
   if not AssignProcessToJobObject(FJob, FProcess.ProcessHandle) then RaiseLastOSError;
   ReadReply(Ready, SizeOf(Ready), GetTickCount64 + 10000);
   FBusy := False;
-  if (Ready[0] <> 'P') or (Ready[1] <> 'C') or (Ready[2] <> 'S') or (Ready[3] <> '1') then
-    raise EPdf.Create('The scan cleanup worker has an incompatible protocol version');
+  if (Ready[0] <> 'P') or (Ready[1] <> 'C') or (Ready[2] <> 'S') or (Ready[3] <> '2') then
+    raise EPdf.Create('The scan image worker has an incompatible protocol version');
 end;
 
 destructor TScanWorker.Destroy;
@@ -196,33 +203,35 @@ begin
   end;
 end;
 
-function TScanWorker.Clean(const Input: RawByteString; Width, Height, Kind: Integer;
-  const Options: TScanCleanOptions): RawByteString;
+function TScanWorker.Transform(Samples: Pointer; SampleBytes: LongWord;
+  Width, Height, Kind, Level, Flags: Integer; const Parameters: RawByteString): RawByteString;
 var
   Request: TScanRequest;
   Reply: TScanReply;
   Handle: THandle;
   Deadline: QWord;
-  Capacity: Int64;
+  Capacity, InputSize: Int64;
   Reason: RawByteString;
 begin
   Result := '';
   CheckCancelled(FCancelled);
-  Capacity := Max(Int64(Length(Input)), Int64(Width) * Height * 3 + 131072);
-  if (Length(Input) = 0) or (Capacity > MaxWorkerBytes) then
+  InputSize := Int64(SampleBytes) + Length(Parameters);
+  Capacity := Max(InputSize, Int64(Width) * Height * 3 + 131072);
+  if (SampleBytes = 0) or (Capacity > MaxWorkerBytes) then
     raise EScanImage.Create('the image exceeds the cleanup buffer limit');
   EnsureMapping(Capacity);
-  Move(Input[1], FView^, Length(Input));
+  if Parameters <> '' then Move(Parameters[1], FView^, Length(Parameters));
+  Move(Samples^, (PByte(FView) + Length(Parameters))^, SampleBytes);
   if not DuplicateHandle(GetCurrentProcess, FMap, FProcess.ProcessHandle, @Handle, 0, False,
     DUPLICATE_SAME_ACCESS) then RaiseLastOSError;
   Request.Mapping := Handle;
   Request.Capacity := FCapacity;
-  Request.Length := Length(Input);
+  Request.Length := InputSize;
   Request.Width := Width;
   Request.Height := Height;
   Request.Kind := Kind;
-  Request.Level := Options.Level;
-  Request.Flags := Ord(Options.EdgeShadows) or (Ord(Options.Despeckle) shl 1);
+  Request.Level := Level;
+  Request.Flags := Flags;
   Deadline := GetTickCount64 + WorkerTimeout;
   FBusy := True;
   FProcess.Input.WriteBuffer(Request, SizeOf(Request));
@@ -241,7 +250,14 @@ begin
     FBusy := False;
     raise EScanImage.Create(Reason);
   end
-  else raise EPdf.Create('The scan cleanup worker returned an invalid image result');
+  else raise EPdf.Create('The scan image worker returned an invalid result');
+end;
+
+function TScanWorker.Clean(const Input: RawByteString; Width, Height, Kind: Integer;
+  const Options: TScanCleanOptions): RawByteString;
+begin
+  Result := Transform(Pointer(Input), Length(Input), Width, Height, Kind, Options.Level,
+    Ord(Options.EdgeShadows) or (Ord(Options.Despeckle) shl 1), '');
 end;
 
 function AcquireWorker(Cancel: TScanCleanCancelled): TScanWorker;
@@ -278,6 +294,25 @@ begin
     end;
   end;
   Worker.Free;
+end;
+
+function ProcessCameraImage(const Image: TPixels; Operation: TCameraImageOperation;
+  Level, Mode: Integer; const Parameters: RawByteString; Cancel: TScanCleanCancelled): RawByteString;
+const
+  CameraCommands: array[TCameraImageOperation] of Integer = (DetectCameraCorners, StraightenCameraPhoto);
+var
+  Worker: TScanWorker;
+begin
+  if (Image.Width <= 1) or (Image.Height <= 1) or (Int64(Image.Width) * Image.Height > MaxPixels) or
+    (Int64(Image.Width) * Image.Height * 4 <> Length(Image.BGRA)) then
+    raise EPdf.Create('Invalid camera image samples');
+  Worker := AcquireWorker(Cancel);
+  try
+    Result := Worker.Transform(Pointer(Image.BGRA), Length(Image.BGRA), Image.Width, Image.Height,
+      CameraCommands[Operation], Level, Mode, Parameters);
+  finally
+    ReleaseWorker(Worker, not Worker.FBusy);
+  end;
 end;
 
 function DefaultScanCleanOptions: TScanCleanOptions;

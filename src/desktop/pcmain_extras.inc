@@ -153,6 +153,26 @@ begin
   UpdateStatus(ScanCleanSummary(Report));
 end;
 
+procedure TMainWindow.EnhanceCamera;
+var
+  Session: TPdfSession;
+  Id: string;
+  Version: Integer;
+  Data: TBytes;
+begin
+  Session := ActiveSession;
+  if Session = nil then Exit;
+  Id := Session.Id;
+  Version := Session.Version;
+  if not RunCameraDialog(Self, FTheme, Session.Doc, FViewer.Page, Data) then Exit;
+  Session := FWorkspace.Find(Id);
+  if Session.Version <> Version then
+    raise EPdf.Create('The PDF changed during camera enhancement. Start the enhancement again.');
+  Session.Change('Enhance camera image', Data);
+  SyncView;
+  UpdateStatus('Camera image enhanced');
+end;
+
 procedure TMainWindow.ViewerEditText(Sender: TObject; Page, Number: Integer);
 var
   Items: TTextObjects;

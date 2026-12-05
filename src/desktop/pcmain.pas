@@ -32,7 +32,7 @@ type
     daCommentAuthor, daFillInitials, daFillText, daFillDate, daFillCheck, daFillCross,
     daFillDot, daFillLine, daFillLock, daFillPreferences, daFillMove, daPrintArea, daPreviousView,
     daNextView, daEnhanceScan, daScrollSpeed, daA11yAlt, daFindReplace, daShortcuts, daSecurityInfo, daEditToolbar,
-    daPreferences, daFreehandHighlight, daPresentation);
+    daPreferences, daFreehandHighlight, daPresentation, daEnhanceCamera);
   TChromeButtonArray = array of TChromeButton;
   TToolMode = (tmAll, tmRead, tmEdit, tmConvert, tmSign);
   TDesktopScreenMode = (smWindowed, smFullMenu, smPresentation);
@@ -286,6 +286,7 @@ type
     procedure SaveAttachment(OpenAfter: Boolean);
     procedure RecognizeScan(Folder: Boolean);
     procedure EnhanceScan;
+    procedure EnhanceCamera;
     procedure EditContent(CommandAction: TDesktopAction);
     procedure EditStructure(CommandAction: TDesktopAction);
     procedure PrintActive(Page: Integer; const Area: TPdfRect);
@@ -336,7 +337,7 @@ implementation
 uses Windows, Math, StrUtils, LCLProc, Registry, Clipbrd, ShellApi, LCLIntf, Win32Int, Base64, pcpages, pcocr, pcocrview,
   pcwindowframe, pcprinting, pcextradialogs, pcforms, pcicons, pcgeometry, pcredactview, pcinitialview, pcprintview, pcsource,
   pcpreferences,
-  pcfillmarks, pcfilldialog, pcscanclean, pcscancleanview, pcmpedittext;
+  pcfillmarks, pcfilldialog, pcscanclean, pcscancleanview, pcmpedittext, pccameraview;
 
 type
   TArtworkMenuAction = (amMove, amRotate, amRotateAngle, amFlipHorizontal, amFlipVertical,
@@ -375,7 +376,7 @@ const
     'Place line', 'Lock Fill & Sign items', 'Fill & Sign settings…', 'Move or resize placed item…', 'Print selected area',
     'Previous view', 'Next view', 'Enhance scanned file…', 'Scroll speed…', 'Add alternate text…', 'Find and replace',
     'Keyboard shortcuts…', 'Security settings', 'Edit toolbar', 'Preferences', 'Freehand-Highlight',
-    'Full screen mode');
+    'Full screen mode', 'Enhance camera image…');
 
   HomeTools: array[0..18] of TDesktopAction = (
     daExportText, daTypedSignature, daEditContent, daNew, daCombine, daOrganize,
@@ -389,9 +390,9 @@ const
     daEditContent, daChooseArtwork, daEditText, daFindReplace, daAddText, daAddImage, daAddLink, daDecorate, daOrganize, daCrop,
     daRotatePages, daDeletePages, daInsertBlank, daInsertPdf, daNote, daHighlight,
     daUnderline, daStrikeout, daLine, daSquare, daCircle, daInk, daTextBox, daLayer, daSanitize);
-  ConvertTools: array[0..12] of TDesktopAction = (
+  ConvertTools: array[0..13] of TDesktopAction = (
     daNew, daFromImage, daFromText, daFromClipboard, daCombine, daExtract,
-    daSplit, daOcr, daOcrFolder, daEnhanceScan, daExportPng, daExportText, daReduce);
+    daSplit, daOcr, daOcrFolder, daEnhanceScan, daEnhanceCamera, daExportPng, daExportText, daReduce);
   SignTools: array[0..16] of TDesktopAction = (
     daTypedSignature, daFillInitials, daFillText, daFillDate, daFillCheck, daFillCross, daFillDot, daFillLine,
     daFillMove, daFillLock, daFillPreferences, daSignCertificate, daVerifySignatures, daEditForm,
@@ -440,7 +441,7 @@ const
     'sign.fill.cross', 'sign.fill.dot', 'sign.fill.line', 'sign.fill.lock', 'sign.fill.preferences', 'sign.fill.move',
     'doc.print-area', 'view.previous_view', 'view.next_view', 'ocr.enhance', 'view.scroll_speed', 'a11y.alt_text',
     'edit.replace', 'help.shortcuts', 'doc.security-settings', 'ui.edit-toolbar', 'ui.preferences',
-    'comment.freehand_highlight', 'view.full_screen');
+    'comment.freehand_highlight', 'view.full_screen', 'ocr.enhance_camera');
   LayoutNames: array[TViewLayout] of string = ('continuous', 'single', 'two-up', 'two-up-continuous',
     'two-up-cover', 'two-up-continuous-cover');
   ScrollSpeedNames: array[TScrollSpeed] of string = ('Slow', 'Normal', 'Fast');
@@ -738,7 +739,7 @@ begin
     daAttachment, daOpenAttachment, daAddAttachment, daDeleteAttachment,
     daLanguage, daA11y, daA11yAlt, daSanitize, daReduce, daCompare, daExportPng, daExportText]);
   Sub := MakeMenuItem(FMenu, FileGroup, '&Scan');
-  Put(Sub, [daOcr, daOcrFolder, daEnhanceScan]);
+  Put(Sub, [daOcr, daOcrFolder, daEnhanceScan, daEnhanceCamera]);
   Group := NewGroup('&Window');
   Put(Group, [daReopen, daClose, daCloseAll, daReveal, daTools, daInspector, daFull]);
   Group := NewGroup('&Help');
@@ -2163,7 +2164,7 @@ begin
     daFromImage, daCombine, daSplit, daExtract: Result := IconPages;
     daOrganize, daCrop: Result := IconGrid;
     daNote, daTextBox: Result := IconComment;
-    daOcr, daOcrFolder, daEnhanceScan: Result := IconScan;
+    daOcr, daOcrFolder, daEnhanceScan, daEnhanceCamera: Result := IconScan;
     daProtect, daUnlock, daSanitize: Result := IconLock;
     daRedactArea, daRedactSearch, daRedactClear, daRedactExport: Result := IconStamp;
     daReduce: Result := IconCompress;
@@ -2196,7 +2197,7 @@ begin
       if Dark then Result := RGBToColor(245, 118, 182) else Result := RGBToColor(203, 32, 128);
     daNew, daReduce, daFromImage:
       if Dark then Result := RGBToColor(250, 119, 119) else Result := RGBToColor(218, 48, 54);
-    daOrganize, daOcr, daOcrFolder, daEnhanceScan:
+    daOrganize, daOcr, daOcrFolder, daEnhanceScan, daEnhanceCamera:
       if Dark then Result := RGBToColor(87, 202, 127) else Result := RGBToColor(26, 137, 78);
     daNote, daHighlight, daFreehandHighlight, daTextBox:
       if Dark then Result := RGBToColor(255, 175, 78) else Result := RGBToColor(183, 100, 16);
@@ -2267,7 +2268,7 @@ begin
           daExtract, daSplit, daPageLabel, daCrop]);
         daNote: Add([daNote, daHighlight, daUnderline, daStrikeout, daTextBox, daInk, daLine,
           daSquare, daCircle, daReply, daEditComment, daDeleteComment, daFlatten]);
-        daOcr: Add([daOcr, daOcrFolder, daEnhanceScan]);
+        daOcr: Add([daOcr, daOcrFolder, daEnhanceScan, daEnhanceCamera]);
         daProtect: Add([daProtect, daUnlock, daUnprotect, daSanitize]);
         daRedactArea: Add([daRedactArea, daRedactSearch, daRedactClear, daRedactExport]);
         daReduce: Add([daReduce, daSanitize]);
@@ -2762,6 +2763,7 @@ begin
     daRotatePages, daMoveEarlier, daMoveLater, daInsertBlank, daInsertPdf, daPageLabel, daDeletePages,
     daCrop, daAddBookmark, daEditBookmark, daDeleteBookmark, daDuplicatePages, daReplacePages:
       Result := pcAssemble in S.Doc.Access.Allowed;
+    daEnhanceCamera: Result := [pcModify, pcAssemble] <= S.Doc.Access.Allowed;
     daReversePages: Result := (pcAssemble in S.Doc.Access.Allowed) and (S.Doc.PageCount > 1);
     daExtract, daSplit: Result := [pcAssemble, pcCopy] <= S.Doc.Access.Allowed;
     daNote, daHighlight, daFreehandHighlight, daUnderline, daStrikeout, daSquare, daCircle, daLine, daInk, daTextBox,
@@ -4877,6 +4879,7 @@ begin
     daOcr: RecognizeScan(False);
     daOcrFolder: RecognizeScan(True);
     daEnhanceScan: EnhanceScan;
+    daEnhanceCamera: EnhanceCamera;
     daEditContent:
       begin
         FOrganizing := False;
