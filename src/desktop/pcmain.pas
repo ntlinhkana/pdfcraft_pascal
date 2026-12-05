@@ -338,7 +338,8 @@ implementation
 uses Windows, Math, StrUtils, LCLProc, Registry, Clipbrd, ShellApi, LCLIntf, Win32Int, Base64, pcpages, pcocr, pcocrview,
   pcwindowframe, pcprinting, pcextradialogs, pcforms, pcicons, pcgeometry, pcredactview, pcinitialview, pcprintview, pcsource,
   pcpreferences,
-  pcfillmarks, pcfilldialog, pcscanclean, pcscancleanview, pcmpedittext, pccameraview, pcnumberpages;
+  pcfillmarks, pcfilldialog, pcscanclean, pcscancleanview, pcmpedittext, pccameraview, pcnumberpages,
+  pcocroptions;
 
 type
   TArtworkMenuAction = (amMove, amRotate, amRotateAngle, amFlipHorizontal, amFlipVertical,
@@ -4577,65 +4578,45 @@ end;
 
 procedure TMainWindow.RecognizeScan(Folder: Boolean);
 var
-  Specifications: TDialogFields;
   Options: TOcrOptions;
-  Languages, Selected: TStringArray;
-  Pages, Initial: TIntArray;
+  Pages: TIntArray;
   Recognized: TOcrPages;
   RecognizedPage: TOcrPage;
-  Temp, Source, Destination, OutputMode: string;
-  PageNumber, I, Skipped: Integer;
+  Source, Destination, DocumentId: string;
+  PageCount, PageNumber, Version, Skipped: Integer;
   Session: TPdfSession;
-  SkipTextFiles: PBoolean;
-  Editable: Boolean;
+  Editable, AllowEditable: Boolean;
 begin
-  Options := DefaultOcrOptions;
-  Languages := AvailableOcrLanguages;
-  if Length(Languages) = 0 then raise EPdf.Create('No OCR language files were found in tessdata');
-  Initial := nil;
-  for I := 0 to High(Languages) do
-    if Languages[I] = Options.Language then Initial := TIntArray.Create(I + 1);
-  if not ChooseValues(Self, 'Recognize text', 'Recognition languages', Languages, Initial, Selected) then Exit;
-  if Length(Selected) = 0 then raise EPdf.Create('Choose at least one recognition language');
-  Options.Language := Selected[0];
-  for I := 1 to High(Selected) do Options.Language := Options.Language + '+' + Selected[I];
-  PageNumber := FViewer.Page;
-  Specifications := TDialogFields.Create(Field('DPI', IntToStr(Options.DPI)),
-    Field('Cleanup options', 'auto-rotate, deskew, denoise, binarize'));
-  SkipTextFiles := nil;
-  if Folder then SkipTextFiles := @Options.SkipTextFiles;
+  PageCount := 0;
+  PageNumber := 0;
+  Version := 0;
+  AllowEditable := False;
   if not Folder then
   begin
-    SetLength(Specifications, 3);
-    Specifications[2] := Field('Pages', IntToStr(PageNumber));
+    Session := ActiveSession;
+    if Session = nil then Exit;
+    Session.Doc.Require(pcModify);
+    DocumentId := Session.Id;
+    Version := Session.Version;
+    PageCount := Session.Doc.PageCount;
+    PageNumber := FViewer.Page;
+    AllowEditable := pcCopy in Session.Doc.Access.Allowed;
   end;
-  if not EditFields(Self, 'Recognize text', Specifications, 'Recognize',
-    'Also recognize pages that already have text', @Options.AllowExistingText,
-    'Skip files that already contain text', SkipTextFiles) then Exit;
-  Options.DPI := RequireInt(Specifications[0].Value, 'DPI', 72, 600);
-  Temp := ',' + StringReplace(LowerCase(Specifications[1].Value), ' ', '', [rfReplaceAll]) + ',';
-  Options.AutoRotate := Pos(',auto-rotate,', Temp) > 0;
-  Options.Deskew := Pos(',deskew,', Temp) > 0;
-  Options.Denoise := Pos(',denoise,', Temp) > 0;
-  Options.Binarize := Pos(',binarize,', Temp) > 0;
+  if not ConfigureOcr(Self, FTheme, FSettings.Data, Folder, PageCount, PageNumber, AllowEditable,
+    Options, Pages, Editable) then Exit;
   if Folder then
   begin
     Source := '';
     Destination := '';
     if not SelectDirectory('Select a folder of scanned PDFs', '', Source) then Exit;
     if not SelectDirectory('Select a different output folder', '', Destination) then Exit;
+    StoreOcrSelection(FSettings.Data, Options, Editable, True, AllowEditable);
     UpdateStatus(RunOcrFolder(Self, Source, Destination, Options));
     Exit;
   end;
-  Session := ActiveSession;
-  Pages := ParsePages(Specifications[2].Value, Session.Doc.PageCount);
-  Editable := False;
-  if pcCopy in Session.Doc.Access.Allowed then
-  begin
-    if not ChooseValue(Self, 'OCR output', 'Output type', 'Searchable PDF',
-      TStringArray.Create('Searchable PDF', 'Editable text PDF'), False, OutputMode) then Exit;
-    Editable := OutputMode = 'Editable text PDF';
-  end;
+  Session := FWorkspace.Find(DocumentId);
+  if Session.Version <> Version then raise EPdf.Create('The PDF changed while setting up recognition. Start OCR again.');
+  StoreOcrSelection(FSettings.Data, Options, Editable, False, AllowEditable);
   if ReviewScan(Self, FCommands, FSettings, Session, Pages, Options, FTheme, Editable, Recognized, Destination) then
   begin
     if Editable then OpenPath(Destination, FDefaultLayout)
