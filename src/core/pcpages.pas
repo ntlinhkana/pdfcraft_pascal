@@ -27,6 +27,8 @@ procedure WriteNameTree(Q: TQPdf; const Kind: string; Tree: TStringList);
 function OutlineRoot(Dest: TQPdf): TQObj;
 procedure AppendOutline(Dest: TQPdf; Parent, Item: TQObj);
 function PageDestination(Q: TQPdf; Page: TQObj): TQObj;
+function OpeningDestination(Q: TQPdf): TQObj;
+function PhysicalDestinationPage(Q: TQPdf; Destination: TQObj): Integer;
 
 implementation
 
@@ -159,20 +161,65 @@ begin
   Q.Put(Names, Kind, Q.Indirect(Leaf));
 end;
 
+function ExplicitDestination(Q: TQPdf; Value: TQObj; Names: TStringList): TQObj;
+var
+  Index, Depth: Integer;
+  OwnedNames: TStringList;
+begin
+  Result := 0;
+  OwnedNames := nil;
+  try
+    for Depth := 0 to 32 do
+    begin
+      if Q.IsArray(Value) then Exit(Value);
+      if Q.IsDict(Value) then Value := Q.Key(Value, '/D')
+      else if Q.IsName(Value) or Q.IsString(Value) then
+      begin
+        if Names = nil then
+        begin
+          OwnedNames := NameTree(Q, '/Dests');
+          Names := OwnedNames;
+        end;
+        Index := Names.IndexOf(Q.TextValue(Value));
+        if Index < 0 then Exit;
+        Value := TQObj(PtrUInt(Names.Objects[Index]));
+      end
+      else Exit;
+    end;
+  finally
+    OwnedNames.Free;
+  end;
+end;
+
+function OpeningDestination(Q: TQPdf): TQObj;
+var
+  Action: TQObj;
+begin
+  Action := Q.Key(Q.Root, '/OpenAction');
+  if Q.IsDict(Action) and (Q.NameValue(Q.Key(Action, '/S')) <> '/GoTo') then Exit(0);
+  Result := ExplicitDestination(Q, Action, nil);
+end;
+
+function PhysicalDestinationPage(Q: TQPdf; Destination: TQObj): Integer;
+var
+  Target: TQObj;
+  I: Integer;
+begin
+  Result := 0;
+  Target := Q.Item(Destination, 0);
+  if Q.ObjId(Target) <= 0 then Exit;
+  for I := 1 to Q.PageCount do
+    if Q.SameObject(Q.Page(I), Target) then Exit(I);
+end;
+
 function MapDest(Dest, Src: TQPdf; Old: TQObj; Pages: TObjectMap;
   Names: TStringList): TQObj;
 var
-  NameIndex, PageIndex, I: Integer;
+  PageIndex, I: Integer;
   NewPage, Value: TQObj;
 begin
   Result := 0;
-  if Src.IsName(Old) or Src.IsString(Old) then
-  begin
-    NameIndex := Names.IndexOf(Src.TextValue(Old));
-    if NameIndex < 0 then Exit;
-    Old := TQObj(PtrUInt(Names.Objects[NameIndex]));
-  end;
-  if Src.IsDict(Old) then Old := Src.Key(Old, '/D');
+  Old := ExplicitDestination(Src, Old, Names);
   if Src.Count(Old) < 2 then Exit;
   PageIndex := Pages.IndexOf(RefId(Src, Src.Item(Old, 0)));
   if PageIndex < 0 then Exit;
@@ -439,7 +486,7 @@ var
   Ranges: TPageLabelRanges;
   Labels: TPageLabelOutput;
   Outlines, OldOutlines, Page: TQObj;
-  I, Budget, Visible: Integer;
+  I, Budget, Visible, OpenPage: Integer;
   Identity: Boolean;
 begin
   Doc.Require(pcAssemble);
@@ -451,6 +498,20 @@ begin
   Q := Doc.OpenObjects;
   try
     if FullOutput or (Length(Order) <> Doc.PageCount) then Ranges := ReadPageLabelRanges(Q);
+    if Length(Order) <> Doc.PageCount then
+    begin
+      OpenPage := PhysicalDestinationPage(Q, OpeningDestination(Q));
+      if OpenPage > 0 then
+      begin
+        for I in Order do
+          if I = OpenPage then
+          begin
+            OpenPage := 0;
+            Break;
+          end;
+        if OpenPage > 0 then Q.Remove(Q.Root, '/OpenAction');
+      end;
+    end;
     AdjustPageTree(Q, Order);
     if FullOutput then
     begin
