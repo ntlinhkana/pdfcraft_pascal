@@ -306,6 +306,7 @@ type
     function ViewAt(Index: Integer): TDocumentView;
     function AllowAction(CommandAction: TDesktopAction): Boolean;
     procedure PollControl(Sender: TObject);
+    procedure ControlReady(var Message: TLMessage); message ControlReadyMessage;
     procedure QueuedAction(Value: PtrInt);
     procedure QueuedChromeClick(Value: PtrInt);
     function ControlRequest(const Method: string; Params: TJSONObject): TJSONData;
@@ -584,7 +585,7 @@ begin
   if FUpdateTimer <> nil then FUpdateTimer.Enabled := False;
   if FControlTimer <> nil then FControlTimer.Enabled := False;
   FreeAndNil(FFindWorker);
-  FControl.Free;
+  FreeAndNil(FControl);
   FCommentScan.Free;
   FFillDraft.Free;
   FreeAndNil(FViewer);
@@ -613,6 +614,7 @@ begin
   inherited CreateWnd;
   if not SystemTitleBar then IntegrateCaption(Self);
   if FFindWorker <> nil then FFindWorker.NotifyWindow(Handle);
+  if FControl <> nil then FControl.NotifyWindow(Handle);
 end;
 
 function TMainWindow.SystemTitleBar: Boolean;
@@ -637,6 +639,7 @@ end;
 procedure TMainWindow.DestroyWnd;
 begin
   if FFindWorker <> nil then FFindWorker.NotifyWindow(0);
+  if FControl <> nil then FControl.NotifyWindow(0);
   inherited DestroyWnd;
 end;
 
@@ -5169,10 +5172,17 @@ end;
 procedure TMainWindow.StartControl(Port: Word; const TokenFile: string);
 begin
   FControl := TControlServer.Create(Port, TokenFile, @ControlRequest);
+  FControl.NotifyWindow(Handle);
   FControlTimer := TTimer.Create(Self);
-  FControlTimer.Interval := 30;
+  FControlTimer.Interval := 250;
   FControlTimer.OnTimer := @PollControl;
   FControlTimer.Enabled := True;
+end;
+
+procedure TMainWindow.ControlReady(var Message: TLMessage);
+begin
+  Message.Result := 0;
+  PollControl(nil);
 end;
 
 procedure TMainWindow.PollControl(Sender: TObject);

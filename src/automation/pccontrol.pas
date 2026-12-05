@@ -6,6 +6,9 @@ interface
 
 uses Classes, SysUtils, Windows, WinSock2, fpjson, pcbase;
 
+const
+  ControlReadyMessage = WM_USER + $1A5;
+
 type
   TControlHandler = function(const Method: string; Params: TJSONObject): TJSONData of object;
   TControlClient = record
@@ -20,6 +23,7 @@ type
     FToken, FTokenPath: string;
     FListener: TSocket;
     FStarted, FPolling: Boolean;
+    FWindow: HWND;
     FClients: array of TControlClient;
     FHandler: TControlHandler;
     procedure Accept;
@@ -28,6 +32,7 @@ type
   public
     constructor Create(Port: Word; const TokenPath: string; Handler: TControlHandler);
     destructor Destroy; override;
+    procedure NotifyWindow(Window: HWND);
     procedure Poll;
   end;
 
@@ -291,7 +296,9 @@ begin
     Client := WinSock2.accept(FListener, nil, nil);
     if Client = INVALID_SOCKET then Exit;
     NonBlocking := 1;
-    if ioctlsocket(Client, LongInt(FIONBIO), NonBlocking) <> 0 then
+    if ((FWindow <> 0) and
+        (WSAAsyncSelect(Client, FWindow, ControlReadyMessage, FD_READ or FD_WRITE or FD_CLOSE) <> 0)) or
+      ((FWindow = 0) and (ioctlsocket(Client, LongInt(FIONBIO), NonBlocking) <> 0)) then
     begin
       closesocket(Client);
       Exit;
@@ -301,6 +308,30 @@ begin
     FClients[I].Socket := Client;
     FClients[I].Started := GetTickCount64;
   end;
+end;
+
+procedure TControlServer.NotifyWindow(Window: HWND);
+var
+  Target: HWND;
+  ListenFor, ReadWrite: LongInt;
+  Client: TControlClient;
+begin
+  if Window = FWindow then Exit;
+  Target := Window;
+  ListenFor := FD_ACCEPT;
+  ReadWrite := FD_READ or FD_WRITE or FD_CLOSE;
+  if Target = 0 then
+  begin
+    Target := FWindow;
+    ListenFor := 0;
+    ReadWrite := 0;
+  end;
+  if WSAAsyncSelect(FListener, Target, ControlReadyMessage, ListenFor) <> 0 then
+    SocketFailure('Updating control listener notifications');
+  FWindow := Window;
+  for Client in FClients do
+    if WSAAsyncSelect(Client.Socket, Target, ControlReadyMessage, ReadWrite) <> 0 then
+      SocketFailure('Updating control client notifications');
 end;
 
 procedure TControlServer.CloseClient(Index: Integer);
@@ -412,7 +443,8 @@ begin
         Continue;
       end;
       Inc(FClients[I].Sent, N);
-      if (N = 0) or (FClients[I].Sent = Length(FClients[I].Output)) then CloseClient(I);
+      if (N = 0) or (FClients[I].Sent = Length(FClients[I].Output)) then CloseClient(I)
+      else if FWindow <> 0 then PostMessage(FWindow, ControlReadyMessage, 0, 0);
     end;
   finally
     FPolling := False;
