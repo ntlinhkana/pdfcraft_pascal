@@ -1414,18 +1414,22 @@ var
       else if Input.JSONType = jtString then InputText := Input.AsString
       else if Input.JSONType = jtNull then InputText := ''
       else raise EPdf.Create('Enter text for ' + Name);
-      if InputText = Q.TextValue(Q.InheritedKey(Item, '/V')) then Exit;
       if Length(InputText) > 65536 then raise EPdf.Create('The form value exceeds its size limit');
       MaxLen := Q.IntegerValue(Q.InheritedKey(Item, '/MaxLen'));
-      if (MaxLen > 0) and (Length(UTF8Decode(InputText)) > MaxLen) then
+      if (MaxLen > 0) and (FormTextLength(InputText) > MaxLen) then
         raise EPdf.Create('The text exceeds the field length limit');
+      ValidateTextField(Q, Item, Kids, Name, InputText);
+      if (InputText = Q.TextValue(Q.InheritedKey(Item, '/V'))) and not Q.Has(Item, '/RV') then Exit;
+      if Q.Has(Item, '/RV') then Q.Remove(Item, '/RV');
       FieldValue := Q.NewText(InputText);
     end
     else if Kind = '/Ch' then FieldValue := ChoiceValue(Item, Input, DefaultValue, Flags)
     else if Kind = '/Btn' then FieldValue := ButtonValue(Item, Kids, DefaultValue, Input, Flags)
     else if ResetAll then Exit
     else raise EPdf.Create('This form field type cannot be edited');
-    Q.Put(Item, '/V', FieldValue);
+    if (Kind = '/Tx') and (InputText = '') and Q.IsNull(Q.InheritedKey(Q.Key(Item, '/Parent'), '/V')) then
+      Q.Remove(Item, '/V')
+    else Q.Put(Item, '/V', FieldValue);
     if (Kind = '/Tx') or (Kind = '/Ch') then
       UpdateFilledAppearances(Q, Form, Item, PixelBudget);
     Changed := True;
