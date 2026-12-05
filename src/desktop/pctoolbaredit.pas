@@ -38,7 +38,9 @@ type
     function DropIndex(Sender: TObject; Y: Integer): Integer;
     procedure RebuildSlots;
     procedure RebuildList(Selected: Integer);
-    procedure SelectionChanged(Sender: TObject; User: Boolean);
+    procedure SelectCommand(Id: Integer);
+    procedure ExecuteCommand(Id: Integer);
+    procedure CommandButtonEnter(Sender: TObject);
     procedure CommandButtonClick(Sender: TObject);
     procedure CommandButtonMouseDown(Sender: TObject; Button: TMouseButton;
       Shift: TShiftState; X, Y: Integer);
@@ -483,7 +485,7 @@ var
 begin
   if FCommandScroll = nil then Exit;
   Query := UTF8Encode(UnicodeLowerCase(UTF8Decode(Trim(FSearch.Text))));
-  FSelectedId := Selected;
+  FSelectedId := -1;
   while FCommandScroll.ControlCount > 0 do FCommandScroll.Controls[0].Free;
   SetLength(FCommandButtons, 0);
   Sections := TStringList.Create;
@@ -533,21 +535,28 @@ begin
         Button.SetBounds(Scale96ToForm(4), Y, CommandWidth, Scale96ToForm(36));
         Button.Anchors := [akLeft, akTop, akRight];
         Button.OnClick := @CommandButtonClick;
+        Button.OnEnter := @CommandButtonEnter;
         Button.OnKeyDown := @FilterKey;
         Button.OnDragOver := @RemoveDragOver;
         Button.OnDragDrop := @RemoveDrop;
         Button.UseTheme(FTheme);
         SetLength(FCommandButtons, Length(FCommandButtons) + 1);
         FCommandButtons[High(FCommandButtons)] := Button;
+        if I = Selected then FSelectedId := I;
         Inc(Y, Scale96ToForm(40));
       end;
     end;
   finally
     Sections.Free;
   end;
-  if (FSelectedId < 0) and (Length(FCommandButtons) > 0) then
-    FSelectedId := FCommandButtons[0].Tag;
-  SelectionChanged(Self, False);
+  if FSelectedId < 0 then
+    for Button in FCommandButtons do
+      if Button.Enabled then
+      begin
+        FSelectedId := Button.Tag;
+        Break;
+      end;
+  SelectCommand(FSelectedId);
 end;
 
 procedure TQuickToolbar.CommandButtonMouseDown(Sender: TObject; Button: TMouseButton;
@@ -555,32 +564,42 @@ procedure TQuickToolbar.CommandButtonMouseDown(Sender: TObject; Button: TMouseBu
 begin
   if Button = mbLeft then
   begin
-    FSelectedId := TControl(Sender).Tag;
-    SelectionChanged(Sender, True);
+    SelectCommand(TControl(Sender).Tag);
     if Editing and CanPin(FSelectedId) then TControl(Sender).BeginDrag(False);
   end;
 end;
 
 procedure TQuickToolbar.CommandButtonClick(Sender: TObject);
-var
-  Id: Integer;
 begin
-  Id := TControl(Sender).Tag;
-  FSelectedId := Id;
-  SelectionChanged(Sender, True);
-  if (Id >= 0) and (Id <= High(FCommands)) and
-    (FCommands[Id].Action <> nil) and FCommands[Id].Action.Enabled then
-    FCommands[Id].Action.Execute;
+  ExecuteCommand(TControl(Sender).Tag);
 end;
 
-procedure TQuickToolbar.SelectionChanged(Sender: TObject; User: Boolean);
+procedure TQuickToolbar.CommandButtonEnter(Sender: TObject);
+begin
+  SelectCommand(TControl(Sender).Tag);
+end;
+
+procedure TQuickToolbar.ExecuteCommand(Id: Integer);
+begin
+  if (Id >= 0) and (Id <= High(FCommands)) and
+    (FCommands[Id].Action <> nil) and FCommands[Id].Action.Enabled then
+  begin
+    SelectCommand(Id);
+    FCommands[Id].Action.Execute;
+  end;
+end;
+
+procedure TQuickToolbar.SelectCommand(Id: Integer);
 var
   At: Integer;
+  Button: TChromeButton;
 begin
-  At := UserIndex(Selection);
+  FSelectedId := Id;
+  for Button in FCommandButtons do Button.Selected := Button.Tag = Id;
+  At := UserIndex(Id);
   if At < 0 then FToggle.Caption := 'Pin tool' else FToggle.Caption := 'Remove tool';
   FToggle.AccessibleName := FToggle.Caption;
-  FToggle.Enabled := CanPin(Selection);
+  FToggle.Enabled := CanPin(Id);
   FEarlier.Enabled := At > 0;
   FLater.Enabled := (At >= 0) and (At < High(FPinned));
 end;
@@ -591,21 +610,42 @@ begin
 end;
 
 procedure TQuickToolbar.FilterKey(Sender: TObject; var Key: Word; Shift: TShiftState);
+var
+  I, At, Step: Integer;
 begin
   if Key = VK_ESCAPE then
   begin
     Key := 0;
     CloseEditor(Self);
   end
-  else if (Key = VK_DOWN) and (Length(FCommandButtons) > 0) and FCommandButtons[0].CanFocus then
+  else if (Key = VK_RETURN) and (Sender = FSearch) then
   begin
     Key := 0;
-    FCommandButtons[0].SetFocus;
+    ExecuteCommand(Selection);
   end
-  else if Key = VK_RETURN then
+  else if (Key in [VK_DOWN, VK_UP]) and (Shift = []) then
   begin
+    Step := 1;
+    if Key = VK_UP then Step := -1;
     Key := 0;
-    ToggleTool(Self);
+    At := -1;
+    for I := 0 to High(FCommandButtons) do
+      if FCommandButtons[I] = Sender then
+      begin
+        At := I;
+        Break;
+      end;
+    Inc(At, Step);
+    while (At >= 0) and (At <= High(FCommandButtons)) do
+    begin
+      if FCommandButtons[At].CanFocus then
+      begin
+        FCommandButtons[At].SetFocus;
+        Exit;
+      end;
+      Inc(At, Step);
+    end;
+    if (Step < 0) and FSearch.CanFocus then FSearch.SetFocus;
   end;
 end;
 
