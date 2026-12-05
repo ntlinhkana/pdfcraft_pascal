@@ -5,7 +5,10 @@ unit pctoolbaredit;
 interface
 
 uses Classes, SysUtils, Types, Controls, Graphics, StdCtrls, ExtCtrls, Forms, ActnList, Menus,
-  pcbase, pcchrome;
+  LMessages, pcbase, pcchrome;
+
+const
+  ToolbarDropMessage = LM_USER + $228;
 
 type
   TToolbarCommand = record
@@ -34,22 +37,16 @@ type
     function CanPin(Id: Integer): Boolean;
     function UserIndex(Id: Integer): Integer;
     function Selection: Integer;
-    function DraggedId(Source: TObject): Integer;
-    function DropIndex(Sender: TObject; Y: Integer): Integer;
     procedure RebuildSlots;
     procedure RebuildList(Selected: Integer);
     procedure SelectCommand(Id: Integer);
     procedure ExecuteCommand(Id: Integer);
     procedure CommandButtonEnter(Sender: TObject);
     procedure CommandButtonClick(Sender: TObject);
-    procedure CommandButtonMouseDown(Sender: TObject; Button: TMouseButton;
-      Shift: TShiftState; X, Y: Integer);
     procedure FilterChanged(Sender: TObject);
     procedure FilterKey(Sender: TObject; var Key: Word; Shift: TShiftState);
-    procedure AddDragOver(Sender, Source: TObject; X, Y: Integer; State: TDragState; var Accept: Boolean);
-    procedure AddDrop(Sender, Source: TObject; X, Y: Integer);
-    procedure RemoveDragOver(Sender, Source: TObject; X, Y: Integer; State: TDragState; var Accept: Boolean);
-    procedure RemoveDrop(Sender, Source: TObject; X, Y: Integer);
+    procedure DropTool(Id: Integer; FromRail: Boolean; const At: TPoint);
+    procedure CommitDrop(var Message: TLMessage); message ToolbarDropMessage;
     procedure ToggleEditor(Sender: TObject);
     procedure ToggleTool(Sender: TObject);
     procedure MoveTool(Sender: TObject);
@@ -74,13 +71,26 @@ type
 
 implementation
 
-uses Math, LCLType, pcworkbenchstate;
+uses Math, Windows, LCLType, pcworkbenchstate;
 
 type
-  TToolbarSlot = class(TChromeButton)
+  TToolbarButtonKind = (tbCommand, tbFixed, tbPinned);
+
+  TToolbarButton = class(TChromeButton)
   private
     FToolbar: TQuickToolbar;
-    FFixed, FMenuPressed: Boolean;
+    FKind: TToolbarButtonKind;
+    FStart: TPoint;
+    FMayDrag, FDragging: Boolean;
+  protected
+    procedure MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
+    procedure MouseMove(Shift: TShiftState; X, Y: Integer); override;
+    procedure MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
+  end;
+
+  TToolbarSlot = class(TToolbarButton)
+  private
+    FMenuPressed: Boolean;
     procedure ShowChoices;
   protected
     procedure Paint; override;
@@ -88,6 +98,44 @@ type
     procedure MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
     procedure KeyDown(var Key: Word; Shift: TShiftState); override;
   end;
+
+procedure TToolbarButton.MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
+begin
+  inherited MouseDown(Button, Shift, X, Y);
+  if Button <> mbLeft then Exit;
+  FDragging := False;
+  Cursor := crHandPoint;
+  FMayDrag := Enabled and (FKind <> tbFixed) and FToolbar.Editing and FToolbar.CanPin(Tag);
+  if not FMayDrag then Exit;
+  FStart := Types.Point(X, Y);
+  FToolbar.SelectCommand(Tag);
+end;
+
+procedure TToolbarButton.MouseMove(Shift: TShiftState; X, Y: Integer);
+begin
+  inherited MouseMove(Shift, X, Y);
+  if not FMayDrag or FDragging or not (ssLeft in Shift) then Exit;
+  if Max(Abs(X - FStart.X), Abs(Y - FStart.Y)) < Scale96ToForm(6) then Exit;
+  FDragging := True;
+  Cursor := crDrag;
+end;
+
+procedure TToolbarButton.MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
+begin
+  if Button = mbLeft then
+  begin
+    FMayDrag := False;
+    if FDragging then
+    begin
+      FDragging := False;
+      Cursor := crHandPoint;
+      CancelPress;
+      FToolbar.DropTool(Tag, FKind = tbPinned, ClientToScreen(Types.Point(X, Y)));
+      Exit;
+    end;
+  end;
+  inherited MouseUp(Button, Shift, X, Y);
+end;
 
 procedure TToolbarSlot.Paint;
 var
@@ -110,12 +158,7 @@ end;
 
 procedure TToolbarSlot.MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
 begin
-  if (Button = mbLeft) and not FFixed and FToolbar.Editing then
-  begin
-    FToolbar.RebuildList(Tag);
-    BeginDrag(False);
-  end
-  else if (Button = mbLeft) and (PopupMenu <> nil) and
+  if (Button = mbLeft) and (PopupMenu <> nil) and
     (X >= Width - Scale96ToForm(14)) and (Y >= Height - Scale96ToForm(14)) then
   begin
     FMenuPressed := True;
@@ -163,15 +206,11 @@ begin
   FGear.ShowHint := True;
   FSelectedId := -1;
   FGear.OnClick := @ToggleEditor;
-  FGear.OnDragOver := @AddDragOver;
-  FGear.OnDragDrop := @AddDrop;
   FScroll := TScrollBox.Create(Self);
   FScroll.Parent := Self;
   FScroll.Align := alClient;
   FScroll.BorderStyle := bsNone;
   FScroll.HorzScrollBar.Visible := False;
-  FScroll.OnDragOver := @AddDragOver;
-  FScroll.OnDragDrop := @AddDrop;
 end;
 
 procedure TQuickToolbar.Initialize(const Commands: TToolbarCommands; const Fixed, Pinned: TIntArray);
@@ -259,15 +298,14 @@ var
       TToolbarSlot(Slot).FToolbar := Self;
       Slot.Parent := FScroll;
       Slot.Tag := Id;
-      TToolbarSlot(Slot).FFixed := Fixed;
+      if Fixed then TToolbarSlot(Slot).FKind := tbFixed
+      else TToolbarSlot(Slot).FKind := tbPinned;
       Slot.Action := FCommands[Id].Action;
       Slot.AccessibleName := FCommands[Id].LabelText;
       Slot.Hint := FCommands[Id].LabelText;
       Slot.ShowHint := True;
       Slot.IconOnly := True;
       Slot.Glyph := FCommands[Id].Glyph;
-      Slot.OnDragOver := @AddDragOver;
-      Slot.OnDragDrop := @AddDrop;
       Slot.UseTheme(FTheme);
       if Fixed then
       begin
@@ -438,8 +476,6 @@ begin
   FCommandScroll.HorzScrollBar.Visible := False;
   FCommandScroll.VertScrollBar.Visible := True;
   FCommandScroll.AccessibleName := 'Toolbar commands';
-  FCommandScroll.OnDragOver := @RemoveDragOver;
-  FCommandScroll.OnDragDrop := @RemoveDrop;
   ApplyTheme(FTheme);
 end;
 
@@ -516,7 +552,8 @@ begin
           Inc(Y, Scale96ToForm(25));
           HasSection := True;
         end;
-        Button := TChromeButton.Create(FEditor);
+        Button := TToolbarButton.Create(FEditor);
+        TToolbarButton(Button).FToolbar := Self;
         Button.Parent := FCommandScroll;
         Button.Action := nil;
         Button.Enabled := Command.Action.Enabled;
@@ -537,8 +574,6 @@ begin
         Button.OnClick := @CommandButtonClick;
         Button.OnEnter := @CommandButtonEnter;
         Button.OnKeyDown := @FilterKey;
-        Button.OnDragOver := @RemoveDragOver;
-        Button.OnDragDrop := @RemoveDrop;
         Button.UseTheme(FTheme);
         SetLength(FCommandButtons, Length(FCommandButtons) + 1);
         FCommandButtons[High(FCommandButtons)] := Button;
@@ -557,16 +592,6 @@ begin
         Break;
       end;
   SelectCommand(FSelectedId);
-end;
-
-procedure TQuickToolbar.CommandButtonMouseDown(Sender: TObject; Button: TMouseButton;
-  Shift: TShiftState; X, Y: Integer);
-begin
-  if Button = mbLeft then
-  begin
-    SelectCommand(TControl(Sender).Tag);
-    if Editing and CanPin(FSelectedId) then TControl(Sender).BeginDrag(False);
-  end;
 end;
 
 procedure TQuickToolbar.CommandButtonClick(Sender: TObject);
@@ -713,49 +738,36 @@ begin
   if Assigned(FOnChanged) then FOnChanged(Self);
 end;
 
-function TQuickToolbar.DraggedId(Source: TObject): Integer;
-begin
-  if (Source is TToolbarSlot) and (TToolbarSlot(Source).FToolbar = Self) and
-    not TToolbarSlot(Source).FFixed then
-    Exit(TToolbarSlot(Source).Tag);
-  if (Source is TChromeButton) and (TChromeButton(Source).Parent = FCommandScroll) then
-    Exit(TChromeButton(Source).Tag);
-  Result := -1;
-end;
-
-function TQuickToolbar.DropIndex(Sender: TObject; Y: Integer): Integer;
-begin
-  Result := Length(FPinned);
-  if Sender is TToolbarSlot then
-  begin
-    if TToolbarSlot(Sender).FFixed then Exit(0);
-    Result := UserIndex(TToolbarSlot(Sender).Tag);
-    if Result < 0 then Result := 0
-    else if Y >= TToolbarSlot(Sender).Height div 2 then Inc(Result);
-  end;
-end;
-
-procedure TQuickToolbar.AddDragOver(Sender, Source: TObject; X, Y: Integer; State: TDragState; var Accept: Boolean);
+procedure TQuickToolbar.DropTool(Id: Integer; FromRail: Boolean; const At: TPoint);
 var
-  Id: Integer;
+  Index, I: Integer;
+  Slot: TChromeButton;
 begin
-  Id := DraggedId(Source);
-  Accept := Editing and CanPin(Id);
+  if not Editing then Exit;
+  if FromRail and PtInRect(FEditor.ClientRect, FEditor.ScreenToClient(At)) then Index := -1
+  else if PtInRect(ClientRect, ScreenToClient(At)) then
+  begin
+    Index := Length(FPinned);
+    if PtInRect(FScroll.ClientRect, FScroll.ScreenToClient(At)) then
+      for I := 0 to High(FPinned) do
+      begin
+        Slot := FSlots[FPinned[I]];
+        if Slot.ScreenToClient(At).Y >= Slot.Height div 2 then Continue;
+        Index := I;
+        Break;
+      end;
+  end
+  else Exit;
+  // Updating the drawer can destroy the button that is still processing mouse-up.
+  Windows.PostMessage(Handle, ToolbarDropMessage, Id, Index);
 end;
 
-procedure TQuickToolbar.AddDrop(Sender, Source: TObject; X, Y: Integer);
+procedure TQuickToolbar.CommitDrop(var Message: TLMessage);
 begin
-  Pin(DraggedId(Source), DropIndex(Sender, Y));
-end;
-
-procedure TQuickToolbar.RemoveDragOver(Sender, Source: TObject; X, Y: Integer; State: TDragState; var Accept: Boolean);
-begin
-  Accept := (Source is TToolbarSlot) and (UserIndex(DraggedId(Source)) >= 0);
-end;
-
-procedure TQuickToolbar.RemoveDrop(Sender, Source: TObject; X, Y: Integer);
-begin
-  if Source is TToolbarSlot then Unpin(DraggedId(Source));
+  Message.Result := 0;
+  if not Editing then Exit;
+  if Message.LParam < 0 then Unpin(Message.WParam)
+  else Pin(Message.WParam, Message.LParam);
 end;
 
 end.

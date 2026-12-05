@@ -34,6 +34,7 @@ type
     procedure Paint; override;
     procedure MouseEnter; override;
     procedure MouseLeave; override;
+    procedure CancelPress;
     procedure MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
     procedure MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
     procedure KeyDown(var Key: Word; Shift: TShiftState); override;
@@ -461,10 +462,16 @@ begin
   inherited MouseUp(Button, Shift, X, Y);
   if (Button <> mbLeft) or not FPressed then Exit;
   Activate := Enabled and PtInRect(ClientRect, Types.Point(X, Y));
+  CancelPress;
+  if Activate then Click;
+end;
+
+procedure TChromeButton.CancelPress;
+begin
+  if not FPressed then Exit;
   FPressed := False;
   MouseCapture := False;
   Invalidate;
-  if Activate then Click;
 end;
 
 procedure TChromeButton.KeyDown(var Key: Word; Shift: TShiftState);
