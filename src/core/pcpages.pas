@@ -34,6 +34,7 @@ uses FGL, Math;
 
 type
   TObjectMap = specialize TFPGMap<Int64, TQObj>;
+  TFieldNames = specialize TFPGMap<string, Integer>;
 
 function RefId(Pdf: TQPdf; Obj: TQObj): Int64;
 begin
@@ -602,49 +603,191 @@ begin
   end;
 end;
 
-procedure ImportForms(Dest, Src: TQPdf; Index: Integer);
+procedure CollectFieldRoots(Q: TQPdf; Roots: TFPList; SkipStart, SkipCount: Integer);
 var
-  SourceForm, DestForm, Fields, SourceFields, Group, Children, F, R, DR: TQObj;
+  Seen: TObjectMap;
+  Fields, Annots, Widget, Field, Parent: TQObj;
+  Page, I, Depth: Integer;
+
+  procedure AddRoot(Root: TQObj);
+  var
+    Id: Int64;
+  begin
+    if not Q.IsDict(Root) then Exit;
+    Id := RefId(Q, Root);
+    if Id <> 0 then
+    begin
+      if Seen.IndexOf(Id) >= 0 then Exit;
+      Seen.Add(Id, Root);
+    end;
+    Roots.Add(Pointer(PtrUInt(Root)));
+  end;
+
+begin
+  Seen := TObjectMap.Create;
+  try
+    Seen.Sorted := True;
+    Fields := Q.Key(Q.Key(Q.Root, '/AcroForm'), '/Fields');
+    for I := 0 to Q.Count(Fields) - 1 do AddRoot(Q.Item(Fields, I));
+    // Some writers omit widget roots from AcroForm. Discover their field
+    // identity from existing pages, excluding pages this import just grafted.
+    for Page := 1 to Q.PageCount do
+    begin
+      if (Page >= SkipStart) and (Page - SkipStart < SkipCount) then Continue;
+      Annots := Q.Key(Q.Page(Page), '/Annots');
+      for I := 0 to Q.Count(Annots) - 1 do
+      begin
+        Widget := Q.Item(Annots, I);
+        if Q.NameValue(Q.Key(Widget, '/Subtype')) <> '/Widget' then Continue;
+        Field := Widget;
+        for Depth := 0 to 64 do
+        begin
+          Parent := Q.Key(Field, '/Parent');
+          if not Q.IsDict(Parent) then Break;
+          if Depth = 64 then raise EPdf.Create('Form field tree exceeds the nesting limit');
+          Field := Parent;
+        end;
+        AddRoot(Field);
+      end;
+    end;
+  finally
+    Seen.Free;
+  end;
+end;
+
+procedure RegisterImportedFieldNames(Dest: TQPdf; Taken: TFieldNames; Existing, Incoming: TFPList);
+var
+  Reserved: TFieldNames;
+  Seen: TObjectMap;
+  Budget: Integer;
+
+  procedure Walk(Field: TQObj; const Prefix: string; Depth: Integer; Names: TFieldNames; Rename: Boolean);
+  var
+    Kids: TQObj;
+    Id: Int64;
+    Name, Qualified, Candidate, NewName: string;
+    I, N: Integer;
+  begin
+    if not Dest.IsDict(Field) then Exit;
+    if Depth > 64 then raise EPdf.Create('Form field tree exceeds the nesting limit');
+    Id := RefId(Dest, Field);
+    if Id <> 0 then
+    begin
+      if Seen.IndexOf(Id) >= 0 then Exit;
+      Seen.Add(Id, Field);
+    end;
+    Dec(Budget);
+    if Budget < 0 then raise EPdf.Create('Form field tree exceeds the item limit');
+    Name := Dest.TextValue(Dest.Key(Field, '/T'));
+    Qualified := Prefix;
+    if Name <> '' then
+    begin
+      Qualified := Prefix + Name;
+      I := Names.IndexOf(Qualified);
+      if Rename and (I >= 0) then
+      begin
+        N := Names.Data[I];
+        repeat
+          NewName := Name + '-' + IntToStr(N);
+          Inc(N);
+          Candidate := Prefix + NewName;
+        until (Names.IndexOf(Candidate) < 0) and (Reserved.IndexOf(Candidate) < 0);
+        Names.Data[I] := N;
+        Dest.Put(Field, '/T', Dest.NewText(NewName));
+        Qualified := Candidate;
+        I := -1;
+      end;
+      if I < 0 then Names.Add(Qualified, 1);
+      Qualified := Qualified + '.';
+    end;
+    Kids := Dest.Key(Field, '/Kids');
+    for I := 0 to Dest.Count(Kids) - 1 do Walk(Dest.Item(Kids, I), Qualified, Depth + 1, Names, Rename);
+  end;
+
+  procedure Scan(Roots: TFPList; Names: TFieldNames; Rename: Boolean);
+  var
+    I: Integer;
+  begin
+    Seen.Clear;
+    Budget := 50000;
+    for I := 0 to Roots.Count - 1 do Walk(TQObj(PtrUInt(Roots[I])), '', 0, Names, Rename);
+  end;
+
+begin
+  Reserved := TFieldNames.Create;
+  Seen := TObjectMap.Create;
+  try
+    Reserved.Sorted := True;
+    Seen.Sorted := True;
+    if Existing <> nil then Scan(Existing, Taken, False);
+    Scan(Incoming, Reserved, False);
+    Scan(Incoming, Taken, True);
+  finally
+    Seen.Free;
+    Reserved.Free;
+  end;
+end;
+
+procedure ImportForms(Dest, Src: TQPdf; BeforePage, PageCount: Integer; KnownNames: TFieldNames);
+var
+  SourceForm, DestForm, Fields, F, R, DR: TQObj;
+  Existing, Incoming: TFPList;
   I: Integer;
 begin
   SourceForm := Src.Key(Src.Root, '/AcroForm');
-  if not Src.IsDict(SourceForm) then Exit;
   if Src.Has(SourceForm, '/XFA') then
     raise EPdf.Create('Merging an XFA form would lose its dynamic layout');
-  DestForm := Dest.Key(Dest.Root, '/AcroForm');
-  if not Dest.IsDict(DestForm) then
-  begin
-    Dest.Put(Dest.Root, '/AcroForm', Dest.Foreign(Src, SourceForm));
-    Exit;
-  end;
-  if Dest.Has(DestForm, '/XFA') then
-    raise EPdf.Create('Merging into an XFA form would lose its dynamic layout');
-  SourceFields := Src.Key(SourceForm, '/Fields');
-  if Src.Count(SourceFields) = 0 then Exit;
-  Fields := EnsureArray(Dest, DestForm, '/Fields');
-  R := Src.Key(SourceForm, '/DR');
-  if Src.IsDict(R) then
-  begin
-    DR := Dest.Key(DestForm, '/DR');
-    if not Dest.IsDict(DR) then Dest.Put(DestForm, '/DR', Dest.Foreign(Src, R))
-    else MergeResources(Dest, Src, DR, R);
-  end;
-  Group := Dest.Indirect(Dest.NewDict);
-  Children := Dest.NewArray;
-  Dest.Put(Group, '/T', Dest.NewText('Document ' + IntToStr(Index)));
-  Dest.Put(Group, '/Kids', Children);
-  for I := 0 to Src.Count(SourceFields) - 1 do
-  begin
-    F := Dest.Foreign(Src, Src.Item(SourceFields, I));
-    if Dest.IsDict(F) then
+  Incoming := TFPList.Create;
+  Existing := nil;
+  try
+    CollectFieldRoots(Src, Incoming, 0, 0);
+    if Incoming.Count = 0 then Exit;
+    if (Src <> Dest) and (KnownNames = nil) then
     begin
-      if Src.Has(SourceForm, '/DA') and not Dest.Has(F, '/DA') then
-        Dest.Put(F, '/DA', Dest.NewText(Src.TextValue(Src.Key(SourceForm, '/DA'))));
-      Dest.Put(F, '/Parent', Group);
-      Dest.Add(Children, F);
+      Existing := TFPList.Create;
+      CollectFieldRoots(Dest, Existing, BeforePage, PageCount);
     end;
+    DestForm := Dest.Key(Dest.Root, '/AcroForm');
+    if not Dest.IsDict(DestForm) then
+    begin
+      if Src.IsDict(SourceForm) then DestForm := Dest.Foreign(Src, SourceForm)
+      else DestForm := Dest.NewDict;
+      Dest.Put(Dest.Root, '/AcroForm', DestForm);
+      Dest.Put(DestForm, '/Fields', Dest.NewArray);
+    end;
+    if Dest.Has(DestForm, '/XFA') then
+      raise EPdf.Create('Merging into an XFA form would lose its dynamic layout');
+    if Dest = Src then Dest.Put(DestForm, '/Fields', Dest.NewArray);
+    Fields := EnsureArray(Dest, DestForm, '/Fields');
+    R := Src.Key(SourceForm, '/DR');
+    if (Dest <> Src) and Src.IsDict(R) then
+    begin
+      DR := Dest.Key(DestForm, '/DR');
+      if not Dest.IsDict(DR) then Dest.Put(DestForm, '/DR', Dest.Foreign(Src, R))
+      else MergeResources(Dest, Src, DR, R);
+    end;
+    for I := 0 to Incoming.Count - 1 do
+    begin
+      F := Dest.Foreign(Src, TQObj(PtrUInt(Incoming[I])));
+      Incoming[I] := Pointer(PtrUInt(F));
+      if (Dest <> Src) and Src.Has(SourceForm, '/DA') and not Dest.Has(F, '/DA') then
+        Dest.Put(F, '/DA', Dest.Foreign(Src, Src.Key(SourceForm, '/DA')));
+      Dest.Add(Fields, F);
+    end;
+    if KnownNames <> nil then RegisterImportedFieldNames(Dest, KnownNames, Existing, Incoming)
+    else begin
+      KnownNames := TFieldNames.Create;
+      try
+        KnownNames.Sorted := True;
+        RegisterImportedFieldNames(Dest, KnownNames, Existing, Incoming);
+      finally
+        KnownNames.Free;
+      end;
+    end;
+  finally
+    Existing.Free;
+    Incoming.Free;
   end;
-  Dest.Add(Fields, Group);
 end;
 
 function InRefs(Q: TQPdf; Arr, Obj: TQObj): Boolean;
@@ -731,8 +874,8 @@ begin
 end;
 
 procedure ImportDocument(Dest, Src: TQPdf; const Selection: TIntArray;
-  BeforePage, Index: Integer; const Title: string; Outlines: TQObj;
-  Destinations, Attachments: TStringList; IncludeAttachments: Boolean = True);
+  BeforePage: Integer; const Title: string; Outlines: TQObj;
+  Destinations, Attachments: TStringList; KnownNames: TFieldNames; IncludeAttachments: Boolean = True);
 var
   Map: TObjectMap;
   Names: TStringList;
@@ -775,12 +918,9 @@ begin
     end;
     Dest.Put(Outlines, '/Count',
       Dest.NewInt(Dest.IntegerValue(Dest.Key(Outlines, '/Count')) + Visible));
-    if Src <> Dest then
-    begin
-      ImportForms(Dest, Src, Index);
-      ImportLayers(Dest, Src);
-    end;
-  if IncludeAttachments then ImportAttachments(Dest, Src, Attachments);
+    ImportForms(Dest, Src, BeforePage, Length(Selection), KnownNames);
+    if Src <> Dest then ImportLayers(Dest, Src);
+    if IncludeAttachments then ImportAttachments(Dest, Src, Attachments);
   finally
     Names.Free;
     Map.Free;
@@ -795,6 +935,7 @@ var
   Labels: TStringArray;
   I, J, Posn, Total: Integer;
   Outlines: TQObj;
+  KnownNames: TFieldNames;
 begin
   if (Length(Docs) < 2) or (Length(Docs) > 1000) or (Length(Titles) <> Length(Docs)) then
     raise EPdf.Create('Combine requires between two and 1000 documents');
@@ -802,6 +943,7 @@ begin
   Total := 0;
   Destinations := nil;
   Attachments := nil;
+  KnownNames := nil;
   try
     for I := 0 to High(Docs) do
     begin
@@ -820,11 +962,13 @@ begin
     Attachments := TStringList.Create;
     Attachments.CaseSensitive := True;
     Attachments.Sorted := True;
+    KnownNames := TFieldNames.Create;
+    KnownNames.Sorted := True;
     Posn := 1;
     for I := 0 to High(Docs) do
     begin
-      ImportDocument(Dest, Pdfs[I], AllPages(Docs[I].PageCount), Posn, I + 1,
-        Titles[I], Outlines, Destinations, Attachments);
+      ImportDocument(Dest, Pdfs[I], AllPages(Docs[I].PageCount), Posn,
+        Titles[I], Outlines, Destinations, Attachments, KnownNames);
       for J := 1 to Docs[I].PageCount do
       begin
         Labels[Posn - 1] := Docs[I].PageLabel(J);
@@ -839,6 +983,7 @@ begin
     qpdf_set_preserve_encryption(Dest.Handle, 0);
     Result := Dest.EndWrite;
   finally
+    KnownNames.Free;
     Attachments.Free;
     Destinations.Free;
     for I := 0 to High(Pdfs) do Pdfs[I].Free;
@@ -875,8 +1020,8 @@ begin
     Attachments := NameTree(Dest, '/EmbeddedFiles');
     Outlines := Dest.Key(Dest.Root, '/Outlines');
     if not Dest.IsDict(Outlines) then Outlines := OutlineRoot(Dest);
-    ImportDocument(Dest, Src, SourcePages, BeforePage, BeforePage, SourceTitle, Outlines,
-      Destinations, Attachments, Doc <> Source);
+    ImportDocument(Dest, Src, SourcePages, BeforePage, SourceTitle, Outlines,
+      Destinations, Attachments, nil, Doc <> Source);
     if Destinations.Count > 0 then WriteNameTree(Dest, '/Dests', Destinations);
     if Attachments.Count > 0 then WriteNameTree(Dest, '/EmbeddedFiles', Attachments);
     if Dest.Has(Outlines, '/First') then Dest.Put(Dest.Root, '/Outlines', Outlines);
