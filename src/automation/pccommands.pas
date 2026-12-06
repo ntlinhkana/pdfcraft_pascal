@@ -43,6 +43,7 @@ type
     function OcrWords(Args: TJSONObject): TJSONData;
     function ApplyOcrReview(Args: TJSONObject): TJSONData;
     function EnhanceScan(Args: TJSONObject): TJSONData;
+    function EnhanceCamera(Args: TJSONObject): TJSONData;
     function Content(const Tool: string; Args: TJSONObject): TJSONData;
     function Artwork(const Tool: string; Args: TJSONObject): TJSONData;
     function Structure(const Tool: string; Args: TJSONObject): TJSONData;
@@ -74,10 +75,11 @@ implementation
 uses Math, Types, StrUtils, JSONParser, JSONScanner, Base64, pcpages, pcedits, pccontent, pcraster,
   pcstructure, pcprinting, pcsign, pcforms, pcrevisions, pcgeometry, pcartwork, pcformdata,
   pcredact, pcinitialview, pcoffice, pcfieldedit, pcqpdf, pcqpdfapi, pcannotdata, pcxfa, pcsource,
-  pcredactsearch, pcfillmarks, pcscanclean, pcdecorative, pcformtags, pcmpedittext;
+  pcredactsearch, pcfillmarks, pcscanclean, pcdecorative, pcformtags, pcmpedittext, pccamera,
+  pcpagelabels, pcsignaturephoto;
 
 const
-  ToolSpecs: array[0..37] of TToolSpec = (
+  ToolSpecs: array[0..39] of TToolSpec = (
     (Name:'doc_open'; Title:'Open PDF'; Description:'Open a PDF in the current workspace.';
       Arguments:'path:s! password:s'; ReadOnly:False; Compact:True),
     (Name:'doc_create'; Title:'Create PDF'; Description:'Create a blank PDF or convert a text, image, or Office file.';
@@ -113,6 +115,9 @@ const
       Arguments:'doc:i'; ReadOnly:True; Compact:False),
     (Name:'page_set_label'; Title:'Set a page label'; Description:'Set the label of one page, preserving other labels.';
       Arguments:'doc:i page:i! label:s!'; ReadOnly:False; Compact:False),
+    (Name:'page_number'; Title:'Number pages';
+      Description:'Label a range of pages using decimal, Roman, alphabetic or prefix-only numbering. Later pages keep their labels. Undoable.';
+      Arguments:'doc:i! from:i! to:i! style:s prefix:s start:i'; ReadOnly:False; Compact:False),
     (Name:'text_extract'; Title:'Extract text'; Description:'Extract text and logical page labels for the requested pages.';
       Arguments:'doc:i page:i pages:p'; ReadOnly:True; Compact:True),
     (Name:'text_find'; Title:'Find text'; Description:'Search pages for text and return match coordinates in PDF points.';
@@ -151,6 +156,8 @@ const
       Arguments:'doc:i values:o field:s value:s'; ReadOnly:False; Compact:False),
     (Name:'form_clear'; Title:'Clear form'; Description:'Reset editable fields to their document-defined default values.';
       Arguments:'doc:i'; ReadOnly:False; Compact:False),
+    (Name:'form_reset'; Title:'Reset form fields'; Description:'Restore all fields or selected named fields to their defaults. Undoable.';
+      Arguments:'doc:i! fields:a'; ReadOnly:False; Compact:False),
     (Name:'comment_list'; Title:'Comments'; Description:'List markup, replies, and review states. Filter by text, author, type, or status.';
       Arguments:'doc:i page:i all:b include_history:b query:s author:s type:s status:s marked:b'; ReadOnly:True; Compact:False),
     (Name:'comment_add'; Title:'Add comment'; Description:'Add markup or a reply. rect and points use PDF user space. strokes uses displayed page points from the top left for ink or freehand_highlight.';
@@ -181,7 +188,7 @@ const
       Description:'Write a new redacted PDF. Set raster:false with a new path to remove marked PDF content and preserve unmarked text. Set raster:true to rebuild the PDF from covered page pixels.';
       Arguments:'doc:i path:s pages:p raster:b! dpi:i'; ReadOnly:False; Compact:False)
   );
-  OcrSpecs: array[0..5] of TToolSpec = (
+  OcrSpecs: array[0..6] of TToolSpec = (
     (Name:'ocr_languages'; Title:'OCR languages'; Description:'List installed recognition language models.';
       Arguments:''; ReadOnly:True; Compact:False),
     (Name:'ocr_recognize'; Title:'Recognize text'; Description:'Recognize scans, add a searchable text layer, or write a separate editable PDF.';
@@ -200,14 +207,17 @@ const
       Arguments:'doc:i! review:i! corrections:a output_mode:s out:s discard:b'; ReadOnly:False; Compact:False),
     (Name:'page_enhance_scan'; Title:'Enhance scanned file';
       Description:'Clean the scanned images on selected pages in place while preserving recognized text, comments and links.';
-      Arguments:'doc:i pages:p level:i edge_shadows:b despeckle:b'; ReadOnly:False; Compact:False)
+      Arguments:'doc:i pages:p level:i edge_shadows:b despeckle:b'; ReadOnly:False; Compact:False),
+    (Name:'page_enhance_camera'; Title:'Enhance camera image';
+      Description:'Straighten a photographed page using eight corner coordinates in displayed page points, or detect the edges automatically. Changes can be undone.';
+      Arguments:'doc:i page:i corners:a mode:s level:i'; ReadOnly:False; Compact:False)
   );
-  ContentSpecs: array[0..20] of TToolSpec = (
+  ContentSpecs: array[0..23] of TToolSpec = (
     (Name:'content_list'; Title:'Page text objects'; Description:'List editable PDF text objects or aligned paragraphs on a page.';
       Arguments:'doc:i page:i paragraph:b'; ReadOnly:True; Compact:False),
     (Name:'text_edit'; Title:'Replace existing text';
       Description:'Replace a text object or an aligned paragraph using its original font.';
-      Arguments:'doc:i page:i object:i! text:s! paragraph:b'; ReadOnly:False; Compact:False),
+      Arguments:'doc:i page:i object:i! text:s! paragraph:b generation:i'; ReadOnly:False; Compact:False),
     (Name:'text_replace'; Title:'Find and replace text';
       Description:'Replace the first or all matches in editable page text using its original font. Reports matches skipped. Undoable.';
       Arguments:'doc:i find:s! replace:s! pages:p case_sensitive:b whole_words:b all:b'; ReadOnly:False; Compact:False),
@@ -250,8 +260,8 @@ const
       Description:'Export editable DOCX, HTML, Markdown or RTF, or page images on PPTX slides.';
       Arguments:'doc:i path:s! html_mode:s'; ReadOnly:False; Compact:False),
     (Name:'fill_sign_add'; Title:'Place Fill & Sign item';
-      Description:'Place text, a date, a check, cross, dot or line, or a typed, drawn, or image signature or initials. Position is in points from the displayed top left.';
-      Arguments:'doc:i page:i type:s! at:a! text:s path:s image_data:s strokes:a font_size:n color:s border:n border_color:s border_shape:s author:s format:s language:s';
+      Description:'Place text, a date, a check, cross, dot or line, or typed, drawn, image or scanned signatures and initials. Position is in points from the displayed top left.';
+      Arguments:'doc:i page:i type:s! at:a! text:s path:s scan:b sensitivity:i image_data:s strokes:a font_size:n color:s border:n border_color:s border_shape:s author:s format:s language:s';
       ReadOnly:False; Compact:False),
     (Name:'fill_sign_list'; Title:'List Fill & Sign items'; Description:'Read visible items on a page and their displayed rectangles.';
       Arguments:'doc:i page:i'; ReadOnly:True; Compact:False),
@@ -260,7 +270,13 @@ const
     (Name:'fill_sign_flatten'; Title:'Lock Fill & Sign items'; Description:'Bake visible Fill & Sign marks into pages while retaining other comments and form fields.';
       Arguments:'doc:i pages:p'; ReadOnly:False; Compact:False),
     (Name:'fill_sign_date_format'; Title:'Set Fill & Sign date format'; Description:'Read or set the date pattern and language for this automation session.';
-      Arguments:'format:s language:s'; ReadOnly:False; Compact:False)
+      Arguments:'format:s language:s'; ReadOnly:False; Compact:False),
+    (Name:'fill_sign_edit'; Title:'Edit Fill & Sign text'; Description:'Regenerate the appearance of a text or date item while retaining its identity and top-left position.';
+      Arguments:'doc:i page:i id:s! text:s font_size:n color:s border:n border_color:s border_shape:s'; ReadOnly:False; Compact:False),
+    (Name:'fill_sign_delete'; Title:'Delete Fill & Sign item'; Description:'Remove an unlocked Fill & Sign item. Undoable.';
+      Arguments:'doc:i page:i id:s!'; ReadOnly:False; Compact:False),
+    (Name:'fill_sign_lock'; Title:'Lock or unlock Fill & Sign item'; Description:'Protect or release an item without flattening its appearance.';
+      Arguments:'doc:i page:i id:s! locked:b!'; ReadOnly:False; Compact:False)
   );
   StructureSpecs: array[0..27] of TToolSpec = (
     (Name:'bookmark_add'; Title:'Add bookmark'; Description:'Create a bookmark targeting a page, optionally under a parent.';
@@ -956,7 +972,7 @@ var
   Lease, Secondary: TPathLease;
   Path, Id, Pattern, Language, TextValue: string;
   Reply: TJSONObject;
-  HasImage: Boolean;
+  HasImage, Scan: Boolean;
 begin
   if Tool = 'fill_sign_date_format' then
   begin
@@ -985,7 +1001,9 @@ begin
     try
       for Placed in FillMarksOnPage(S.Doc, Page) do
         Entries.Add(TJSONObject.Create(['id', Placed.Id, 'type', Placed.Kind, 'rect', JsonRect(Placed.Box),
-          'locked', Placed.Locked]));
+          'locked', Placed.Locked, 'editable', Placed.Editable, 'text', Placed.Text, 'author', Placed.Author,
+          'font_size', Placed.FontSize, 'color', '#' + IntToHex(Placed.Color, 6), 'border', Placed.Border,
+          'border_color', '#' + IntToHex(Placed.BorderColor, 6), 'border_shape', Placed.BorderShape]));
       Result := Entries;
     except
       Entries.Free;
@@ -997,6 +1015,35 @@ begin
   begin
     S.Change('Move or resize Fill & Sign item', MoveFillMark(S.Doc, Page, Args.Strings['id'], RectArg(Args, 'rect')));
     Exit(SessionSummary(S));
+  end;
+  if Tool = 'fill_sign_delete' then
+  begin
+    S.Change('Delete Fill & Sign item', DeleteFillMark(S.Doc, Page, Args.Strings['id']));
+    Exit(SessionSummary(S));
+  end;
+  if Tool = 'fill_sign_lock' then
+  begin
+    S.Change('Lock or unlock Fill & Sign item', LockFillMark(S.Doc, Page, Args.Strings['id'], Args.Booleans['locked']));
+    Exit(SessionSummary(S));
+  end;
+  if Tool = 'fill_sign_edit' then
+  begin
+    Id := Args.Strings['id'];
+    for Placed in FillMarksOnPage(S.Doc, Page) do
+      if Placed.Id = Id then
+      begin
+        Mark := Default(TFillMark);
+        Mark.Kind := Placed.Kind;
+        Mark.Text := Args.Get('text', Placed.Text);
+        Mark.FontSize := Args.Get('font_size', Placed.FontSize);
+        Mark.Color := ColorArg(Args, 'color', '#' + IntToHex(Placed.Color, 6));
+        Mark.Border := Args.Get('border', Placed.Border);
+        Mark.BorderColor := ColorArg(Args, 'border_color', '#' + IntToHex(Placed.BorderColor, 6));
+        Mark.BorderShape := Args.Get('border_shape', Placed.BorderShape);
+        S.Change('Edit Fill & Sign text', EditFillMark(S.Doc, Page, Id, Mark));
+        Exit(SessionSummary(S));
+      end;
+    raise EPdf.Create('The fill mark was not found');
   end;
   S.Doc.Require(pcComment);
   Mark := Default(TFillMark);
@@ -1024,6 +1071,11 @@ begin
   end
   else if (Args.Find('format') <> nil) or (Args.Find('language') <> nil) then
     raise EPdf.Create('Date formatting applies to dates');
+  Scan := Args.Get('scan', False);
+  if (Scan or (Args.Find('sensitivity') <> nil)) and (Args.Find('path') = nil) then
+    raise EPdf.Create('Choose a signature photo path for scanning');
+  if (Args.Find('sensitivity') <> nil) and not Scan then
+    raise EPdf.Create('Ink sensitivity applies when scanning a signature photo');
   HasImage := (Args.Find('path') <> nil) or (Args.Find('image_data') <> nil);
   if HasImage or (Args.Find('strokes') <> nil) then
   begin
@@ -1037,11 +1089,14 @@ begin
   begin
     Path := ResolvePath(Args.Strings['path'], False, False, Lease, Secondary);
     try
-      Mark.Image := ReadSignatureImage(ReadBytes(Path, 4 * 1024 * 1024, Lease <> nil));
+      Data := ReadBytes(Path, SignaturePhotoBytes, Lease <> nil);
     finally
       Lease.Free;
       Secondary.Free;
     end;
+    if Scan then
+      Data := ScanSignaturePhoto(Data, IntArg(Args, 'sensitivity', SignatureInkSensitivity, 0, 100), FCancelled);
+    Mark.Image := ReadSignatureImage(Data);
   end
   else if Args.Find('image_data') <> nil then
   begin
@@ -1881,7 +1936,7 @@ begin
     try
       for Item in PageTextObjects(Doc, P, Args.Get('paragraph', False)) do
         List.Add(TJSONObject.Create(['object', Item.Number, 'text', Item.Content,
-          'rect', JsonRect(Item.Bounds)]));
+          'rect', JsonRect(Item.Bounds), 'generation', S.Version]));
       Exit(List);
     except
       List.Free;
@@ -1890,8 +1945,12 @@ begin
   end;
   case Tool of
     'text_edit':
-      S.Change('Edit page text', ReplacePageText(Doc, P, IntArg(Args, 'object', 1, 1, MaxInt),
-        Args.Strings['text'], Args.Get('paragraph', False)));
+      begin
+        if IntArg(Args, 'generation', S.Version, 0, MaxInt) <> S.Version then
+          raise EPdf.Create('The PDF changed after this text was selected. Select the paragraph again.');
+        S.Change('Edit page text', ReplacePageText(Doc, P, IntArg(Args, 'object', 1, 1, MaxInt),
+          Args.Strings['text'], Args.Get('paragraph', False)));
+      end;
     'text_replace':
       begin
         Replacement := Default(TTextReplaceOptions);
@@ -3330,6 +3389,51 @@ begin
   end;
 end;
 
+function TPdfCommands.EnhanceCamera(Args: TJSONObject): TJSONData;
+var
+  Session: TPdfSession;
+  Corners: TCameraQuad;
+  Point: TCameraPoint;
+  Given, Used: TJSONArray;
+  I, Page, Level: Integer;
+  Mode: TCameraLook;
+  Detect: Boolean;
+  Info: TJSONObject;
+begin
+  Session := Document(Args);
+  Page := IntArg(Args, 'page', 1, 1, Session.Doc.PageCount);
+  Level := IntArg(Args, 'level', 0, 0, 100);
+  Mode := CameraLook(Args.Get('mode', 'colour'));
+  Corners := Default(TCameraQuad);
+  Detect := Args.Find('corners') = nil;
+  if not Detect then
+  begin
+    Given := Args.Arrays['corners'];
+    if Given.Count <> 8 then raise EPdf.Create('Supply four camera corners as eight numbers');
+    for I := Low(Corners) to High(Corners) do
+    begin
+      Corners[I].X := NumberAt(Given, I * 2);
+      Corners[I].Y := NumberAt(Given, I * 2 + 1);
+    end;
+  end;
+  Session.Change('Enhance camera image', EnhanceCameraPage(Session.Doc, Page, Corners, Detect, Mode, Level, FCancelled));
+  Info := SessionSummary(Session);
+  try
+    Used := TJSONArray.Create;
+    Info.Add('corners', Used);
+    for Point in Corners do
+    begin
+      Used.Add(Round(Point.X * 100) / 100);
+      Used.Add(Round(Point.Y * 100) / 100);
+    end;
+    Info.Add('detected', Detect);
+    Result := Info;
+    Info := nil;
+  finally
+    Info.Free;
+  end;
+end;
+
 function TPdfCommands.RunInternal(const Tool: string; Args: TJSONObject): TJSONData;
 var
   Session: TPdfSession;
@@ -3369,7 +3473,8 @@ begin
     'doc_reduce', 'doc_export_text', 'doc_export_office':
       Exit(Content(Tool, Args));
     'page_images', 'image_hit', 'image_edit', 'image_save': Exit(Artwork(Tool, Args));
-    'fill_sign_add', 'fill_sign_list', 'fill_sign_move', 'fill_sign_flatten', 'fill_sign_date_format':
+    'fill_sign_add', 'fill_sign_list', 'fill_sign_move', 'fill_sign_flatten', 'fill_sign_date_format',
+    'fill_sign_edit', 'fill_sign_delete', 'fill_sign_lock':
       Exit(FillSign(Tool, Args));
     'redact_list', 'redact_mark', 'redact_clear', 'redact_apply': Exit(Redact(Tool, Args));
     'doc_list':
@@ -3401,6 +3506,7 @@ begin
     'ocr_words': Exit(OcrWords(Args));
     'ocr_review_apply': Exit(ApplyOcrReview(Args));
     'page_enhance_scan': Exit(EnhanceScan(Args));
+    'page_enhance_camera': Exit(EnhanceCamera(Args));
     'doc_print', 'doc_print_preview': Exit(Printing(Tool, Args));
     'bookmark_add', 'bookmark_edit', 'bookmark_delete', 'attachment_add', 'attachment_delete',
     'doc_set_language', 'doc_initial_view', 'doc_sanitize', 'doc_compare', 'accessibility_check',
@@ -3513,6 +3619,10 @@ begin
     'page_set_label':
       Session.Change('Set page label', SetPageLabelPdf(Session.Doc,
         IntArg(Args, 'page', 1, 1, Session.Doc.PageCount), Args.Strings['label']));
+    'page_number':
+      Session.Change('Number pages', NumberPagesPdf(Session.Doc,
+        IntArg(Args, 'from', 1, 1, Session.Doc.PageCount), IntArg(Args, 'to', 1, 1, Session.Doc.PageCount),
+        Args.Get('style', 'decimal'), Args.Get('prefix', ''), Args.Get('start', Int64(1))));
     'layer_set':
       Session.Change('Change layer visibility', SetLayerPdf(Session.Doc,
         IntArg(Args, 'index', 0, 1, 10000), Args.Booleans['visible']));
@@ -3530,7 +3640,13 @@ begin
         Session.Change('Fill form field', SetFormPdf(Session.Doc, Args.Strings['field'], Args.Strings['value'], False));
       end;
     'form_clear':
-      Session.Change('Clear form', SetFormPdf(Session.Doc, '', '', True));
+      Session.Change('Clear form', ResetFormFieldsPdf(Session.Doc, nil));
+    'form_reset':
+      begin
+        A := nil;
+        if Args.Find('fields') <> nil then A := Args.Arrays['fields'];
+        Session.Change('Clear form', ResetFormFieldsPdf(Session.Doc, A));
+      end;
     else raise EPdf.Create('Unknown tool ' + Tool);
   end;
   Result := SessionSummary(Session);

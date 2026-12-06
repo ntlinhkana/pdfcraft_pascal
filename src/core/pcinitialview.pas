@@ -11,7 +11,7 @@ function UpdateInitialView(Doc: TPdfDocument; Values: TJSONObject): TBytes;
 
 implementation
 
-uses Math, pcqpdf, pcqpdfapi;
+uses Math, pcqpdf, pcqpdfapi, pcpages;
 
 const
   LayoutNames: array[0..6] of string = ('default', 'single', 'continuous', 'two_up',
@@ -35,7 +35,7 @@ end;
 
 function ReadView(Q: TQPdf; HasPages: Boolean): TJSONObject;
 var
-  Root, Prefs, Dest, First, Zoom, Flag: TQObj;
+  Root, Prefs, Dest, Zoom, Flag: TQObj;
   Mode, Kind: string;
   FullScreen: Boolean;
   I, Page: Integer;
@@ -62,17 +62,9 @@ begin
     Mode := Q.NameValue(Q.Key(Prefs, '/Direction'));
     if Mode = '/R2L' then Result.Add('binding', 'right') else Result.Add('binding', 'left');
     Result.Add('language', Q.TextValue(Q.Key(Root, '/Lang')));
-    Dest := Q.Key(Root, '/OpenAction');
-    if Q.IsDict(Dest) and (Q.NameValue(Q.Key(Dest, '/S')) = '/GoTo') then Dest := Q.Key(Dest, '/D');
-    First := Q.Item(Dest, 0);
+    Dest := OpeningDestination(Q);
     Page := 1;
-    if HasPages and (Q.ObjId(First) > 0) then
-      for I := 1 to Q.PageCount do
-        if Q.SameObject(Q.Page(I), First) then
-        begin
-          Page := I;
-          Break;
-        end;
+    if HasPages then Page := Max(1, PhysicalDestinationPage(Q, Dest));
     Result.Add('page', Page);
     Mode := 'default';
     Kind := Q.NameValue(Q.Item(Dest, 1));
@@ -130,6 +122,19 @@ var
     if Result = nil then Result := Current.Find(Key);
   end;
 
+  function Changed(const Key: string): Boolean;
+  var
+    Prior, Updated: TJSONData;
+  begin
+    Updated := Values.Find(Key);
+    if Updated = nil then Exit(False);
+    Prior := Current.Find(Key);
+    if Prior = nil then Exit(True);
+    if (Prior.JSONType = jtNumber) and (Updated.JSONType = jtNumber) then
+      Exit(not SameValue(Prior.AsFloat, Updated.AsFloat));
+    Result := Prior.AsJSON <> Updated.AsJSON;
+  end;
+
   procedure Named(Obj: TQObj; const Key, Name: string);
   begin
     if Name = '' then Q.Remove(Obj, Key) else Q.Put(Obj, Key, Q.NewName(Name));
@@ -151,8 +156,7 @@ begin
     for I := 0 to Values.Count - 1 do
     begin
       if Values.Names[I] = 'doc' then Continue;
-      V := Current.Find(Values.Names[I]);
-      if (V = nil) or (V.AsJSON <> Values.Items[I].AsJSON) then
+      if Changed(Values.Names[I]) then
       begin
         HasValue := True;
         Break;
@@ -205,7 +209,7 @@ begin
         if not (C in ['a'..'z', 'A'..'Z', '0'..'9', '-']) then raise EPdf.Create('Enter a BCP 47 language tag');
       if S = '' then Q.Remove(Root, '/Lang') else Q.Put(Root, '/Lang', Q.NewText(S));
     end;
-    if (Values.Find('page') <> nil) or (Values.Find('magnification') <> nil) then
+    if Changed('page') or Changed('magnification') then
     begin
       Page := RequireInt(Value('page').AsString, 'Opening page', 1, Doc.PageCount);
       V := Value('magnification');
@@ -240,7 +244,9 @@ begin
         if HasValue then Q.Add(Arr, Q.NewNumber(Zoom)) else AddNull;
       end
       else if (Mode = '/FitH') or (Mode = '/FitV') then AddNull;
-      Q.Put(Root, '/OpenAction', Arr);
+      if (Page = 1) and (V.JSONType = jtString) and (V.AsString = 'default') then
+        Q.Remove(Root, '/OpenAction')
+      else Q.Put(Root, '/OpenAction', Arr);
     end;
     Result := Q.Edited;
   finally

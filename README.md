@@ -38,6 +38,8 @@ Open **Compare files** from Home or the **File** menu. Pick both versions in the
 
 Use **Scan & OCR → Enhance scanned file** to reduce shadows or speckles in full-page scans without clearing their searchable text, links, or comments. Choose the pages and apply the cleanup. Undo restores the source scans.
 
+Open **Convert → Enhance camera image** to straighten a photographed document. Adjust the four corners in the preview, choose the appearance, then click **Enhance page**. Save keeps the change and Undo restores the original page. Automation exposes the same operation as `page_enhance_camera`.
+
 **Recognize text** supports Arabic, Chinese (Simplified), English, French, German, Hebrew, Japanese, vertical Japanese, Spanish and Vietnamese. Hold Ctrl when choosing languages for a multilingual scan. In automation, pass a language such as `eng+vie` to `ocr_recognize`.
 
 OCR skips pages that already contain text by default. Verify opens at the first page with recognized words and marks skipped pages in its page list. Use region OCR in Verify or set `allow_existing_text: true` in automation to recognize text on those pages. Each requested language model must load before recognition begins.
@@ -47,6 +49,8 @@ OCR skips pages that already contain text by default. Verify opens at the first 
 Choose **Editable text PDF** in OCR to save verified words as editable page text in a separate PDF. Unicode output embeds the required glyph outlines when the bundled fonts provide them. Use **Searchable PDF** to retain the original scan appearance. **Dictionary** in OCR Verify saves accepted words for the selected language and skips them when navigating uncertain words. In automation, pass `output: "editable"` with `out` pointing to a new PDF, or pass `verify_only: true` with a `dictionary` array to see which words need review.
 
 **Fill & Sign** places text, dates, checkmarks and other marks on the page. Type a signature, draw one, or choose a PNG or JPEG. Click the PDF or press Enter to place the item. Drag to move it and use a corner to resize it. **Lock Fill & Sign items** bakes the marks into the page while retaining form fields and review comments. Set `flatten_fill_sign: true` in `doc_save` to lock marks when saving through automation.
+
+Choose **Place signature → Scan** to remove paper and shadows from a signature photo. Adjust the crop and ink sensitivity, then choose **Use scan** and **Use signature**. The background stays transparent when placed on the page. Automation accepts `scan: true` with a photo `path` and an optional `sensitivity` from 0 to 100.
 
 **Print** previews each output sheet. Choose a Windows printer or save an imposed PDF with selectable text. **Print selected area** accepts a rectangle drawn on the page or entered in points and previews it before printing or saving it as an image PDF.
 

@@ -16,9 +16,11 @@ type
     Image: TPixels;
   end;
   TPlacedFillMark = record
-    Id, Kind: string;
+    Id, Kind, Text, Author, BorderShape: string;
     Box: TPdfRect;
-    Locked: Boolean;
+    FontSize, Border: Double;
+    Color, BorderColor: LongWord;
+    Locked, Editable: Boolean;
   end;
   TPlacedFillMarks = array of TPlacedFillMark;
 
@@ -27,11 +29,15 @@ function ReadSignatureImage(const Data: TBytes; MaxSide: Integer = 1280): TPixel
 function AddFillMark(Doc: TPdfDocument; Page: Integer; const Mark: TFillMark; out Id: string): TBytes;
 function FillMarksOnPage(Doc: TPdfDocument; Page: Integer): TPlacedFillMarks;
 function MoveFillMark(Doc: TPdfDocument; Page: Integer; const Id: string; const Box: TPdfRect): TBytes;
+function EditFillMark(Doc: TPdfDocument; Page: Integer; const Id: string; const Mark: TFillMark): TBytes;
+function DeleteFillMark(Doc: TPdfDocument; Page: Integer; const Id: string): TBytes;
+function LockFillMark(Doc: TPdfDocument; Page: Integer; const Id: string; Locked: Boolean): TBytes;
 function FlattenFillMarks(Doc: TPdfDocument; const Pages: TIntArray; out Count: Integer): TBytes;
 
 implementation
 
-uses Windows, Math, Types, pcgeometry, pcqpdf, pcqpdfapi, pccontent, pcraster;
+uses Windows, Math, Types, pcgeometry, pcqpdf, pcqpdfapi, pccontent, pcraster,
+  pcoutlinefonts, pcpdfsyntax;
 
 const
   MaxMarkCount = 10000;
@@ -286,18 +292,28 @@ begin
     XY(X + K * RX, Y - RY) + ' ' + XY(X + RX, Y - K * RY) + ' ' + XY(X + RX, Y) + ' c S ';
 end;
 
+function UnicodeTextHex(const Text: string): RawByteString;
+var
+  C: WideChar;
+begin
+  Result := 'FEFF';
+  for C in UTF8Decode(Text) do Result := Result + IntToHex(Ord(C), 4);
+end;
+
 function TextProgram(Q: TQPdf; Resources: TQObj; const Mark: TFillMark;
   out W, H, MarginX, MarginY: Double): RawByteString;
 var
   Lines: TStringArray;
   Line, Portion: string;
   Wide: UnicodeString;
-  Hex, Paths, Color: RawByteString;
+  Hex, Color: RawByteString;
   Font, Fonts: TQObj;
   Box: TPdfRect;
-  Columns, I, N, Cut: Integer;
-  BaseW, BaseH, Stroke, Y, Scale: Double;
+  Columns, I, Cut: Integer;
+  BaseW, BaseH, Stroke, X, Y: Double;
   HasType1: Boolean;
+  Outlines: TPdfOutlineFonts;
+  Run: TOutlineTextRun;
 begin
   if (Trim(Mark.Text) = '') or (Length(Mark.Text) > 8192) or (Pos(#0, Mark.Text) > 0) then
     raise EPdf.Create('Enter text of up to 8192 bytes');
@@ -346,44 +362,55 @@ begin
   Result := Result + Color + ' rg ';
   Y := H - MarginY - 4 - Mark.FontSize;
   HasType1 := False;
-  for I := 0 to High(Lines) do
-  begin
-    Line := Lines[I];
-    if Trim(Line) <> '' then
+  Outlines := nil;
+  try
+    for I := 0 to High(Lines) do
     begin
-      Hex := '';
-      try
-        Hex := WinAnsiHex(Line);
-      except
-        on E: EPdf do Hex := '';
-      end;
-      if Hex <> '' then
+      Line := Lines[I];
+      if Trim(Line) <> '' then
       begin
-        HasType1 := True;
-        Result := Result + 'BT /Helv ' + PdfNumber(Mark.FontSize) + ' Tf ' + XY(MarginX + 4, Y) +
-          ' Td <' + Hex + '> Tj ET ';
-      end
-      else
-      begin
-        Paths := Outline(Line, False, Box);
-        N := Length(UTF8Decode(Line));
-        Scale := Math.Min(Mark.FontSize / FontUnits, (N * Mark.FontSize) / Math.Max(1.0, Box.Right - Box.Left));
-        Result := Result + 'q ' + MatrixText(Affine(Scale, 0, 0, Scale,
-          MarginX + 4 - Math.Min(0.0, Box.Left) * Scale, Y)) + ' cm ' + Paths + ' Q ';
+        Hex := '';
+        try
+          Hex := WinAnsiHex(Line);
+        except
+          on E: EPdf do Hex := '';
+        end;
+        Result := Result + '/Span << /ActualText <' + UnicodeTextHex(Line) + '> >> BDC ';
+        if Hex <> '' then
+        begin
+          HasType1 := True;
+          Result := Result + 'BT /Helv ' + PdfNumber(Mark.FontSize) + ' Tf ' + XY(MarginX + 4, Y) +
+            ' Td <' + Hex + '> Tj ET ';
+        end
+        else
+        begin
+          if Outlines = nil then Outlines := TPdfOutlineFonts.Create;
+          X := MarginX + 4;
+          for Run in Outlines.Encode(UTF8Decode(Line), Box) do
+          begin
+            Result := Result + 'BT ' + Run.FontName + ' ' + PdfNumber(Mark.FontSize) + ' Tf ' +
+              XY(X, Y) + ' Td <' + Run.Codes + '> Tj ET ';
+            X := X + Run.Advance * Mark.FontSize / 1000;
+          end;
+        end;
+        Result := Result + 'EMC ';
       end;
+      Y := Y - Mark.FontSize * 1.2;
     end;
-    Y := Y - Mark.FontSize * 1.2;
-  end;
-  if HasType1 then
-  begin
-    Font := Q.NewDict;
-    Q.Put(Font, '/Type', Q.NewName('/Font'));
-    Q.Put(Font, '/Subtype', Q.NewName('/Type1'));
-    Q.Put(Font, '/BaseFont', Q.NewName('/Helvetica'));
-    Q.Put(Font, '/Encoding', Q.NewName('/WinAnsiEncoding'));
     Fonts := Q.NewDict;
-    Q.Put(Fonts, '/Helv', Font);
+    if HasType1 then
+    begin
+      Font := Q.NewDict;
+      Q.Put(Font, '/Type', Q.NewName('/Font'));
+      Q.Put(Font, '/Subtype', Q.NewName('/Type1'));
+      Q.Put(Font, '/BaseFont', Q.NewName('/Helvetica'));
+      Q.Put(Font, '/Encoding', Q.NewName('/WinAnsiEncoding'));
+      Q.Put(Fonts, '/Helv', Font);
+    end;
+    if Outlines <> nil then Outlines.PutFonts(Q, Fonts);
     Q.Put(Resources, '/Font', Fonts);
+  finally
+    Outlines.Free;
   end;
 end;
 
@@ -499,54 +526,83 @@ begin
     raise EPdf.Create('The mark must intersect the PDF page');
 end;
 
-function AddFillMark(Doc: TPdfDocument; Page: Integer; const Mark: TFillMark; out Id: string): TBytes;
+procedure PutFillStyle(Q: TQPdf; A: TQObj; const Mark: TFillMark);
 var
-  Q: TQPdf;
-  P, Annots, A, Resources, Form, Dict, AP: TQObj;
+  Style: TQObj;
+begin
+  Style := Q.NewDict;
+  Q.Put(Style, '/FontSize', Q.NewNumber(Mark.FontSize));
+  Q.Put(Style, '/Color', Q.NewInt(Mark.Color));
+  Q.Put(Style, '/Border', Q.NewNumber(Mark.Border));
+  Q.Put(Style, '/BorderColor', Q.NewInt(Mark.BorderColor));
+  Q.Put(Style, '/BorderShape', Q.NewText(Mark.BorderShape));
+  Q.Put(A, '/PCFillStyle', Style);
+  if (Mark.Kind = 'text') or (Mark.Kind = 'date') then
+    Q.Put(A, '/DA', Q.NewText('/Helv ' + PdfNumber(Mark.FontSize) + ' Tf ' + ColorOperands(Mark.Color) + ' rg'));
+end;
+
+function FillAppearance(Doc: TPdfDocument; Q: TQPdf; Page: Integer; const Mark: TFillMark;
+  KeepTopLeft: Boolean; out Box: TPdfRect; out Stamp: string): TQObj;
+var
+  Resources, Form, Dict: TQObj;
   Local, User: TPdfAffine;
-  Box: TPdfRect;
   W, H, X, Y, MarginX, MarginY: Double;
-  Stamp, Subtype: string;
   ProgramText: RawByteString;
 begin
-  Doc.Require(pcComment);
   if IsNan(Mark.X) or IsNan(Mark.Y) or (Abs(Mark.X) > 1000000) or (Abs(Mark.Y) > 1000000) or
     (Length(Mark.Author) > 1024) then raise EPdf.Create('The mark location or author is out of range');
   User := Invert(Doc.DisplayMatrix(Page));
+  Resources := Q.NewDict;
+  X := Mark.X;
+  Y := Mark.Y;
+  Stamp := '';
+  if (Mark.Kind = 'text') or (Mark.Kind = 'date') then
+  begin
+    ProgramText := TextProgram(Q, Resources, Mark, W, H, MarginX, MarginY);
+    if not KeepTopLeft then
+    begin
+      X := X - MarginX;
+      Y := Y - MarginY;
+    end;
+  end
+  else
+  begin
+    ProgramText := GraphicProgram(Q, Resources, Mark, W, H, Stamp);
+    if not KeepTopLeft then
+    begin
+      if (Mark.Kind <> 'signature') and (Mark.Kind <> 'initials') then X := X - W / 2;
+      Y := Y - H / 2;
+    end;
+  end;
+  Box := MapBox(User, ScreenRect(X, Y, W, H));
+  CheckPosition(Doc, Page, Box);
+  Local := Compose(Affine(1, 0, 0, 1, -Box.Left, -Box.Bottom),
+    Compose(User, Affine(1, 0, 0, -1, X, Y + H)));
+  Form := Q.NewStream('q ' + MatrixText(Local) + ' cm ' + ProgramText + ' Q'#10);
+  Dict := qpdf_oh_get_dict(Q.Handle, Form);
+  Q.Put(Dict, '/Type', Q.NewName('/XObject'));
+  Q.Put(Dict, '/Subtype', Q.NewName('/Form'));
+  Q.Put(Dict, '/BBox', NumericArray(Q, [0, 0, Box.Right - Box.Left, Box.Top - Box.Bottom]));
+  Q.Put(Dict, '/Resources', Resources);
+  Result := Q.NewDict;
+  Q.Put(Result, '/N', Form);
+end;
+
+function AddFillMark(Doc: TPdfDocument; Page: Integer; const Mark: TFillMark; out Id: string): TBytes;
+var
+  Q: TQPdf;
+  P, Annots, A, AP: TQObj;
+  Box: TPdfRect;
+  Stamp, Subtype: string;
+begin
+  Doc.Require(pcComment);
   Q := Doc.OpenObjects;
   try
     P := Q.Page(Page);
     Annots := Q.Key(P, '/Annots');
     if Q.Count(Annots) >= MaxMarkCount then raise EPdf.Create('This page has too many annotations');
-    Resources := Q.NewDict;
-    X := Mark.X;
-    Y := Mark.Y;
-    if (Mark.Kind = 'text') or (Mark.Kind = 'date') then
-    begin
-      Subtype := '/FreeText';
-      ProgramText := TextProgram(Q, Resources, Mark, W, H, MarginX, MarginY);
-      X := X - MarginX;
-      Y := Y - MarginY;
-    end
-    else
-    begin
-      Subtype := '/Stamp';
-      ProgramText := GraphicProgram(Q, Resources, Mark, W, H, Stamp);
-      if (Mark.Kind <> 'signature') and (Mark.Kind <> 'initials') then X := X - W / 2;
-      Y := Y - H / 2;
-    end;
-    Box := MapBox(User, ScreenRect(X, Y, W, H));
-    CheckPosition(Doc, Page, Box);
-    Local := Compose(Affine(1, 0, 0, 1, -Box.Left, -Box.Bottom),
-      Compose(User, Affine(1, 0, 0, -1, X, Y + H)));
-    Form := Q.NewStream('q ' + MatrixText(Local) + ' cm ' + ProgramText + ' Q'#10);
-    Dict := qpdf_oh_get_dict(Q.Handle, Form);
-    Q.Put(Dict, '/Type', Q.NewName('/XObject'));
-    Q.Put(Dict, '/Subtype', Q.NewName('/Form'));
-    Q.Put(Dict, '/BBox', NumericArray(Q, [0, 0, Box.Right - Box.Left, Box.Top - Box.Bottom]));
-    Q.Put(Dict, '/Resources', Resources);
-    AP := Q.NewDict;
-    Q.Put(AP, '/N', Form);
+    AP := FillAppearance(Doc, Q, Page, Mark, False, Box, Stamp);
+    if (Mark.Kind = 'text') or (Mark.Kind = 'date') then Subtype := '/FreeText' else Subtype := '/Stamp';
     A := Q.Indirect(Q.NewDict);
     Id := NewId;
     Q.Put(A, '/Type', Q.NewName('/Annot'));
@@ -558,13 +614,11 @@ begin
     Q.Put(A, '/PCFillSign', qpdf_oh_new_bool(Q.Handle, 1));
     Q.Put(A, '/PCFillKind', Q.NewName('/' + Mark.Kind));
     Q.Put(A, '/AP', AP);
+    PutFillStyle(Q, A, Mark);
     if Mark.Author <> '' then Q.Put(A, '/T', Q.NewText(Mark.Author));
     if Mark.Text <> '' then Q.Put(A, '/Contents', Q.NewText(Mark.Text));
     if Subtype = '/FreeText' then
-    begin
-      Q.Put(A, '/IT', Q.NewName('/FreeTextTypeWriter'));
-      Q.Put(A, '/DA', Q.NewText('/Helv ' + PdfNumber(Mark.FontSize) + ' Tf ' + ColorOperands(Mark.Color) + ' rg'));
-    end
+      Q.Put(A, '/IT', Q.NewName('/FreeTextTypeWriter'))
     else
     begin
       Q.Put(A, '/Name', Q.NewName(Stamp));
@@ -630,7 +684,94 @@ end;
 function FillId(Q: TQPdf; A: TQObj; Index: Integer): string;
 begin
   Result := Q.TextValue(Q.Key(A, '/NM'));
-  if Result = '' then Result := IntToStr(Index + 1);
+  if Result = '' then
+    if Q.ObjId(A) > 0 then Result := 'object-' + IntToStr(Q.ObjId(A)) + '-' + IntToStr(Q.ObjGen(A))
+    else Result := 'item-' + IntToStr(Index);
+end;
+
+procedure PreserveFillIds(Q: TQPdf; Annots: TQObj);
+var
+  I: Integer;
+  A: TQObj;
+begin
+  for I := 0 to Q.Count(Annots) - 1 do
+  begin
+    A := Q.Item(Annots, I);
+    if (FillKind(Q, A) <> '') and (Q.TextValue(Q.Key(A, '/NM')) = '') then
+      Q.Put(A, '/NM', Q.NewText(FillId(Q, A, I)));
+  end;
+end;
+
+procedure ReadFillStyle(Q: TQPdf; A: TQObj; var M: TPlacedFillMark);
+var
+  Style: TQObj;
+  Reader: TPdfProgramReader;
+  Op: TPdfOperation;
+  DA: string;
+  R, G, B: Double;
+begin
+  M.Text := Q.TextValue(Q.Key(A, '/Contents'));
+  M.Author := Q.TextValue(Q.Key(A, '/T'));
+  M.Editable := (M.Kind = 'text') or (M.Kind = 'date');
+  M.FontSize := 10;
+  M.Color := 0;
+  M.Border := 0;
+  M.BorderShape := 'rectangle';
+  DA := Q.TextValue(Q.Key(A, '/DA'));
+  if (DA <> '') and (Length(DA) <= 4096) then
+  begin
+    Reader := TPdfProgramReader.Create(DA);
+    try
+      while Reader.Next(Op) do
+        if (Op.Name = 'Tf') and (Length(Op.Args) = 2) and (Op.Args[1].Kind = ptNumber) then
+        begin
+          if (Op.Args[1].Number >= 4) and (Op.Args[1].Number <= 300) then M.FontSize := Op.Args[1].Number;
+        end
+        else if (Op.Name = 'rg') and (Length(Op.Args) = 3) and (Op.Args[0].Kind = ptNumber) and
+          (Op.Args[1].Kind = ptNumber) and (Op.Args[2].Kind = ptNumber) then
+        begin
+          R := EnsureRange(Op.Args[0].Number, 0.0, 1.0);
+          G := EnsureRange(Op.Args[1].Number, 0.0, 1.0);
+          B := EnsureRange(Op.Args[2].Number, 0.0, 1.0);
+          M.Color := (Round(R * 255) shl 16) or (Round(G * 255) shl 8) or Round(B * 255);
+        end;
+    finally
+      Reader.Free;
+    end;
+  end;
+  M.BorderColor := M.Color;
+  Style := Q.Key(A, '/PCFillStyle');
+  if Q.IsNull(Style) then Exit;
+  M.FontSize := Q.NumberValue(Q.Key(Style, '/FontSize'));
+  M.Color := Q.IntegerValue(Q.Key(Style, '/Color')) and $FFFFFF;
+  M.Border := Q.NumberValue(Q.Key(Style, '/Border'));
+  M.BorderColor := Q.IntegerValue(Q.Key(Style, '/BorderColor')) and $FFFFFF;
+  M.BorderShape := Q.TextValue(Q.Key(Style, '/BorderShape'));
+end;
+
+function FindFillMark(Q: TQPdf; Page: Integer; const Id: string; AllowLocked: Boolean;
+  out Annots: TQObj; out Index: Integer): TQObj;
+var
+  I: Integer;
+  A: TQObj;
+  Flags: Int64;
+begin
+  if (Id = '') or (Length(Id) > 1024) then raise EPdf.Create('Choose a Fill & Sign item');
+  Annots := Q.Key(Q.Page(Page), '/Annots');
+  if Q.Count(Annots) > MaxMarkCount then raise EPdf.Create('This page has too many annotations');
+  PreserveFillIds(Q, Annots);
+  for I := 0 to Q.Count(Annots) - 1 do
+  begin
+    A := Q.Item(Annots, I);
+    if (FillId(Q, A, I) <> Id) or (FillKind(Q, A) = '') then Continue;
+    Flags := Q.IntegerValue(Q.Key(A, '/F'));
+    if ((Flags and (1 or 2 or 32 or 64)) <> 0) or
+      (not AllowLocked and ((Flags and (128 or 512)) <> 0)) then
+      raise EPdf.Create('This mark is hidden, read-only or locked');
+    Index := I;
+    Exit(A);
+  end;
+  raise EPdf.Create('The fill mark was not found');
 end;
 
 function FillMarksOnPage(Doc: TPdfDocument; Page: Integer): TPlacedFillMarks;
@@ -656,8 +797,9 @@ begin
       Flags := Q.IntegerValue(Q.Key(A, '/F'));
       if (Flags and (1 or 2 or 32)) <> 0 then Continue;
       M.Id := FillId(Q, A, I);
-      M.Locked := (Flags and (64 or 128)) <> 0;
+      M.Locked := (Flags and (64 or 128 or 512)) <> 0;
       M.Box := MapBox(Display, ReadBox(Q, Q.Key(A, '/Rect')));
+      ReadFillStyle(Q, A, M);
       Insert(M, Result, Length(Result));
     end;
   finally
@@ -668,7 +810,7 @@ end;
 function MoveFillMark(Doc: TPdfDocument; Page: Integer; const Id: string; const Box: TPdfRect): TBytes;
 var
   Q: TQPdf;
-  P, Annots, A: TQObj;
+  Annots, A: TQObj;
   I: Integer;
   UserBox: TPdfRect;
 begin
@@ -678,19 +820,80 @@ begin
   CheckPosition(Doc, Page, UserBox);
   Q := Doc.OpenObjects;
   try
-    P := Q.Page(Page);
-    Annots := Q.Key(P, '/Annots');
-    if Q.Count(Annots) > MaxMarkCount then raise EPdf.Create('This page has too many annotations');
-    for I := 0 to Q.Count(Annots) - 1 do
-    begin
-      A := Q.Item(Annots, I);
-      if (FillId(Q, A, I) <> Id) or (FillKind(Q, A) = '') then Continue;
-      if (Q.IntegerValue(Q.Key(A, '/F')) and (1 or 2 or 32 or 64 or 128)) <> 0 then
-        raise EPdf.Create('This mark is hidden or locked');
-      Q.Put(A, '/Rect', NumericArray(Q, [UserBox.Left, UserBox.Bottom, UserBox.Right, UserBox.Top]));
-      Exit(SaveObjects(Doc, Q, TQObjects.Create(P, A)));
-    end;
-    raise EPdf.Create('The fill mark was not found');
+    A := FindFillMark(Q, Page, Id, False, Annots, I);
+    Q.Put(A, '/Rect', NumericArray(Q, [UserBox.Left, UserBox.Bottom, UserBox.Right, UserBox.Top]));
+    Result := Q.Edited;
+  finally
+    Q.Free;
+  end;
+end;
+
+function EditFillMark(Doc: TPdfDocument; Page: Integer; const Id: string; const Mark: TFillMark): TBytes;
+var
+  Q: TQPdf;
+  A, Annots, AP: TQObj;
+  Index: Integer;
+  Updated: TFillMark;
+  Box, Previous: TPdfRect;
+  Stamp, Kind: string;
+begin
+  Doc.Require(pcComment);
+  Q := Doc.OpenObjects;
+  try
+    A := FindFillMark(Q, Page, Id, False, Annots, Index);
+    Kind := FillKind(Q, A);
+    if (Kind <> 'text') and (Kind <> 'date') then
+      raise EPdf.Create('Text and style editing apply only to text and dates');
+    Updated := Mark;
+    Updated.Kind := Kind;
+    Previous := MapBox(Doc.DisplayMatrix(Page), ReadBox(Q, Q.Key(A, '/Rect')));
+    Updated.X := Previous.Left;
+    Updated.Y := Previous.Bottom;
+    AP := FillAppearance(Doc, Q, Page, Updated, True, Box, Stamp);
+    Q.Put(A, '/AP', AP);
+    Q.Put(A, '/Contents', Q.NewText(Updated.Text));
+    Q.Put(A, '/Rect', NumericArray(Q, [Box.Left, Box.Bottom, Box.Right, Box.Top]));
+    PutFillStyle(Q, A, Updated);
+    Result := Q.Edited;
+  finally
+    Q.Free;
+  end;
+end;
+
+function DeleteFillMark(Doc: TPdfDocument; Page: Integer; const Id: string): TBytes;
+var
+  Q: TQPdf;
+  Annots: TQObj;
+  Index: Integer;
+begin
+  Doc.Require(pcComment);
+  Q := Doc.OpenObjects;
+  try
+    FindFillMark(Q, Page, Id, False, Annots, Index);
+    Q.Erase(Annots, Index);
+    Result := Q.Edited;
+  finally
+    Q.Free;
+  end;
+end;
+
+function LockFillMark(Doc: TPdfDocument; Page: Integer; const Id: string; Locked: Boolean): TBytes;
+var
+  Q: TQPdf;
+  A, Annots: TQObj;
+  Index: Integer;
+  Flags, Previous: Int64;
+begin
+  Doc.Require(pcComment);
+  Q := Doc.OpenObjects;
+  try
+    A := FindFillMark(Q, Page, Id, True, Annots, Index);
+    Previous := Q.IntegerValue(Q.Key(A, '/F'));
+    Flags := Previous and not (128 or 512);
+    if Locked then Flags := Flags or 128 or 512;
+    if Flags = Previous then Exit(Doc.Bytes);
+    Q.Put(A, '/F', Q.NewInt(Flags));
+    Result := Q.Edited;
   finally
     Q.Free;
   end;

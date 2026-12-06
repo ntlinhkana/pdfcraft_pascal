@@ -7,7 +7,7 @@ interface
 uses Windows;
 
 const
-  PCMABIVersion = 1;
+  PCMABIVersion = 2;
   PCM_OK = 0;
   PCM_INVALID = 1;
   PCM_ERROR = 2;
@@ -24,6 +24,11 @@ const
   PCM_CHAR_LINE_BREAK = 4;
   PCM_CHAR_VERTICAL = 8;
   PCM_CHAR_RTL = 16;
+
+  PCM_VIEW_FIT = 1;
+  PCM_VIEW_WIDTH = 2;
+  PCM_VIEW_HEIGHT = 3;
+  PCM_VIEW_RECT = 4;
 
 type
   TPCMError = record
@@ -61,9 +66,16 @@ type
     Left, Top, Right, Bottom: LongInt;
   end;
 
+  TPCMDestination = record
+    Page, Kind: LongInt;
+    Coordinates: LongWord;
+    X, Y, Width, Height, Zoom: Single;
+  end;
+
   TPCMBookmark = record
     Title: PAnsiChar;
-    Page, Parent: LongInt;
+    Parent: LongInt;
+    Destination: TPCMDestination;
   end;
   PPCMBookmark = ^TPCMBookmark;
 
@@ -127,7 +139,7 @@ var
     out Error: TPCMError): LongInt; cdecl;
   PCMDocNamedPage: function(Doc: Pointer; Name: PAnsiChar; out Target: LongInt;
     out Error: TPCMError): LongInt; cdecl;
-  PCMPageLink: function(Page: Pointer; X, Y: Double; out Target: LongInt; out URI: PAnsiChar;
+  PCMPageLink: function(Page: Pointer; X, Y: Double; out Destination: TPCMDestination; out URI: PAnsiChar;
     out Error: TPCMError): LongInt; cdecl;
   PCMPageFields: function(Page: Pointer; out Items: PPCMField; out Count: SizeUInt;
     out Error: TPCMError): LongInt; cdecl;

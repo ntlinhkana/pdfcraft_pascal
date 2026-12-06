@@ -153,18 +153,70 @@ begin
   UpdateStatus(ScanCleanSummary(Report));
 end;
 
+procedure TMainWindow.EnhanceCamera;
+var
+  Session: TPdfSession;
+  Id: string;
+  Version: Integer;
+  Data: TBytes;
+begin
+  Session := ActiveSession;
+  if Session = nil then Exit;
+  Id := Session.Id;
+  Version := Session.Version;
+  if not RunCameraDialog(Self, FTheme, Session.Doc, FViewer.Page, Data) then Exit;
+  Session := FWorkspace.Find(Id);
+  if Session.Version <> Version then
+    raise EPdf.Create('The PDF changed during camera enhancement. Start the enhancement again.');
+  Session.Change('Enhance camera image', Data);
+  SyncView;
+  UpdateStatus('Camera image enhanced');
+end;
+
 procedure TMainWindow.ViewerEditText(Sender: TObject; Page, Number: Integer);
+begin
+  BeginInlineText(Page, Number);
+end;
+
+procedure TMainWindow.BeginInlineText(Page, Number: Integer);
 var
   Items: TTextObjects;
+  Context: TTextEditContext;
   I: Integer;
 begin
+  if ActiveSession = nil then Exit;
   Items := PageTextObjects(ActiveSession.Doc, Page, True);
   for I := High(Items) downto 0 do
     if Items[I].Number <= Number then
     begin
-      EditExistingText(Page, Items[I]);
+      Context.SessionId := ActiveSession.Id;
+      Context.Version := ActiveSession.Version;
+      Context.Page := Page;
+      Context.ObjectNumber := Items[I].Number;
+      FInlineTextSessionId := Context.SessionId;
+      FInlineText.StartEdit(Context, Items[I].Content);
+      FViewer.Mode := 'edit content';
+      FInlineText.BringToFront;
+      UpdateStatus('Editing page text. Ctrl+Enter applies; Escape cancels.');
       Exit;
     end;
+end;
+
+procedure TMainWindow.InlineTextCommit(Sender: TObject; const Context: TTextEditContext; const Value: string);
+begin
+  if (ActiveSession = nil) or (ActiveSession.Id <> Context.SessionId) then
+    raise EPdf.Create('The document changed while text was being edited');
+  Apply('text_edit', TJSONObject.Create(['doc', ActiveSession.Number, 'page', Context.Page,
+    'object', Context.ObjectNumber, 'text', Value, 'paragraph', True, 'generation', Context.Version]));
+  FViewer.Mode := 'select';
+  UpdateStatus('Page text updated. Undo is available.');
+end;
+
+procedure TMainWindow.InlineTextEnded(Sender: TObject);
+begin
+  FInlineTextSessionId := '';
+  if FViewer.Mode = 'edit content' then FViewer.Mode := 'select';
+  UpdateCommands;
 end;
 
 procedure TMainWindow.EditExistingText(Page: Integer; const Item: TTextObject);
@@ -181,7 +233,7 @@ begin
   begin
     try
       Apply('text_edit', TJSONObject.Create(['doc', View.Session.Number, 'page', Page,
-        'object', Item.Number, 'text', Value, 'paragraph', True]));
+        'object', Item.Number, 'text', Value, 'paragraph', True, 'generation', View.Session.Version]));
     except
       on E: EPdf do
       begin
@@ -210,7 +262,7 @@ begin
     if not FViewer.SelectedFillMark(Page, Id) then Exit;
     if Operation = 'delete fill mark' then
     begin
-      Apply('comment_delete', TJSONObject.Create(['page', Page, 'id', Id]));
+      Apply('fill_sign_delete', TJSONObject.Create(['page', Page, 'id', Id]));
       Exit;
     end;
     Apply('fill_sign_move', TJSONObject.Create(['page', Page, 'id', Id,
@@ -243,17 +295,152 @@ begin
       end;
 end;
 
+procedure TMainWindow.RefreshFillPanel;
+var
+  S: TPdfSession;
+  Id: string;
+  Page: Integer;
+begin
+  if (FFillPanel = nil) or not FFillPanel.Visible then Exit;
+  S := ActiveSession;
+  if ((S = nil) and (FFillSessionId <> '')) or
+    ((S <> nil) and ((S.Id <> FFillSessionId) or (S.Version <> FFillVersion) or (FViewer.Page <> FFillPage))) then
+  begin
+    if (S = nil) or (S.Id <> FFillSessionId) then FFillPanel.SelectItem('');
+    FFillSessionId := '';
+    if S <> nil then FFillSessionId := S.Id;
+    FFillSelection := '';
+    if S = nil then
+    begin
+      FFillVersion := -1;
+      FFillPanel.SetItems(1, nil, False, False);
+    end
+    else
+    begin
+      FFillVersion := S.Version;
+      FFillPage := FViewer.Page;
+      FFillPanel.SetItems(FFillPage, FillMarksOnPage(S.Doc, FFillPage),
+        pcComment in S.Doc.Access.Allowed, pcModify in S.Doc.Access.Allowed, S.Id, S.Version);
+    end;
+  end;
+  if FViewer.SelectedFillMark(Page, Id) and (Id <> FFillSelection) then
+  begin
+    FFillSelection := Id;
+    FFillPanel.SelectItem(Id);
+  end;
+  if (FFillDraft <> nil) and (FViewer.Mode = 'fill-sign') then FFillPanel.SetTool(FFillDraft.Strings['type'])
+  else FFillPanel.SetTool('');
+end;
+
+procedure TMainWindow.EditPanelCommand(Sender: TObject; const Command: string);
+var
+  CommandAction: TDesktopAction;
+begin
+  try
+    if Command = 'edit_mode' then CommandAction := daEditContent
+    else if Command = 'edit_text' then CommandAction := daEditText
+    else if Command = 'add_text' then CommandAction := daAddText
+    else if Command = 'add_image' then CommandAction := daAddImage
+    else if Command = 'choose_artwork' then CommandAction := daChooseArtwork
+    else if Command = 'crop' then CommandAction := daCrop
+    else if Command = 'add_link' then CommandAction := daAddLink
+    else if Command = 'decorate' then CommandAction := daDecorate
+    else if Command = 'organize' then CommandAction := daOrganize
+    else raise EPdf.Create('Unknown Edit PDF panel command');
+    DispatchAction(CommandAction);
+  except
+    on E: Exception do ShowError(E.Message);
+  end;
+end;
+
+procedure TMainWindow.ViewerFillSelection(Sender: TObject);
+begin
+  if not FChanging then RefreshFillPanel;
+end;
+
+procedure TMainWindow.FillToolChosen(Sender: TObject; const Kind: string);
+begin
+  if not AllowAction(daFillText) then raise EPdf.Create('This document does not allow Fill & Sign items');
+  case Kind of
+    'text': BeginFillAction(daFillText);
+    'date': BeginFillAction(daFillDate);
+    'check': BeginFillAction(daFillCheck);
+    'cross': BeginFillAction(daFillCross);
+    'dot': BeginFillAction(daFillDot);
+    'line': BeginFillAction(daFillLine);
+    'signature': BeginFillAction(daTypedSignature);
+    'initials': BeginFillAction(daFillInitials);
+  end;
+end;
+
+procedure TMainWindow.FillItemCommand(Sender: TObject; const Operation: string; Values: TJSONObject);
+var
+  Params: TJSONObject;
+  Data: TJSONData;
+  Count: Integer;
+  Id: string;
+  Mark: TPlacedFillMark;
+begin
+  if Operation = 'cancel' then
+  begin
+    FreeAndNil(FFillDraft);
+    FViewer.Mode := 'select';
+    FFillPanel.Status('Placement cancelled. No item was added.');
+    UpdateCommands;
+    Exit;
+  end;
+  if ActiveSession = nil then Exit;
+  if (Values.Get('session', '') <> ActiveSession.Id) or
+    (Values.Get('revision', -1) <> ActiveSession.Version) or (Values.Get('page', 0) <> FViewer.Page) then
+  begin
+    RefreshFillPanel;
+    raise EPdf.Create('The document or page changed. Select the item again.');
+  end;
+  Id := Values.Get('id', '');
+  if Operation = 'flatten' then
+  begin
+    Data := Command('fill_sign_flatten', nil);
+    try Count := TJSONObject(Data).Integers['flattened']; finally Data.Free; end;
+    SyncView;
+    FView.PendingFillLock := False;
+    if Count = 0 then FFillPanel.Status('No visible Fill & Sign items to flatten.')
+    else FFillPanel.Status(Format('Flattened %d Fill & Sign items. Other comments and form fields remain editable. Undo is available.', [Count]));
+    Exit;
+  end;
+  if Operation <> 'select' then
+  begin
+    Params := TJSONObject(Values.Clone);
+    Params.Delete('session');
+    Params.Delete('revision');
+    Apply('fill_sign_' + Operation, Params);
+    FFillPanel.Status('Item updated. Undo is available.');
+  end;
+  FFillPanel.SelectItem(Id);
+  if (Operation = 'select') or (Operation = 'move') or (Operation = 'edit') then
+  begin
+    FreeAndNil(FFillDraft);
+    FViewer.Mode := 'select';
+    for Mark in FillMarksOnPage(ActiveSession.Doc, FViewer.Page) do
+      if (Mark.Id = Id) and not Mark.Locked then
+      begin
+        FViewer.SelectFillMark(FViewer.Page, Id, Mark.Box);
+        Break;
+      end;
+    UpdateCommands;
+  end;
+end;
+
 procedure TMainWindow.BeginFillAction(CommandAction: TDesktopAction);
 var
   Draft: TJSONObject;
-  Kind, Slot, Value, Shape, ColorText, Pattern, Language, Choice: string;
-  Fields: TDialogFields;
-  Size, Border: Double;
-  Outcome, I, Index, RGB: Integer;
-  MarkItems: TPlacedFillMarks;
-  Box: TPdfRect;
-  Choices: TStringArray;
+  Kind, Slot: string;
+  Outcome: Integer;
 begin
+  FToolsShown := True;
+  FToolGroup := Ord(daTypedSignature);
+  PopulateTools;
+  ChangeVisibility;
+  RefreshFillPanel;
   case CommandAction of
     daFillLock:
       begin
@@ -261,66 +448,9 @@ begin
         FView.PendingFillLock := False;
         Exit;
       end;
-    daFillPreferences:
+    daFillPreferences, daFillMove:
       begin
-        Fields := TDialogFields.Create(
-          Field('Text size (points)', FloatToStr(FSettings.Data.Get('fill_text_size', 10.0))),
-          Field('Text colour (#RRGGBB)', FSettings.Data.Get('fill_text_color', '#000000')),
-          Field('Border width (points)', FloatToStr(FSettings.Data.Get('fill_border', 0.0))),
-          Field('Border shape (rectangle, oval, circle)', FSettings.Data.Get('fill_border_shape', 'rectangle')),
-          Field('Date pattern', FSettings.Data.Get('fill_date_format', 'm/d/yyyy')),
-          Field('Date language', FSettings.Data.Get('fill_date_language', 'auto')),
-          Field('Lock items on save (yes/no)', IfThen(FSettings.Data.Get('fill_lock_on_save', False), 'yes', 'no')));
-        if not EditFields(Self, 'Fill & Sign settings', Fields, 'Apply') then Exit;
-        Size := NumberField(Fields[0].Value, 'Text size');
-        Border := NumberField(Fields[2].Value, 'Border width');
-        ColorText := Trim(Fields[1].Value);
-        Shape := LowerCase(Trim(Fields[3].Value));
-        Pattern := Fields[4].Value;
-        Language := Trim(Fields[5].Value);
-        Choice := LowerCase(Trim(Fields[6].Value));
-        if (Size < 4) or (Size > 300) or (Border < 0) or (Border > 12) then
-          raise EPdf.Create('Text size must be 4–300 pt and a border must be 0–12 pt');
-        if (Length(ColorText) <> 7) or (ColorText[1] <> '#') or not TryStrToInt('$' + Copy(ColorText, 2, 6), RGB) then
-          raise EPdf.Create('Enter a colour as #RRGGBB');
-        if (Shape <> 'rectangle') and (Shape <> 'oval') and (Shape <> 'circle') then
-          raise EPdf.Create('Choose rectangle, oval, or circle');
-        if (Shape <> 'rectangle') and (Border = 0) then raise EPdf.Create('Choose a border width for an oval or circle');
-        if (Choice <> 'yes') and (Choice <> 'no') then raise EPdf.Create('Choose yes or no for locking on save');
-        Command('fill_sign_date_format', TJSONObject.Create(['format', Pattern, 'language', Language])).Free;
-        FSettings.Data.Floats['fill_text_size'] := Size;
-        FSettings.Data.Strings['fill_text_color'] := ColorText;
-        FSettings.Data.Floats['fill_border'] := Border;
-        FSettings.Data.Strings['fill_border_shape'] := Shape;
-        FSettings.Data.Strings['fill_date_format'] := Pattern;
-        FSettings.Data.Strings['fill_date_language'] := Language;
-        FSettings.Data.Booleans['fill_lock_on_save'] := Choice = 'yes';
-        FSettings.Save;
-        Exit;
-      end;
-    daFillMove:
-      begin
-        MarkItems := FillMarksOnPage(ActiveSession.Doc, FViewer.Page);
-        if Length(MarkItems) = 0 then raise EPdf.Create('This page has no placed Fill & Sign items');
-        SetLength(Choices, Length(MarkItems));
-        for I := 0 to High(MarkItems) do
-          Choices[I] := Format('%d  %s at %.1f, %.1f', [I + 1, MarkItems[I].Kind, MarkItems[I].Box.Left,
-            MarkItems[I].Box.Bottom]);
-        if not ChooseValue(Self, 'Move or resize placed item', 'Item', Choices[0], Choices, False, Choice) then Exit;
-        Index := RequireInt(Copy(Choice, 1, Pos(' ', Choice) - 1), 'Item', 1, Length(MarkItems)) - 1;
-        if MarkItems[Index].Locked then raise EPdf.Create('The placed item is locked');
-        Box := MarkItems[Index].Box;
-        Fields := TDialogFields.Create(Field('Left, points from left', FloatToStr(Box.Left)),
-          Field('Top, points from top', FloatToStr(Box.Bottom)), Field('Width, points', FloatToStr(Box.Right - Box.Left)),
-          Field('Height, points', FloatToStr(Box.Top - Box.Bottom)));
-        if not EditFields(Self, 'Move or resize placed item', Fields, 'Apply') then Exit;
-        Box.Left := NumberField(Fields[0].Value, 'Left');
-        Box.Bottom := NumberField(Fields[1].Value, 'Top');
-        Box.Right := Box.Left + NumberField(Fields[2].Value, 'Width');
-        Box.Top := Box.Bottom + NumberField(Fields[3].Value, 'Height');
-        Apply('fill_sign_move', TJSONObject.Create(['page', FViewer.Page, 'id', MarkItems[Index].Id,
-          'rect', JsonRect(Box)]));
-        FViewer.SelectFillMark(FViewer.Page, MarkItems[Index].Id, Box);
+        FFillPanel.FocusText;
         Exit;
       end;
   end;
@@ -340,47 +470,41 @@ begin
           if Outcome <> mrOk then Exit;
           if Draft.Get('remember', False) then
           begin
-            Draft.Delete('remember');
             FSettings.Data.Objects[Slot] := TJSONObject(Draft.Clone);
             FSettings.Save;
           end;
+          Draft.Delete('remember');
         end;
-      daFillText:
-        begin
-          Value := '';
-          if not EditLongText(Self, 'Type form text', 'Text to place on the page', Value) then Exit;
-          Kind := 'text';
-          Draft := TJSONObject.Create(['text', Value]);
-        end;
-      daFillDate:
-        begin
-          Kind := 'date';
-          Draft := TJSONObject.Create(['format', FSettings.Data.Get('fill_date_format', 'm/d/yyyy'),
-            'language', FSettings.Data.Get('fill_date_language', 'auto')]);
-        end;
+      daFillText: Kind := 'text';
+      daFillDate: Kind := 'date';
       daFillCheck: Kind := 'check';
       daFillCross: Kind := 'cross';
       daFillDot: Kind := 'dot';
       daFillLine: Kind := 'line';
       else Exit;
     end;
-    if Draft = nil then Draft := TJSONObject.Create;
+    if Draft = nil then
+      try
+        Draft := FFillPanel.Draft(Kind);
+      except
+        on E: EPdf do
+        begin
+          FFillPanel.Status(E.Message);
+          FFillPanel.FocusText;
+          Exit;
+        end;
+      end;
     Draft.Add('type', Kind);
     Draft.Add('author', FSettings.Data.Get('comment_author', ''));
-    if (Kind = 'text') or (Kind = 'date') then
-    begin
-      Draft.Add('font_size', FSettings.Data.Get('fill_text_size', 10.0));
-      Draft.Add('color', FSettings.Data.Get('fill_text_color', '#000000'));
-      Draft.Add('border', FSettings.Data.Get('fill_border', 0.0));
-      Draft.Add('border_shape', FSettings.Data.Get('fill_border_shape', 'rectangle'));
-    end;
     FFillDraft.Free;
     FFillDraft := Draft;
     Draft := nil;
     FOrganizing := False;
     FViewer.Mode := 'fill-sign';
     ChangeVisibility;
+    UpdateCommands;
     if FViewer.CanFocus then FViewer.SetFocus;
+    FFillPanel.Status('Click the page or press Enter to place the item. Escape or Cancel placement stops placement.');
     UpdateStatus('Click the page or press Enter to place the item');
   finally
     Draft.Free;
@@ -400,10 +524,24 @@ begin
   Kind := FFillDraft.Strings['type'];
   FViewer.PointToPdf(Page, Point, X, Y);
   MapPoint(ActiveSession.Doc.DisplayMatrix(Page), X, Y, DisplayX, DisplayY);
-  Draft := TJSONObject(FFillDraft.Clone);
-  Draft.Add('page', Page);
-  Draft.Add('at', TJSONArray.Create([DisplayX, DisplayY]));
-  Data := Command('fill_sign_add', Draft);
+  try
+    if (Kind = 'text') or (Kind = 'date') then
+    begin
+      Draft := FFillPanel.Draft(Kind);
+      Draft.Add('type', Kind);
+      Draft.Add('author', FFillDraft.Get('author', ''));
+    end
+    else Draft := TJSONObject(FFillDraft.Clone);
+    Draft.Add('page', Page);
+    Draft.Add('at', TJSONArray.Create([DisplayX, DisplayY]));
+    Data := Command('fill_sign_add', Draft);
+  except
+    on E: EPdf do
+    begin
+      FFillPanel.Status(E.Message);
+      Exit;
+    end;
+  end;
   try
     Id := TJSONObject(Data).Strings['id'];
   finally
@@ -423,6 +561,8 @@ begin
       FViewer.SelectFillMark(Page, Id, Mark.Box);
       Break;
     end;
+  UpdateCommands;
+  FFillPanel.Status('Placed ' + Kind + '. Select the item below to edit, lock or delete it.');
   if SaveOffer then UpdateStatus('Placed ' + Kind + '. You can lock it into the page when you save.')
   else UpdateStatus('Placed ' + Kind + '. Click again to place another, or press Escape.');
 end;
@@ -595,7 +735,7 @@ begin
           StringReplace(Copy(Items[I].Content, 1, 240), #10, ' ', [rfReplaceAll]);
         if not ChooseValue(Self, 'Edit existing text', 'Text object', Choices[0], Choices, False, Value) then Exit;
         Index := RequireInt(Copy(Value, 1, Pos(' ', Value) - 1), 'Text object', 1, N) - 1;
-        EditExistingText(P, Items[Index]);
+        BeginInlineText(P, Items[Index].Number);
       end;
     daCrop, daAddImage, daAddLink:
       begin

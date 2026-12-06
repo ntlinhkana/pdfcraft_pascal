@@ -39,6 +39,7 @@ type
     FCancelState: Pointer;
     FRenderCancel: THandle;
     procedure CheckCancelled;
+    procedure Binarize(var Samples: TBytes; Width, Height: Integer);
   public
     constructor Create(const Options: TOcrOptions; Cancel: TTessCancel = nil;
       CancelState: Pointer = nil; RenderCancel: THandle = 0);
@@ -239,35 +240,107 @@ begin
   end;
 end;
 
-procedure Binarize(var Image: TGrayImage);
+procedure TOcrEngine.Binarize(var Samples: TBytes; Width, Height: Integer);
+const
+  HalfWindow = 12;
+  Contrast = 0.34;
 var
-  Hist: array[0..255] of Integer;
-  I, Count, Threshold, ClassCount: Integer;
-  Total, Prefix, Spread, Best: Double;
-begin
-  FillChar(Hist, SizeOf(Hist), 0);
-  Total := 0;
-  Count := Length(Image.Samples);
-  for I in Image.Samples do Inc(Hist[I]);
-  for I := 0 to 255 do Total := Total + (I * Int64(Hist[I]));
-  Prefix := 0;
-  ClassCount := 0;
-  Threshold := 128;
-  Best := -1;
-  for I := 0 to 254 do
+  Sums, Squares: array of Integer;
+  Mask: TBytes;
+  X, Y, Offset, First, Last, Top, Bottom, Total, SquareTotal, Area, Value: Integer;
+  Above, Below: Integer;
+  Mean, Deviation: Double;
+  Left, Current, Right: Byte;
+
+  procedure UpdateColumns(Row, Direction: Integer);
+  var
+    P, Column, Sample: Integer;
   begin
-    Inc(ClassCount, Hist[I]);
-    Prefix := Prefix + I * Int64(Hist[I]);
-    if (ClassCount = 0) or (ClassCount = Count) then Continue;
-    Spread := Sqr(Prefix * Count - Total * ClassCount) / (Int64(ClassCount) * (Count - ClassCount));
-    if Spread > Best then
+    P := Row * Width;
+    for Column := 0 to Width - 1 do
     begin
-      Best := Spread;
-      Threshold := I;
+      Sample := Samples[P + Column];
+      Inc(Sums[Column], Sample * Direction);
+      Inc(Squares[Column], Sqr(Sample) * Direction);
     end;
   end;
-  for I := 0 to High(Image.Samples) do
-    if Image.Samples[I] <= Threshold then Image.Samples[I] := 0 else Image.Samples[I] := 255;
+
+begin
+  // Rolling Sauvola windows keep a local paper estimate around thick strokes and use O(width) sums.
+  SetLength(Sums, Width);
+  SetLength(Squares, Width);
+  SetLength(Mask, Length(Samples));
+  Top := 0;
+  Bottom := Min(HalfWindow, Height);
+  for Y := 0 to Bottom - 1 do UpdateColumns(Y, 1);
+  for Y := 0 to Height - 1 do
+  begin
+    if (Y and 31) = 0 then CheckCancelled;
+    Offset := Y * Width;
+    Total := 0;
+    SquareTotal := 0;
+    First := 0;
+    Last := Min(HalfWindow, Width);
+    for X := 0 to Last - 1 do
+    begin
+      Inc(Total, Sums[X]);
+      Inc(SquareTotal, Squares[X]);
+    end;
+    for X := 0 to Width - 1 do
+    begin
+      Area := (Last - First) * (Bottom - Top);
+      Value := Samples[Offset + X] * Area;
+      if 100 * Value <= 66 * Total then Mask[Offset + X] := 0
+      else if Value >= Total then Mask[Offset + X] := 255
+      else
+      begin
+        Mean := Total / Area;
+        Deviation := Sqrt(Max(0, SquareTotal / Area - Sqr(Mean)));
+        if Value <= Total * (1 + Contrast * (Deviation / 128 - 1)) then Mask[Offset + X] := 0
+        else Mask[Offset + X] := 255;
+      end;
+      if X >= HalfWindow then
+      begin
+        Dec(Total, Sums[First]);
+        Dec(SquareTotal, Squares[First]);
+        Inc(First);
+      end;
+      if Last < Width then
+      begin
+        Inc(Total, Sums[Last]);
+        Inc(SquareTotal, Squares[Last]);
+        Inc(Last);
+      end;
+    end;
+    if Y >= HalfWindow then
+    begin
+      UpdateColumns(Top, -1);
+      Inc(Top);
+    end;
+    if Bottom < Height then
+    begin
+      UpdateColumns(Bottom, 1);
+      Inc(Bottom);
+    end;
+  end;
+  // Grow ink by one pixel, horizontally and vertically, to reconnect antialiased strokes.
+  for Y := 0 to Height - 1 do
+  begin
+    if (Y and 31) = 0 then CheckCancelled;
+    Offset := Y * Width;
+    Above := Max(0, Y - 1) * Width;
+    Below := Min(Height - 1, Y + 1) * Width;
+    Left := 255;
+    Current := Mask[Above] and Mask[Offset] and Mask[Below];
+    for X := 0 to Width - 1 do
+    begin
+      if X + 1 < Width then Right := Mask[Above + X + 1] and Mask[Offset + X + 1] and Mask[Below + X + 1]
+      else Right := 255;
+      Samples[Offset + X] := Left and Current and Right;
+      Left := Current;
+      Current := Right;
+    end;
+  end;
 end;
 
 function SkewAngle(const Image: TGrayImage): Double;
@@ -505,8 +578,6 @@ begin
   Raster.BGRA := nil;
   if FOptions.Denoise then Despeckle(Orig);
   CheckCancelled;
-  if FOptions.Binarize then Binarize(Orig);
-  CheckCancelled;
   Angle := 0;
   if (FOrientation <> nil) and not HasRegion then
   begin
@@ -531,6 +602,7 @@ begin
   else Clean := Upright;
   Upright.Samples := nil;
   CheckCancelled;
+  if FOptions.Binarize then Binarize(Clean.Samples, Clean.Width, Clean.Height);
   CA := Cos(Angle);
   SA := Sin(Angle);
   Doc.PixelToPage(Page, Width, Height, 0, 0, 0, X0, Y0);

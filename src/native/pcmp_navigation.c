@@ -46,6 +46,44 @@ void pcm_drop_page_navigation(pcm_page *page)
     fz_drop_link(page->doc->ctx, page->links);
 }
 
+static pcm_destination read_destination(pcm_doc *doc, const char *uri)
+{
+    pcm_destination result = { .page = -1 };
+    fz_link_dest value;
+
+    if (!uri || fz_is_external_link(doc->ctx, uri))
+        return result;
+    value = pdf_resolve_link_dest(doc->ctx, doc->pdf, uri);
+    if (value.loc.page < 0 || value.loc.page >= doc->count)
+        return result;
+    result.page = value.loc.page;
+    switch (value.type) {
+    case FZ_LINK_DEST_FIT: case FZ_LINK_DEST_FIT_B: result.kind = PCM_VIEW_FIT; break;
+    case FZ_LINK_DEST_FIT_H: case FZ_LINK_DEST_FIT_BH: result.kind = PCM_VIEW_WIDTH; break;
+    case FZ_LINK_DEST_FIT_V: case FZ_LINK_DEST_FIT_BV: result.kind = PCM_VIEW_HEIGHT; break;
+    case FZ_LINK_DEST_FIT_R:
+        if (isfinite(value.w) && value.w > 0 && isfinite(value.h) && value.h > 0) {
+            result.kind = PCM_VIEW_RECT;
+            result.width = value.w;
+            result.height = value.h;
+        }
+        break;
+    case FZ_LINK_DEST_XYZ:
+        if (isfinite(value.zoom) && value.zoom > 0)
+            result.zoom = value.zoom / 100;
+        break;
+    }
+    if (isfinite(value.x)) {
+        result.coordinates |= 1;
+        result.x = value.x;
+    }
+    if (isfinite(value.y)) {
+        result.coordinates |= 2;
+        result.y = value.y;
+    }
+    return result;
+}
+
 static void read_outline(pcm_doc *doc, fz_outline *node, int parent, int depth, size_t *capacity)
 {
     fz_context *ctx = doc->ctx;
@@ -63,8 +101,9 @@ static void read_outline(pcm_doc *doc, fz_outline *node, int parent, int depth, 
             doc->bookmarks = fz_realloc_array(ctx, doc->bookmarks, next, pcm_bookmark);
             *capacity = next;
         }
-        doc->bookmarks[index] = (pcm_bookmark){node->title,
-            node->page.page >= 0 && node->page.page < doc->count ? node->page.page : -1, parent};
+        doc->bookmarks[index] = (pcm_bookmark){node->title, parent, read_destination(doc, node->uri)};
+        if (doc->bookmarks[index].destination.page < 0 && node->page.page >= 0 && node->page.page < doc->count)
+            doc->bookmarks[index].destination.page = node->page.page;
         ++doc->bookmark_count;
         read_outline(doc, node->down, (int)index, depth + 1, capacity);
     }
@@ -143,17 +182,17 @@ static int contains(fz_rect rect, fz_point point)
 }
 
 int PCM_CALL pcm_page_link(pcm_page *page, double x, double y,
-    int32_t *target, const char **uri, pcm_error *error)
+    pcm_destination *destination, const char **uri, pcm_error *error)
 {
     fz_context *ctx;
     fz_point point;
 
     reset_error(error);
-    if (target)
-        *target = -1;
+    if (destination)
+        *destination = (pcm_destination){ .page = -1 };
     if (uri)
         *uri = NULL;
-    if (!page || !target || !uri || !isfinite(x) || !isfinite(y))
+    if (!page || !destination || !uri || !isfinite(x) || !isfinite(y))
         return fail(error, PCM_INVALID, "A PDF page, finite point, and link outputs are required");
     ctx = page->doc->ctx;
     point = fz_transform_point(fz_make_point((float)x, (float)y), page->pdf_to_display);
@@ -169,11 +208,8 @@ int PCM_CALL pcm_page_link(pcm_page *page, double x, double y,
         if (hit) {
             if (fz_is_external_link(ctx, hit->uri))
                 *uri = hit->uri;
-            else {
-                int index = pdf_resolve_link(ctx, page->doc->pdf, hit->uri, NULL, NULL);
-                if (index >= 0 && index < page->doc->count)
-                    *target = index;
-            }
+            else
+                *destination = read_destination(page->doc, hit->uri);
         }
     }
     fz_catch(ctx) {

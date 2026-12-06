@@ -336,6 +336,19 @@ begin
   end;
 end;
 
+function PDFDestination(const Native: TPCMDestination): TPdfDestination;
+begin
+  Result.Page := Native.Page + 1;
+  Result.Kind := Native.Kind;
+  Result.HasX := (Native.Coordinates and 1) <> 0;
+  Result.HasY := (Native.Coordinates and 2) <> 0;
+  Result.X := Native.X;
+  Result.Y := Native.Y;
+  Result.Width := Native.Width;
+  Result.Height := Native.Height;
+  Result.Zoom := Native.Zoom;
+end;
+
 function TPdfDocument.Bookmarks: TBookmarks;
 var
   Items: PPCMBookmark;
@@ -351,7 +364,8 @@ begin
     for I := 0 to High(Result) do
     begin
       Result[I].Title := string(Items[I].Title);
-      Result[I].Page := Items[I].Page + 1;
+      Result[I].Destination := PDFDestination(Items[I].Destination);
+      Result[I].Page := Result[I].Destination.Page;
       Result[I].Parent := Items[I].Parent;
     end;
   finally
@@ -458,36 +472,25 @@ begin
   end;
 end;
 
-function TPdfDocument.LinkPage(Index: Integer; X, Y: Double): Integer;
+function TPdfDocument.LinkDestination(Index: Integer; X, Y: Double; out Url: string): TPdfDestination;
 var
-  Target: LongInt;
+  Target: TPCMDestination;
   URI: PAnsiChar;
   Failure: TPCMError;
-begin
-  EnterCriticalSection(FMuLock);
-  try
-    PCMCheck(PCMPageLink(RequireMuPage(Index), X, Y, Target, URI, Failure), Failure, 'Read page link');
-    Result := Target + 1;
-  finally
-    LeaveCriticalSection(FMuLock);
-  end;
-end;
-
-function TPdfDocument.LinkUrl(Index: Integer; X, Y: Double): string;
-var
-  Target: LongInt;
-  URI: PAnsiChar;
-  Failure: TPCMError;
+  Address, LowerAddress: string;
   C: Char;
 begin
+  Url := '';
   EnterCriticalSection(FMuLock);
   try
     PCMCheck(PCMPageLink(RequireMuPage(Index), X, Y, Target, URI, Failure), Failure, 'Read page link');
-    if (URI = nil) or (StrLen(URI) > 8192) then Exit('');
-    Result := string(URI);
-    if (Copy(LowerCase(Result), 1, 7) <> 'http://') and
-      (Copy(LowerCase(Result), 1, 8) <> 'https://') then Exit('');
-    for C in Result do if Ord(C) <= 32 then Exit('');
+    Result := PDFDestination(Target);
+    if (URI = nil) or (StrLen(URI) > 8192) then Exit;
+    Address := string(URI);
+    LowerAddress := LowerCase(Address);
+    if (Copy(LowerAddress, 1, 7) <> 'http://') and (Copy(LowerAddress, 1, 8) <> 'https://') then Exit;
+    for C in Address do if Ord(C) <= 32 then Exit;
+    Url := Address;
   finally
     LeaveCriticalSection(FMuLock);
   end;
