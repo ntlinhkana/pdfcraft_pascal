@@ -90,6 +90,7 @@ begin
     Application.CreateForm(TMainWindow, Main);
     if ControlPort <> 0 then Main.StartControl(ControlPort, TokenFile);
     Main.Start(Files, TwoPaged, LayoutGiven, DefaultGiven, Layout, DefaultLayout);
+    Main.Show;
     Application.Run;
   except
     on E: Exception do

@@ -1,6 +1,6 @@
 # PdfCraft Pascal Port Parity Queue
 
-- **Ticks completed:** 1 / 12
+- **Ticks completed:** 2 / 12
 - **Reference Rust root:** `F:\Pdfcraft\pdfcraft\crates\`
 - **Target Pascal root:** `F:\Pdfcraft\pdfcraft\pascal-port\src\`
 - **Target Git branch:** `main` (direct push to `origin/main`, zero PRs)
@@ -14,11 +14,11 @@ This queue is derived from the current Rust implementation under `F:\Pdfcraft\pd
 
 ### [~] P0.1 — Custom dark LCL controls and Win32 dark chrome
 
-**Completed slice:** Recursive Win32 theme propagation, DWM titlebar application, and a reusable 16 ms eased overlay scrollbar are implemented and wired into the main navigation rail and Edit Toolbar scroll hosts. The full build, core tests, and ZIP packaging pass. The one native boot attempt was responsive but exposed no top-level window handle, so no visual screenshot was accepted.
+**Completed slice:** Recursive Win32 theme propagation, DWM titlebar application, a reusable 16 ms eased overlay scrollbar, and explicit main-form showing are implemented. The overlay container is wired into the main rail, Edit Toolbar, Edit PDF, Fill & Sign, Preferences, and Print scroll hosts. The full build, core tests, and ZIP packaging pass. A visible top-level `PdfCraft-Pas` window was found by `EnumWindows`, but the capture helper incorrectly relied on `Process.MainWindowHandle`, so no screenshot was accepted.
 
 **Remaining for next tick:**
-- Make the packaged app expose and retain its main window during the live-boot harness, then capture and audit `build\\tick-verify.png`.
-- Wire the overlay container into remaining dialogs and scroll hosts, including Print, Preferences, OCR, Fill & Sign, and review panels.
+- Capture the visible top-level window by enumerating the app PID/class rather than relying on `Process.MainWindowHandle`, then read and audit `build\\tick-verify.png`.
+- Wire the overlay container into remaining OCR, camera, redaction, bookmark, review, and dialog scroll hosts.
 - Replace native combo/dropdown, button, checkbox, radio, input, and list rendering that remains white or uses harsh OS selection surfaces in dark mode.
 - Verify every modal form titlebar and dark/light theme transition visually and through accessibility inspection.
 

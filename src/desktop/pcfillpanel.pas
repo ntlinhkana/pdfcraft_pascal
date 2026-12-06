@@ -11,7 +11,7 @@ type
   TFillToolEvent = procedure(Sender: TObject; const Kind: string) of object;
   TFillItemEvent = procedure(Sender: TObject; const Operation: string; Values: TJSONObject) of object;
 
-  TFillSignPanel = class(TScrollBox)
+  TFillSignPanel = class(TDarkScrollContainer)
   private
     FBody: TPanel;
     FTools: array[0..7] of TChromeButton;
@@ -284,6 +284,7 @@ var
   I: Integer;
   C: TControl;
 begin
+  UseTheme(Theme);
   Color := Theme.Surface;
   FBody.Color := Theme.Surface;
   Font.Color := Theme.Text;

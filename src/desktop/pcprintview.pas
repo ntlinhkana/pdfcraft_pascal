@@ -244,7 +244,7 @@ constructor TPrintForm.CreatePrint(AOwner: TForm; Session: TPdfSession; CurrentP
   const Selected: TIntArray; Settings: TJSONObject; const Theme: TChromeTheme; const Selection: TPdfRect);
 var
   PreviewPanel, Footer, FooterButtons, Navigation: TPanel;
-  OptionScroll: TScrollBox;
+  OptionScroll: TDarkScrollContainer;
   Heading: TLabel;
   P: Integer;
   PageText: string;
@@ -385,13 +385,14 @@ begin
   FPrint := FooterButton('Choose printer…', 98, 147, @Confirm);
   FSave := FooterButton('Save as PDF…', 257, 128, @Confirm);
   FSave.Default := True;
-  OptionScroll := TScrollBox.Create(Self);
+  OptionScroll := TDarkScrollContainer.Create(Self);
   OptionScroll.Parent := Self;
   OptionScroll.Align := alLeft;
   OptionScroll.Width := 346;
   OptionScroll.BorderStyle := bsNone;
   OptionScroll.AutoScroll := True;
   OptionScroll.HorzScrollBar.Visible := False;
+  OptionScroll.UseTheme(Theme);
   OptionScroll.Color := Theme.Surface;
   FOptions := Panel(OptionScroll, alNone, 325, 437);
   Heading := LabelAt(FOptions, 'Paper', 16, 13);

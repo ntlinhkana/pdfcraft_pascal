@@ -9,7 +9,7 @@ uses Classes, SysUtils, Controls, Forms, StdCtrls, ExtCtrls, pcchrome;
 type
   TEditPanelCommand = procedure(Sender: TObject; const Command: string) of object;
 
-  TEditPdfPanel = class(TScrollBox)
+  TEditPdfPanel = class(TDarkScrollContainer)
   private
     FBody: TPanel;
     FButtons: array of TChromeButton;
@@ -124,6 +124,7 @@ procedure TEditPdfPanel.ApplyTheme(const Theme: TChromeTheme);
 var
   I: Integer;
 begin
+  UseTheme(Theme);
   Color := Theme.Surface;
   FBody.Color := Theme.Surface;
   Font.Color := Theme.Text;

@@ -98,7 +98,7 @@ type
     FSections: array[TSection] of TChromeFrame;
     FRows: array[TPreference] of TRow;
     FSearch: TEdit;
-    FBody: TScrollBox;
+    FBody: TDarkScrollContainer;
     FEmpty, FExample, FError: TLabel;
     FReady: Boolean;
     function MakeLabel(ParentControl: TWinControl; const LabelText: string; X, Y: Integer): TLabel;
@@ -263,13 +263,14 @@ begin
   SearchPrompt.FocusControl := FSearch;
   FSearch.AccessibleName := 'Search settings';
   FSearch.OnChange := @RefreshRows;
-  FBody := TScrollBox.Create(Self);
+  FBody := TDarkScrollContainer.Create(Self);
   FBody.Parent := Self;
   FBody.SetBounds(14, 54, 646, 402);
   FBody.Anchors := [akLeft, akTop, akRight, akBottom];
   FBody.BorderStyle := bsNone;
   FBody.HorzScrollBar.Visible := False;
   FBody.VertScrollBar.Tracking := True;
+  FBody.UseTheme(Theme);
   FBody.Color := Theme.Workspace;
   FBody.AccessibleName := 'Settings';
   FEmpty := MakeLabel(FBody, 'No settings match your search.', 1, 5);
