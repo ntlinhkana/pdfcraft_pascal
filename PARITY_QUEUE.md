@@ -1,6 +1,6 @@
 # PdfCraft Pascal Port Parity Queue
 
-- **Ticks completed:** 2 / 12
+- **Ticks completed:** 3 / 12
 - **Reference Rust root:** `F:\Pdfcraft\pdfcraft\crates\`
 - **Target Pascal root:** `F:\Pdfcraft\pdfcraft\pascal-port\src\`
 - **Target Git branch:** `main` (direct push to `origin/main`, zero PRs)
@@ -14,10 +14,10 @@ This queue is derived from the current Rust implementation under `F:\Pdfcraft\pd
 
 ### [~] P0.1 — Custom dark LCL controls and Win32 dark chrome
 
-**Completed slice:** Recursive Win32 theme propagation, DWM titlebar application, a reusable 16 ms eased overlay scrollbar, and explicit main-form showing are implemented. The overlay container is wired into the main rail, Edit Toolbar, Edit PDF, Fill & Sign, Preferences, and Print scroll hosts. The full build, core tests, and ZIP packaging pass. A visible top-level `PdfCraft-Pas` window was found by `EnumWindows`, but the capture helper incorrectly relied on `Process.MainWindowHandle`, so no screenshot was accepted.
+**Completed slice:** Recursive Win32 theme propagation, DWM titlebar application, recursive native-control token application, a reusable 16 ms eased overlay scrollbar, and explicit main-form showing are implemented. The overlay container is wired into the main rail, Edit Toolbar, Edit PDF, Fill & Sign, Preferences, and Print scroll hosts. The full build, core tests, and ZIP packaging pass. The one live process contained a hidden editor-class window plus a visible `PdfCraft-Pas` `#32770` dialog; the capture selected the 549x183 dialog, so no editor screenshot was accepted.
 
 **Remaining for next tick:**
-- Capture the visible top-level window by enumerating the app PID/class rather than relying on `Process.MainWindowHandle`, then read and audit `build\\tick-verify.png`.
+- Launch with a disposable portable profile, inspect the visible dialog text/UIA tree, and fix the startup cause before capturing only the real `PdfCraft-Pas Window` class with bounds above 400x300; then read and audit `build\\tick-verify.png`.
 - Wire the overlay container into remaining OCR, camera, redaction, bookmark, review, and dialog scroll hosts.
 - Replace native combo/dropdown, button, checkbox, radio, input, and list rendering that remains white or uses harsh OS selection surfaces in dark mode.
 - Verify every modal form titlebar and dark/light theme transition visually and through accessibility inspection.

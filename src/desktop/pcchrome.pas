@@ -4,7 +4,7 @@ unit pcchrome;
 
 interface
 
-uses Classes, SysUtils, Types, Windows, Graphics, Controls, ExtCtrls, Forms, LCLType, LMessages;
+uses Classes, SysUtils, Types, Windows, Graphics, Controls, ExtCtrls, Forms, StdCtrls, ComCtrls, LCLType, LMessages;
 
 type
   TChromeTheme = record
@@ -204,6 +204,7 @@ procedure DrawChromeIcon(Canvas: TCanvas; const Bounds: TRect; Glyph: Word; Colo
   Size: Integer = 16);
 procedure ChromeCard(Canvas: TCanvas; const Bounds: TRect; Fill, Edge: TColor; Radius: Integer = 8);
 procedure SetNativeTheme(Control: TWinControl; Dark: Boolean);
+procedure ApplyChromeControls(Control: TWinControl; const Theme: TChromeTheme; Dark: Boolean);
 procedure SetTitleTheme(Control: TWinControl; Dark: Boolean);
 
 implementation
@@ -597,12 +598,70 @@ begin
   end;
 end;
 
-procedure SetTitleTheme(Control: TWinControl; Dark: Boolean);
+procedure ApplyChromeControls(Control: TWinControl; const Theme: TChromeTheme; Dark: Boolean);
 var
-  Enabled: LongBool;
+  I: Integer;
+  Child: TControl;
 begin
   if Control = nil then Exit;
   SetNativeTheme(Control, Dark);
+  for I := 0 to Control.ControlCount - 1 do
+  begin
+    Child := Control.Controls[I];
+    if Child is TChromeButton then TChromeButton(Child).UseTheme(Theme)
+    else if Child is TDarkScrollContainer then TDarkScrollContainer(Child).UseTheme(Theme)
+    else if Child is TEdit then
+    begin
+      TEdit(Child).Color := Theme.Surface;
+      TEdit(Child).Font.Color := Theme.Text;
+    end
+    else if Child is TMemo then
+    begin
+      TMemo(Child).Color := Theme.Surface;
+      TMemo(Child).Font.Color := Theme.Text;
+    end
+    else if Child is TComboBox then
+    begin
+      TComboBox(Child).Color := Theme.Surface;
+      TComboBox(Child).Font.Color := Theme.Text;
+    end
+    else if Child is TListBox then
+    begin
+      TListBox(Child).Color := Theme.Surface;
+      TListBox(Child).Font.Color := Theme.Text;
+    end
+    else if Child is TListView then
+    begin
+      TListView(Child).Color := Theme.Surface;
+      TListView(Child).Font.Color := Theme.Text;
+    end
+    else if Child is TTreeView then
+    begin
+      TTreeView(Child).Color := Theme.Surface;
+      TTreeView(Child).Font.Color := Theme.Text;
+    end
+    else if Child is TCheckBox then
+    begin
+      TCheckBox(Child).Color := Theme.Surface;
+      TCheckBox(Child).Font.Color := Theme.Text;
+    end
+    else if Child is TButton then
+    begin
+      TButton(Child).Color := Theme.Surface;
+      TButton(Child).Font.Color := Theme.Text;
+    end;
+    if Child is TWinControl then ApplyChromeControls(TWinControl(Child), Theme, Dark);
+  end;
+end;
+
+procedure SetTitleTheme(Control: TWinControl; Dark: Boolean);
+var
+  Enabled: LongBool;
+  Theme: TChromeTheme;
+begin
+  if Control = nil then Exit;
+  Theme := WorkbenchTheme(Dark);
+  ApplyChromeControls(Control, Theme, Dark);
   if not Control.HandleAllocated then Exit;
   Enabled := Dark;
   if ApplyDwmAttribute(Control.Handle, 20, @Enabled, SizeOf(Enabled)) <> 0 then
