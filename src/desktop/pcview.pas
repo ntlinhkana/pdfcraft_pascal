@@ -180,6 +180,7 @@ type
     procedure PaintArtwork;
     procedure ClearArtwork;
     procedure StartArtworkDrag(GripIndex: Integer; const Point: TPoint);
+    procedure NudgeArtwork(Direction: Word; Shift: TShiftState);
     procedure ArtworkDown(Button: TMouseButton; Shift: TShiftState; const Point: TPoint);
     function FillMarkDown(const Point: TPoint): Boolean;
     procedure PreviewArtwork(const Point: TPoint);
@@ -1834,6 +1835,33 @@ begin
   MouseCapture := True;
 end;
 
+procedure TPageView.NudgeArtwork(Direction: Word; Shift: TShiftState);
+var
+  Delta: Double;
+  Box: TPdfRect;
+begin
+  if (FArtworkPage < 1) or (FMode <> 'edit content') or (FArtwork.Number < 1) or
+    not Assigned(FOnArtwork) then Exit;
+  Delta := 1;
+  if ssShift in Shift then Delta := 10;
+  Box := FArtwork.Bounds;
+  case Direction of
+    VK_LEFT: begin Box.Left := Box.Left - Delta; Box.Right := Box.Right - Delta; end;
+    VK_RIGHT: begin Box.Left := Box.Left + Delta; Box.Right := Box.Right + Delta; end;
+    VK_UP: begin Box.Bottom := Box.Bottom + Delta; Box.Top := Box.Top + Delta; end;
+    VK_DOWN: begin Box.Bottom := Box.Bottom - Delta; Box.Top := Box.Top - Delta; end;
+    else Exit;
+  end;
+  try
+    FOnArtwork(Self, 'move', Box);
+    FArtwork.Bounds := Box;
+    FArtwork.Visible := MapBox(FSession.Doc.DisplayMatrix(FArtworkPage), Box);
+    Invalidate;
+  except
+    on E: Exception do if Assigned(FOnError) then FOnError(Self, E.Message);
+  end;
+end;
+
 function TPageView.FillMarkDown(const Point: TPoint): Boolean;
 var
   Index, I: Integer;
@@ -2376,6 +2404,12 @@ begin
   end;
   if (FArtworkPage > 0) and (FMode = 'edit content') then
   begin
+    if (Key in [VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN]) and not (ssAlt in Shift) then
+    begin
+      NudgeArtwork(Key, Shift);
+      Key := 0;
+      Exit;
+    end;
     if ((Key = VK_APPS) or ((Key = VK_F10) and (ssShift in Shift))) and Assigned(FOnArtworkMenu) then
     begin
       R := ScreenBox(FArtworkPage, FArtwork.Visible);
