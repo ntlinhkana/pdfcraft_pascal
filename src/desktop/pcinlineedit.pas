@@ -69,11 +69,14 @@ begin
   FHeading.Parent := Self;
   FHeading.AutoSize := False;
   FHeading.Caption := SEditPageText;
-  FHeading.AccessibleName := SEditPageText;
+  if GetParentForm(FHeading) <> nil then FHeading.AccessibleName := SEditPageText;
   FText := TMemo.Create(Self);
   FText.Parent := Self;
-  FText.AccessibleName := SEditPageText;
-  FText.AccessibleDescription := SInstructions;
+  if GetParentForm(FText) <> nil then
+  begin
+    FText.AccessibleName := SEditPageText;
+    FText.AccessibleDescription := SInstructions;
+  end;
   FText.ScrollBars := ssVertical;
   FText.WordWrap := True;
   FText.WantTabs := False;
@@ -82,21 +85,21 @@ begin
   FApply := TChromeButton.Create(Self);
   FApply.Parent := Self;
   FApply.Caption := SApply;
-  FApply.AccessibleName := SApply;
+  if GetParentForm(FApply) <> nil then FApply.AccessibleName := SApply;
   FApply.Style := cbPrimary;
   FApply.ShortcutText := 'Ctrl+Enter';
   FApply.OnClick := @ApplyClick;
   FCancel := TChromeButton.Create(Self);
   FCancel.Parent := Self;
   FCancel.Caption := SCancel;
-  FCancel.AccessibleName := SCancel;
+  if GetParentForm(FCancel) <> nil then FCancel.AccessibleName := SCancel;
   FCancel.Style := cbOutline;
   FCancel.OnClick := @CancelClick;
   FStatus := TStaticText.Create(Self);
   FStatus.Parent := Self;
   FStatus.AutoSize := False;
   FStatus.Caption := SInstructions;
-  FStatus.AccessibleName := SInstructions;
+  if GetParentForm(FStatus) <> nil then FStatus.AccessibleName := SInstructions;
   SetBounds(0, 0, 420, 220);
 end;
 

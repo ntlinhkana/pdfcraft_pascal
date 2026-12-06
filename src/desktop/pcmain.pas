@@ -515,13 +515,28 @@ begin
   if Bold then Result.Font.Style := [fsBold];
 end;
 
+procedure SafeAccessibleName(Control: TControl; const Value: string);
+begin
+  if (Control <> nil) and (GetParentForm(Control) <> nil) then Control.AccessibleName := Value;
+end;
+
+procedure SafeAccessibleDescription(Control: TControl; const Value: string);
+begin
+  if (Control <> nil) and (GetParentForm(Control) <> nil) then Control.AccessibleDescription := Value;
+end;
+
+procedure SafeAccessibleRole(Control: TControl; Value: TLazAccessibilityRole);
+begin
+  if (Control <> nil) and (GetParentForm(Control) <> nil) then Control.AccessibleRole := Value;
+end;
+
 function AddList(Owner: TComponent; Parent: TWinControl; const ToolName: string): TListBox;
 begin
   Result := TListBox.Create(Owner);
   Result.Parent := Parent;
   Result.Align := alClient;
   Result.BorderStyle := bsNone;
-  Result.AccessibleName := ToolName;
+  SafeAccessibleName(Result, ToolName);
   Result.BorderSpacing.Around := 5;
   Result.ItemHeight := 24;
 end;
@@ -532,7 +547,7 @@ begin
   Result := TChromeButton.Create(Owner);
   Result.Parent := Parent;
   Result.Caption := ACaption;
-  Result.AccessibleName := ACaption;
+  SafeAccessibleName(Result, ACaption);
   Result.SetBounds(X, Y, W, 32);
   Result.Glyph := Glyph;
   Result.IconOnly := IconOnly;
@@ -808,7 +823,7 @@ var
     B.Width := 46;
     B.OnClick := @CaptionCommand;
     if Index = 1 then B.Name := 'MaximizeButton';
-    B.AccessibleName := Title;
+    SafeAccessibleName(B, Title);
     B.Hint := Title;
     B.ShowHint := True;
     B.Tag := Index;
@@ -828,7 +843,7 @@ var
     if ShortName <> '' then
     begin
       Result.Caption := ShortName;
-      if not IconOnly then Result.AccessibleName := ShortName;
+      if not IconOnly then SafeAccessibleName(Result, ShortName);
     end;
     Result.Hint := ActionLabels[A];
     Result.ShowHint := True;
@@ -848,7 +863,7 @@ var
   function InspectorPage(const Title: string): TPanel;
   begin
     Result := AddPanel(Self, FInspectorPages, alClient, 0);
-    Result.AccessibleName := Title + ' panel';
+    SafeAccessibleName(Result, Title + ' panel');
     Result.Visible := False;
   end;
 
@@ -889,7 +904,7 @@ begin
     FStatusBand.Top := ClientHeight;
     FStatus := AddLabel(Self, FStatusBand, 'Ready', 13, 3);
     FStatus.Font.Height := -12;
-    FStatus.AccessibleName := 'Document status';
+    SafeAccessibleName(FStatus, 'Document status');
 
     FHeader := TCaptionBand.Create(Self);
     FHeader.Parent := Self;
@@ -930,7 +945,7 @@ begin
     begin
       Button := ButtonAt(Self, FBar, StripHotkey(FMenu.Items[I].Caption), 0, 2, 55, @ShowMenu);
       Button.Tag := I;
-      Button.AccessibleRole := larMenuItem;
+      SafeAccessibleRole(Button, larMenuItem);
       FMenuButtons[I] := Button;
     end;
     FBarSeparator := AddPanel(Self, FBar, alNone, 1);
@@ -960,7 +975,7 @@ begin
     FFind := TEdit.Create(Self);
     FFind.Parent := FFindBar;
     FFind.SetBounds(137, 8, 253, 28);
-    FFind.AccessibleName := 'Find in document';
+    SafeAccessibleName(FFind, 'Find in document');
     FFind.TextHint := 'Search this document';
     FFind.OnChange := @FindChanged;
     FFind.OnKeyDown := @FindKey;
@@ -975,7 +990,7 @@ begin
     FFindWordButton := ButtonAt(Self, FFindBar, 'Whole words', X, 6, 112, @FindOption);
     FFindWordButton.Style := cbOutline;
     FFindCount := AddLabel(Self, FFindBar, '', X + 123, 13);
-    FFindCount.AccessibleName := 'Search results';
+    SafeAccessibleName(FFindCount, 'Search results');
 
     FReplaceBar := AddPanel(Self, Self, alTop, 43);
     FReplaceBar.Top := 139;
@@ -983,7 +998,7 @@ begin
     FReplaceText := TEdit.Create(Self);
     FReplaceText.Parent := FReplaceBar;
     FReplaceText.SetBounds(137, 8, 253, 28);
-    FReplaceText.AccessibleName := 'Replace with';
+    SafeAccessibleName(FReplaceText, 'Replace with');
     FReplaceText.OnKeyDown := @FindKey;
     FReplaceOne := ButtonAt(Self, FReplaceBar, 'Replace match', 397, 5, 125, @ReplaceFound);
     FReplaceOne.Style := cbOutline;
@@ -1014,7 +1029,7 @@ begin
     FToolList.OnKeyDown := @PageKey;
     FFillPanel := TFillSignPanel.Create(Self);
     FFillPanel.Parent := FTools;
-    FFillPanel.AccessibleName := 'Fill & Sign';
+    SafeAccessibleName(FFillPanel, 'Fill & Sign');
     FFillPanel.Align := alClient;
     FFillPanel.Visible := False;
     FFillPanel.OnTool := @FillToolChosen;
@@ -1023,7 +1038,7 @@ begin
     FFillVersion := -1;
     FEditPanel := TEditPdfPanel.Create(Self);
     FEditPanel.Parent := FTools;
-    FEditPanel.AccessibleName := 'Edit PDF';
+    SafeAccessibleName(FEditPanel, 'Edit PDF');
     FEditPanel.Align := alClient;
     FEditPanel.Visible := False;
     FEditPanel.OnCommand := @EditPanelCommand;
@@ -1035,7 +1050,7 @@ begin
     FToolsSplit.Align := alLeft;
     FToolsSplit.Width := 2;
     FToolsSplit.MinSize := 150;
-    FToolsSplit.AccessibleName := 'Resize tools panel';
+    SafeAccessibleName(FToolsSplit, 'Resize tools panel');
 
     FInspectorRail := AddPanel(Self, FBody, alRight, 52);
     FInspectorRail.Left := FBody.Width;
@@ -1044,7 +1059,7 @@ begin
     FRailScroll.Align := alClient;
     FRailScroll.BorderStyle := bsNone;
     FRailScroll.HorzScrollBar.Visible := False;
-    FRailScroll.AccessibleName := 'Navigation rail';
+    SafeAccessibleName(FRailScroll, 'Navigation rail');
     FRailScroll.OnMouseWheel := @ScrollNavigationRail;
     FRailContent := AddPanel(Self, FRailScroll, alTop, 0);
     for Section := Low(TInspectorSection) to High(TInspectorSection) do
@@ -1067,7 +1082,7 @@ begin
     FPageBox.Parent := FRailNavigation;
     FPageBox.Alignment := taCenter;
     FPageBox.SetBounds(7, 37, 38, 24);
-    FPageBox.AccessibleName := 'Go to page number or label';
+    SafeAccessibleName(FPageBox, 'Go to page number or label');
     FPageBox.OnKeyDown := @PageKey;
     FPageBox.OnEnter := @RevealRailControl;
     FPageCount := AddLabel(Self, FRailNavigation, '', 6, 37);
@@ -1083,7 +1098,7 @@ begin
     FZoomBox.BorderStyle := bsNone;
     FZoomBox.Alignment := taCenter;
     FZoomBox.Font.Height := -12;
-    FZoomBox.AccessibleName := 'Zoom percentage';
+    SafeAccessibleName(FZoomBox, 'Zoom percentage');
     FZoomBox.OnKeyDown := @PageKey;
     FZoomBox.OnEnter := @RevealRailControl;
     Button := ButtonAt(Self, FRailNavigation, 'Page display', 8, 182, 36, @ShowPageLayouts,
@@ -1105,12 +1120,12 @@ begin
     FInspectorSplit.Align := alRight;
     FInspectorSplit.Width := 2;
     FInspectorSplit.MinSize := 180;
-    FInspectorSplit.AccessibleName := 'Resize inspector panel';
+    SafeAccessibleName(FInspectorSplit, 'Resize inspector panel');
     FInspectorHeader := AddPanel(Self, FInspector, alTop, 46);
     FInspectorTitle := AddLabel(Self, FInspectorHeader, 'Pages', 15, 13, True);
     FInspectorTitle.Font.Height := -17;
     FCommentCount := AddLabel(Self, FInspectorHeader, '', 115, 13);
-    FCommentCount.AccessibleName := 'Number of comment threads';
+    SafeAccessibleName(FCommentCount, 'Number of comment threads');
     FCommentCount.Visible := False;
     X := FInspectorHeader.Width - 39;
     Button := ActionButton(FInspectorHeader, daInspector, 32, 'Close inspector panel', IconClose, True);
@@ -1138,7 +1153,7 @@ begin
     FOutlineFind.BorderSpacing.Around := 10;
     FOutlineFind.TextHint := 'Search bookmarks';
     FOutlineFind.BorderSpacing.Bottom := 6;
-    FOutlineFind.AccessibleName := 'Search bookmarks';
+    SafeAccessibleName(FOutlineFind, 'Search bookmarks');
     FOutlineFind.OnChange := @OutlineChanged;
     FOutlineFind.OnKeyDown := @FindKey;
     FBookmarkTree := TBookmarkTree.Create(Self);
@@ -1146,9 +1161,9 @@ begin
     FBookmarkTree.Align := alClient;
     FBookmarkTree.ReadOnly := True;
     FBookmarkTree.BorderStyle := bsNone;
-    FBookmarkTree.AccessibleName := 'Document bookmarks';
+    SafeAccessibleName(FBookmarkTree, 'Document bookmarks');
     FBookmarkTree.OnActivateRow := @OpenBookmark;
-    FBookmarkTree.AccessibleRole := larTreeView;
+    SafeAccessibleRole(FBookmarkTree, larTreeView);
     FBookmarkTree.OnExpanded := @BookmarkExpansion;
     FBookmarkTree.OnCollapsed := @BookmarkExpansion;
     FBookmarkTree.OnKeyDown := @PageKey;

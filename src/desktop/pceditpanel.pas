@@ -72,8 +72,11 @@ begin
   FStatus.Parent := FBody;
   FStatus.AutoSize := False;
   FStatus.Caption := SMore;
-  FStatus.AccessibleName := SMore;
-  FStatus.AccessibleDescription := SMore;
+  if GetParentForm(FStatus) <> nil then
+  begin
+    FStatus.AccessibleName := SMore;
+    FStatus.AccessibleDescription := SMore;
+  end;
   SetBounds(0, 0, 300, 520);
   SetAvailability(False, False, False);
 end;
@@ -83,7 +86,7 @@ begin
   Result := TChromeButton.Create(Self);
   Result.Parent := FBody;
   Result.Caption := CaptionText;
-  Result.AccessibleName := CaptionText;
+  if GetParentForm(Result) <> nil then Result.AccessibleName := CaptionText;
   Result.Style := Style;
   Result.Tag := Length(FButtons);
   Result.OnClick := @CommandClick;

@@ -198,7 +198,7 @@ begin
   FGear.Align := alBottom;
   FGear.Height := 36;
   FGear.Caption := 'Edit toolbar';
-  FGear.AccessibleName := FGear.Caption;
+  if GetParentForm(FGear) <> nil then FGear.AccessibleName := FGear.Caption;
   FGear.Glyph := IconSettings;
   FGear.IconOnly := True;
   FGear.Hint := FGear.Caption;
@@ -300,7 +300,7 @@ var
       if Fixed then TToolbarSlot(Slot).FKind := tbFixed
       else TToolbarSlot(Slot).FKind := tbPinned;
       Slot.Action := FCommands[Id].Action;
-      Slot.AccessibleName := FCommands[Id].LabelText;
+      if GetParentForm(Slot) <> nil then Slot.AccessibleName := FCommands[Id].LabelText;
       Slot.Hint := FCommands[Id].LabelText;
       Slot.ShowHint := True;
       Slot.IconOnly := True;
@@ -319,7 +319,8 @@ var
             Menu.Items.Add(Item);
           end;
           TToolbarSlot(Slot).PopupMenu := Menu;
-          Slot.AccessibleDescription := 'Open the tool group with Alt+Down or the context menu key.';
+          if GetParentForm(Slot) <> nil then
+            Slot.AccessibleDescription := 'Open the tool group with Alt+Down or the context menu key.';
         end;
       end
       else FSlots[Id] := Slot;
@@ -382,7 +383,7 @@ begin
       Chosen := ToolbarGroupCommand(Root, Root, Id, FCommands[Root].Alternatives);
       Slot.Action := FCommands[Chosen].Action;
       Slot.Glyph := FCommands[Chosen].Glyph;
-      Slot.AccessibleName := FCommands[Chosen].LabelText;
+      if GetParentForm(Slot) <> nil then Slot.AccessibleName := FCommands[Chosen].LabelText;
       Slot.Hint := FCommands[Chosen].LabelText;
       Slot.Selected := True;
     end;
@@ -404,7 +405,7 @@ var
     Result := TChromeButton.Create(FEditor);
     Result.Parent := Host;
     Result.Caption := Text;
-    Result.AccessibleName := Text;
+    if GetParentForm(Result) <> nil then Result.AccessibleName := Text;
     Result.OnClick := Click;
     Result.UseTheme(FTheme);
   end;
@@ -415,7 +416,7 @@ begin
   FEditor.Parent := Parent;
   FEditor.BevelOuter := bvNone;
   FEditor.BorderWidth := Scale96ToForm(8);
-  FEditor.AccessibleName := 'Edit Toolbar drawer';
+  if GetParentForm(FEditor) <> nil then FEditor.AccessibleName := 'Edit Toolbar drawer';
   Header := TPanel.Create(FEditor);
   Header.Parent := FEditor;
   Header.Align := alTop;
@@ -439,7 +440,7 @@ begin
   FSearch.SetBounds(0, Scale96ToForm(31), Header.ClientWidth, Scale96ToForm(32));
   FSearch.Anchors := [akLeft, akTop, akRight];
   FSearch.TextHint := 'Search tools';
-  FSearch.AccessibleName := 'Search toolbar tools';
+  if GetParentForm(FSearch) <> nil then FSearch.AccessibleName := 'Search toolbar tools';
   FSearch.OnChange := @FilterChanged;
   FSearch.OnKeyDown := @FilterKey;
   Title := TLabel.Create(FEditor);
@@ -474,7 +475,7 @@ begin
   FCommandScroll.BorderStyle := bsNone;
   FCommandScroll.HorzScrollBar.Visible := False;
   FCommandScroll.VertScrollBar.Visible := False;
-  FCommandScroll.AccessibleName := 'Toolbar commands';
+  if GetParentForm(FCommandScroll) <> nil then FCommandScroll.AccessibleName := 'Toolbar commands';
   ApplyTheme(FTheme);
 end;
 
@@ -557,7 +558,7 @@ begin
         Button.Action := nil;
         Button.Enabled := Command.Action.Enabled;
         Button.Caption := Command.LabelText;
-        Button.AccessibleName := Command.LabelText;
+        if GetParentForm(Button) <> nil then Button.AccessibleName := Command.LabelText;
         Button.Hint := Command.LabelText;
         Button.ShowHint := True;
         Button.Glyph := Command.Glyph;

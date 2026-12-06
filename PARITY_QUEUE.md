@@ -1,6 +1,6 @@
 # PdfCraft Pascal Port Parity Queue
 
-- **Ticks completed:** 7 / 12
+- **Ticks completed:** 8 / 12
 - **Reference Rust root:** `F:\Pdfcraft\pdfcraft\crates\`
 - **Target Pascal root:** `F:\Pdfcraft\pdfcraft\pascal-port\src\`
 - **Target Git branch:** `main` (direct push to `origin/main`, zero PRs)
@@ -14,11 +14,11 @@ This queue is derived from the current Rust implementation under `F:\Pdfcraft\pd
 
 ### [~] P0.1 — Custom dark LCL controls and Win32 dark chrome
 
-**Completed slice:** Recursive Win32 theme propagation, DWM titlebar application during `CreateWnd`, recursive native-control token application, a reusable 16 ms eased overlay scrollbar, explicit main-form showing, classified phase-aware startup errors, constructor-safe accessibility metadata, and OCR Verify modal title-bar theming are implemented. The overlay container is wired into the main rail, Edit Toolbar, Edit PDF, Fill & Sign, Preferences, and Print scroll hosts. The full build, core tests, and ZIP packaging pass. Tick 7’s corrected live capture still reported `EInvalidOperation: Control '' has no parent form or frame` while creating the main window; the screenshot showed the startup error dialog, so no post-fix editor screenshot was accepted.
+**Completed slice:** Recursive Win32 theme propagation, DWM titlebar application during `CreateWnd`, recursive native-control token application, a reusable 16 ms eased overlay scrollbar, explicit main-form showing, classified phase-aware startup errors, guarded constructor accessibility metadata across nested panels, and OCR Verify modal title-bar theming are implemented. The overlay container is wired into the main rail, Edit Toolbar, Edit PDF, Fill & Sign, Preferences, and Print scroll hosts. The full build, core tests, and ZIP packaging pass. Tick 8’s single live capture still reported `EInvalidOperation: Control '' has no parent form or frame` before the final main-window guard edits; no post-fix editor screenshot was accepted.
 
 **Remaining for next tick:**
-- Perform one disposable portable launch from the rebuild that contains the post-`ApplyChromeControls` accessibility fix; confirm the real `PdfCraft-Pas Window` is visible and stays alive.
-- Capture only the real editor class and read/audit `build\\tick-verify.png` after the post-fix launch.
+- Launch the next rebuild once, after the complete nested and main-window accessibility guards, and confirm the real `PdfCraft-Pas Window` is visible and stays alive.
+- Capture only the real editor class and read/audit `build\\tick-verify.png` after that post-fix launch.
 - Wire the overlay container into remaining OCR, camera, redaction, bookmark, review, and dialog scroll hosts.
 - Replace native combo/dropdown, button, checkbox, radio, input, and list rendering that remains white or uses harsh OS selection surfaces in dark mode.
 
