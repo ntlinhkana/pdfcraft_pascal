@@ -632,6 +632,7 @@ begin
   if not SystemTitleBar then IntegrateCaption(Self);
   if FFindWorker <> nil then FFindWorker.NotifyWindow(Handle);
   if FControl <> nil then FControl.NotifyWindow(Handle);
+  if FInitialized then SetTheme;
 end;
 
 function TMainWindow.SystemTitleBar: Boolean;
