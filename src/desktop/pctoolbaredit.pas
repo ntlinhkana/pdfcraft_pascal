@@ -193,7 +193,6 @@ begin
   inherited Create(AOwner);
   BevelOuter := bvNone;
   BorderWidth := 4;
-  AccessibleName := 'Quick tools';
   FGear := TChromeButton.Create(Self);
   FGear.Parent := Self;
   FGear.Align := alBottom;

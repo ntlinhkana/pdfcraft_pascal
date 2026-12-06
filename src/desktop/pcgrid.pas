@@ -72,8 +72,6 @@ begin
   ScrollBars := ssAutoVertical;
   DoubleBuffered := True;
   TabStop := True;
-  AccessibleName := 'Page thumbnails';
-  AccessibleDescription := 'Use arrows to move. Hold Shift to select a range, or use Control and Space to toggle a page.';
   OnDrawCell := @Draw;
   FPage := 1;
   FZoom := 100;

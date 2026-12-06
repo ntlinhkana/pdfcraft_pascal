@@ -62,7 +62,6 @@ begin
   BorderStyle := bsNone;
   HorzScrollBar.Visible := False;
   VertScrollBar.Tracking := True;
-  AccessibleName := SEditPdf;
   FBody := TPanel.Create(Self);
   FBody.Parent := Self;
   FBody.BevelOuter := bvNone;

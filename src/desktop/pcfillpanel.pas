@@ -107,7 +107,6 @@ begin
   BorderStyle := bsNone;
   HorzScrollBar.Visible := False;
   VertScrollBar.Tracking := True;
-  AccessibleName := 'Fill & Sign';
   FBody := TPanel.Create(Self);
   FBody.Parent := Self;
   FBody.BevelOuter := bvNone;

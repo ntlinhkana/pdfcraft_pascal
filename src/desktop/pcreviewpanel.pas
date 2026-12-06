@@ -107,8 +107,6 @@ begin
   Style := lbOwnerDrawVariable;
   MultiSelect := True;
   ExtendedSelect := True;
-  AccessibleName := 'Document comment threads';
-  AccessibleDescription := 'Select a comment to go to its page.';
   OnDrawItem := @DrawRow;
   OnMeasureItem := @MeasureRow;
 end;

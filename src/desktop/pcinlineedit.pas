@@ -65,7 +65,6 @@ begin
   Visible := False;
   BevelOuter := bvNone;
   BorderWidth := 1;
-  AccessibleName := SEditPageText;
   FHeading := TStaticText.Create(Self);
   FHeading.Parent := Self;
   FHeading.AutoSize := False;

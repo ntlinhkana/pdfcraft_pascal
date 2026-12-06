@@ -1014,6 +1014,7 @@ begin
     FToolList.OnKeyDown := @PageKey;
     FFillPanel := TFillSignPanel.Create(Self);
     FFillPanel.Parent := FTools;
+    FFillPanel.AccessibleName := 'Fill & Sign';
     FFillPanel.Align := alClient;
     FFillPanel.Visible := False;
     FFillPanel.OnTool := @FillToolChosen;
@@ -1022,6 +1023,7 @@ begin
     FFillVersion := -1;
     FEditPanel := TEditPdfPanel.Create(Self);
     FEditPanel.Parent := FTools;
+    FEditPanel.AccessibleName := 'Edit PDF';
     FEditPanel.Align := alClient;
     FEditPanel.Visible := False;
     FEditPanel.OnCommand := @EditPanelCommand;
@@ -1176,6 +1178,8 @@ begin
     FCommentFind.OnKeyDown := @FindKey;
     FCommentList := TReviewList.Create(Self);
     FCommentList.Parent := FCommentTab;
+    FCommentList.AccessibleName := 'Document comment threads';
+    FCommentList.AccessibleDescription := 'Select a comment to go to its page.';
     FCommentList.Align := alClient;
     FCommentList.BorderSpacing.Left := 8;
     FCommentList.BorderSpacing.Right := 8;
@@ -1251,6 +1255,8 @@ begin
       Ord(Low(TScrollAnimation)), Ord(High(TScrollAnimation))));
     FViewer.PageGaps := FSettings.Data.Get('page_gaps', True);
     FViewer.Parent := FReader;
+    FViewer.AccessibleName := 'PDF page view';
+    FViewer.AccessibleDescription := 'Use Page Up and Page Down to move between pages.';
     FViewer.Align := alClient;
     FViewer.Font.Assign(Font);
     FViewer.OnPage := @PageChanged;
@@ -1266,10 +1272,12 @@ begin
 
     FQuickTools := TQuickToolbar.Create(Self);
     FQuickTools.Parent := FReader;
+    FQuickTools.AccessibleName := 'Quick tools';
     FQuickTools.OnChanged := @SaveToolbar;
     FReader.OnResize := @LayoutToolbar;
     FInlineText := TInlineTextEditor.Create(Self);
     FInlineText.Parent := FReader;
+    FInlineText.AccessibleName := 'Edit page text';
     FInlineText.Align := alBottom;
     FInlineText.OnCommit := @InlineTextCommit;
     FInlineText.OnEnd := @InlineTextEnded;
@@ -1278,6 +1286,8 @@ begin
 
     FGrid := TPageGrid.Create(Self);
     FGrid.Parent := FReader;
+    FGrid.AccessibleName := 'Page thumbnails';
+    FGrid.AccessibleDescription := 'Use arrows to move. Hold Shift to select a range, or use Control and Space to toggle a page.';
     FGrid.Align := alClient;
     FGrid.BorderStyle := bsNone;
     FGrid.OnPage := @PageChanged;

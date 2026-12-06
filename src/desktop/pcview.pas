@@ -625,8 +625,6 @@ begin
   inherited Create(AOwner);
   DoubleBuffered := True;
   TabStop := True;
-  AccessibleName := 'PDF page view';
-  AccessibleDescription := 'Use Page Up and Page Down to move between pages.';
   FPage := 1;
   FScrollSpeed := ssNormal;
   FPageGaps := True;

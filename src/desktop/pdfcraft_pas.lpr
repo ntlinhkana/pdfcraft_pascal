@@ -15,7 +15,7 @@ var
   I, N, ControlPort: Integer;
   TwoPaged, LayoutGiven, DefaultGiven, EndOfOptions: Boolean;
   Layout, DefaultLayout: TViewLayout;
-  Value, TokenFile: string;
+  Value, TokenFile, StartupPhase: string;
 
 function OptionValue(const Flag: string): string;
 begin
@@ -37,6 +37,7 @@ begin
   Application.Initialize;
   Application.Title := 'PdfCraft-Pas';
   try
+    StartupPhase := 'parsing command line';
     Args := Arguments;
     I := 0;
     N := 0;
@@ -87,15 +88,20 @@ begin
     SetLength(Files, N);
     if (ControlPort = 0) <> (TokenFile = '') then
       raise EPdf.Create('Supply --control and --control-token-file together');
+    StartupPhase := 'creating the main window';
     Application.CreateForm(TMainWindow, Main);
+    StartupPhase := 'starting the main window';
     if ControlPort <> 0 then Main.StartControl(ControlPort, TokenFile);
     Main.Start(Files, TwoPaged, LayoutGiven, DefaultGiven, Layout, DefaultLayout);
+    StartupPhase := 'showing the main window';
     Main.Show;
+    StartupPhase := 'running the application';
     Application.Run;
   except
     on E: Exception do
     begin
-      MessageDlg('PdfCraft-Pas', E.ClassName + ': ' + E.Message, mtError, [mbOK], 0);
+      MessageDlg('PdfCraft-Pas', 'Startup failed while ' + StartupPhase + LineEnding +
+        E.ClassName + ': ' + E.Message, mtError, [mbOK], 0);
       ExitCode := 1;
     end;
   end;

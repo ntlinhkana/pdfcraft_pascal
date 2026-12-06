@@ -1,6 +1,6 @@
 # PdfCraft Pascal Port Parity Queue
 
-- **Ticks completed:** 5 / 12
+- **Ticks completed:** 6 / 12
 - **Reference Rust root:** `F:\Pdfcraft\pdfcraft\crates\`
 - **Target Pascal root:** `F:\Pdfcraft\pdfcraft\pascal-port\src\`
 - **Target Git branch:** `main` (direct push to `origin/main`, zero PRs)
@@ -14,11 +14,13 @@ This queue is derived from the current Rust implementation under `F:\Pdfcraft\pd
 
 ### [~] P0.1 — Custom dark LCL controls and Win32 dark chrome
 
-**Completed slice:** Recursive Win32 theme propagation, DWM titlebar application during `CreateWnd`, recursive native-control token application, a reusable 16 ms eased overlay scrollbar, explicit main-form showing, and classified startup exception reporting are implemented. The overlay container is wired into the main rail, Edit Toolbar, Edit PDF, Fill & Sign, Preferences, and Print scroll hosts. The full build, core tests, and ZIP packaging pass. The Tick 5 live capture harness aborted before collecting window evidence because its PowerShell callback used the read-only `$PID` variable; cleanup terminated the process, so no editor screenshot was accepted.
+**Completed slice:** Recursive Win32 theme propagation, DWM titlebar application during `CreateWnd`, recursive native-control token application, a reusable 16 ms eased overlay scrollbar, explicit main-form showing, classified phase-aware startup errors, and constructor-safe accessibility metadata are implemented. The overlay container is wired into the main rail, Edit Toolbar, Edit PDF, Fill & Sign, Preferences, and Print scroll hosts. The full build, core tests, and ZIP packaging pass. Tick 6 identified the exact startup failure as `EInvalidOperation: Control '' has no parent form or frame` while creating the main window and moved accessibility assignments out of pre-parent constructors. The single live capture still showed the pre-fix error dialog, so no post-fix editor screenshot was accepted.
 
 **Remaining for next tick:**
-- Re-run one disposable portable launch next tick with a corrected capture harness, inspect the now-classified startup exception through `PrintWindow` and UIAutomation, then identify and fix the underlying pre-editor failure.
-- Capture only the real `PdfCraft-Pas Window` class after the dialog is gone and read/audit `build\\tick-verify.png`.
+- Rebuild and perform one disposable portable launch after the constructor-safety fix; confirm the real `PdfCraft-Pas Window` is visible and stays alive.
+- Capture only the real editor class and read/audit `build\\tick-verify.png` after the post-fix launch.
+- Wire the overlay container into remaining OCR, camera, redaction, bookmark, review, and dialog scroll hosts.
+- Replace native combo/dropdown, button, checkbox, radio, input, and list rendering that remains white or uses harsh OS selection surfaces in dark mode.
 - Wire the overlay container into remaining OCR, camera, redaction, bookmark, review, and dialog scroll hosts.
 - Replace native combo/dropdown, button, checkbox, radio, input, and list rendering that remains white or uses harsh OS selection surfaces in dark mode.
 

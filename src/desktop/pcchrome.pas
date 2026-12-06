@@ -30,6 +30,7 @@ type
     FDragStart, FStartPosition: Integer;
     procedure UpdateMetrics;
   protected
+    procedure CreateWnd; override;
     procedure Paint; override;
     procedure MouseEnter; override;
     procedure MouseLeave; override;
@@ -78,6 +79,7 @@ type
     FSelected, FHover, FPressed, FIconOnly: Boolean;
     procedure SetSelected(Value: Boolean);
   protected
+    procedure CreateWnd; override;
     procedure Paint; override;
     procedure MouseEnter; override;
     procedure MouseLeave; override;
@@ -129,6 +131,7 @@ type
     procedure SetTabIndex(Value: Integer);
     procedure TabsChanged(Sender: TObject);
   protected
+    procedure CreateWnd; override;
     procedure Paint; override;
     procedure MouseMove(Shift: TShiftState; X, Y: Integer); override;
     procedure MouseLeave; override;
@@ -316,8 +319,6 @@ begin
   ControlStyle := ControlStyle - [csOpaque];
   Width := Scale96ToForm(6);
   TabStop := False;
-  AccessibleRole := larScrollBar;
-  AccessibleName := 'Vertical scroll bar';
   Cursor := crSizeNS;
 end;
 
@@ -433,8 +434,6 @@ begin
   HorzScrollBar.Visible := False;
   VertScrollBar.Visible := False;
   VertScrollBar.Tracking := True;
-  AccessibleRole := larScrollBar;
-  AccessibleName := 'Scrollable panel';
   FTheme := WorkbenchTheme(False);
   FOverlay := TDarkOverlayScrollbar.Create(Self);
   FOverlay.Parent := Self;
@@ -456,9 +455,23 @@ begin
   Result := Max(0, VertScrollBar.Range - VertScrollBar.Page);
 end;
 
+procedure TDarkOverlayScrollbar.CreateWnd;
+begin
+  inherited CreateWnd;
+  AccessibleRole := larScrollBar;
+  AccessibleName := 'Vertical scroll bar';
+end;
+
 procedure TDarkScrollContainer.CreateWnd;
 begin
   inherited CreateWnd;
+  AccessibleRole := larScrollBar;
+  AccessibleName := 'Scrollable panel';
+  if FOverlay <> nil then
+  begin
+    FOverlay.AccessibleRole := larScrollBar;
+    FOverlay.AccessibleName := 'Vertical scroll bar';
+  end;
   if HandleAllocated then
   begin
     ShowScrollBar(Handle, SB_VERT, False);
@@ -688,10 +701,15 @@ begin
   ControlStyle := (ControlStyle + [csOpaque]) - [csClickEvents];
   DoubleBuffered := True;
   TabStop := True;
-  AccessibleRole := larButton;
   FGlyphTone := clDefault;
   Cursor := crHandPoint;
   FTheme := WorkbenchTheme(False);
+end;
+
+procedure TChromeButton.CreateWnd;
+begin
+  inherited CreateWnd;
+  AccessibleRole := larButton;
 end;
 
 procedure TChromeButton.UseTheme(const Theme: TChromeTheme);
@@ -904,7 +922,6 @@ begin
   ControlStyle := (ControlStyle + [csOpaque]) - [csClickEvents];
   DoubleBuffered := True;
   TabStop := True;
-  AccessibleRole := larTabControl;
   AccessibleName := 'Open PDF documents';
   AccessibleDescription := 'Use Left and Right to switch tabs, or Delete to close the selected tab.';
   FActive := -1;
@@ -918,6 +935,14 @@ begin
   FOpenButton.AccessibleName := 'Open…';
   FOpenButton.Glyph := IconAdd;
   FOpenButton.OnClick := @OpenClick;
+end;
+
+procedure TDocumentStrip.CreateWnd;
+begin
+  inherited CreateWnd;
+  AccessibleRole := larTabControl;
+  AccessibleName := 'Open PDF documents';
+  AccessibleDescription := 'Use Left and Right to switch tabs, or Delete to close the selected tab.';
 end;
 
 destructor TDocumentStrip.Destroy;
