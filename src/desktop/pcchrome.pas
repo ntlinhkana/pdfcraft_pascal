@@ -964,9 +964,6 @@ end;
 procedure TDocumentStrip.CreateWnd;
 begin
   inherited CreateWnd;
-  AccessibleRole := larTabControl;
-  AccessibleName := 'Open PDF documents';
-  AccessibleDescription := 'Use Left and Right to switch tabs, or Delete to close the selected tab.';
 end;
 
 destructor TDocumentStrip.Destroy;

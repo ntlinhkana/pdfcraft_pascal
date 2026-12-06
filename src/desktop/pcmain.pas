@@ -1180,7 +1180,7 @@ begin
     Button := ButtonAt(Self, Panel, '…', 0, 0, 32, @ShowReviewMenu);
     Button.Align := alRight;
     Button.BorderSpacing.Around := 5;
-    Button.AccessibleName := 'More comment actions';
+    SafeAccessibleName(Button, 'More comment actions');
     Button.Hint := 'More comment actions';
     Button.ShowHint := True;
     FCommentFind := TEdit.Create(Self);
@@ -1188,13 +1188,13 @@ begin
     FCommentFind.Align := alClient;
     FCommentFind.BorderSpacing.Around := 6;
     FCommentFind.TextHint := 'Search comments';
-    FCommentFind.AccessibleName := 'Search comments';
+    SafeAccessibleName(FCommentFind, 'Search comments');
     FCommentFind.OnChange := @CommentFindChanged;
     FCommentFind.OnKeyDown := @FindKey;
     FCommentList := TReviewList.Create(Self);
     FCommentList.Parent := FCommentTab;
-    FCommentList.AccessibleName := 'Document comment threads';
-    FCommentList.AccessibleDescription := 'Select a comment to go to its page.';
+    SafeAccessibleName(FCommentList, 'Document comment threads');
+    SafeAccessibleDescription(FCommentList, 'Select a comment to go to its page.');
     FCommentList.Align := alClient;
     FCommentList.BorderSpacing.Left := 8;
     FCommentList.BorderSpacing.Right := 8;
@@ -1270,8 +1270,8 @@ begin
       Ord(Low(TScrollAnimation)), Ord(High(TScrollAnimation))));
     FViewer.PageGaps := FSettings.Data.Get('page_gaps', True);
     FViewer.Parent := FReader;
-    FViewer.AccessibleName := 'PDF page view';
-    FViewer.AccessibleDescription := 'Use Page Up and Page Down to move between pages.';
+    SafeAccessibleName(FViewer, 'PDF page view');
+    SafeAccessibleDescription(FViewer, 'Use Page Up and Page Down to move between pages.');
     FViewer.Align := alClient;
     FViewer.Font.Assign(Font);
     FViewer.OnPage := @PageChanged;
@@ -1287,12 +1287,12 @@ begin
 
     FQuickTools := TQuickToolbar.Create(Self);
     FQuickTools.Parent := FReader;
-    FQuickTools.AccessibleName := 'Quick tools';
+    SafeAccessibleName(FQuickTools, 'Quick tools');
     FQuickTools.OnChanged := @SaveToolbar;
     FReader.OnResize := @LayoutToolbar;
     FInlineText := TInlineTextEditor.Create(Self);
     FInlineText.Parent := FReader;
-    FInlineText.AccessibleName := 'Edit page text';
+    SafeAccessibleName(FInlineText, 'Edit page text');
     FInlineText.Align := alBottom;
     FInlineText.OnCommit := @InlineTextCommit;
     FInlineText.OnEnd := @InlineTextEnded;
@@ -1301,18 +1301,18 @@ begin
 
     FGrid := TPageGrid.Create(Self);
     FGrid.Parent := FReader;
-    FGrid.AccessibleName := 'Page thumbnails';
-    FGrid.AccessibleDescription := 'Use arrows to move. Hold Shift to select a range, or use Control and Space to toggle a page.';
+    SafeAccessibleName(FGrid, 'Page thumbnails');
+    SafeAccessibleDescription(FGrid, 'Use arrows to move. Hold Shift to select a range, or use Control and Space to toggle a page.');
     FGrid.Align := alClient;
     FGrid.BorderStyle := bsNone;
     FGrid.OnPage := @PageChanged;
     FGrid.OnDrop := @GridPageDrop;
     FGrid.PopupMenu := FPageMenu;
-    FGrid.AccessibleName := 'Organize pages grid';
+    SafeAccessibleName(FGrid, 'Organize pages grid');
     FGrid.Visible := False;
 
     FHome := AddPanel(Self, FReader, alClient, 0);
-    FHome.AccessibleName := 'Home';
+    SafeAccessibleName(FHome, 'Home');
     FHome.BorderSpacing.Left := 41;
     FHome.BorderSpacing.Right := 40;
     FHome.BorderSpacing.Top := 32;
@@ -1890,7 +1890,7 @@ begin
   if FSecurityButton.Visible then
   begin
     FNoticeIcon.Glyph := IconLock;
-    FNoticeIcon.AccessibleName := 'Security settings';
+    SafeAccessibleName(FNoticeIcon, 'Security settings');
     FNoticeIcon.Action := FActions[daSecurityInfo];
     FFormNotice.Caption := Trim(FFormNotice.Caption +
       ' This document is secured. Some changes are restricted by its security settings.');
@@ -1899,7 +1899,7 @@ begin
   begin
     FNoticeIcon.Action := nil;
     FNoticeIcon.Glyph := IconField;
-    FNoticeIcon.AccessibleName := 'Form fields';
+    SafeAccessibleName(FNoticeIcon, 'Form fields');
     FNoticeIcon.OnClick := @ToggleFieldHighlight;
   end;
   LayoutNotice(Self);
@@ -2990,7 +2990,7 @@ begin
   else if FViewer.Mode <> 'select' then DisplayText := DisplayText + UTF8String('  ·  ') + FViewer.Mode;
   if FStatusMessage <> '' then DisplayText := DisplayText + '  |  ' + FStatusMessage;
   FStatus.Caption := DisplayText;
-  FStatus.AccessibleDescription := DisplayText;
+  SafeAccessibleDescription(FStatus, DisplayText);
 end;
 
 procedure TMainWindow.ShowError(const Detail: string);
