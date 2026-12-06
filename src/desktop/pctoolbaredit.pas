@@ -623,7 +623,7 @@ begin
   for Button in FCommandButtons do Button.Selected := Button.Tag = Id;
   At := UserIndex(Id);
   if At < 0 then FToggle.Caption := 'Pin tool' else FToggle.Caption := 'Remove tool';
-  FToggle.AccessibleName := FToggle.Caption;
+  if GetParentForm(FToggle) <> nil then FToggle.AccessibleName := FToggle.Caption;
   FToggle.Enabled := CanPin(Id);
   FEarlier.Enabled := At > 0;
   FLater.Enabled := (At >= 0) and (At < High(FPinned));

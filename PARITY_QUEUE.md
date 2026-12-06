@@ -1,6 +1,6 @@
 # PdfCraft Pascal Port Parity Queue
 
-- **Ticks completed:** 10 / 12
+- **Ticks completed:** 11 / 12
 - **Reference Rust root:** `F:\Pdfcraft\pdfcraft\crates\`
 - **Target Pascal root:** `F:\Pdfcraft\pdfcraft\pascal-port\src\`
 - **Target Git branch:** `main` (direct push to `origin/main`, zero PRs)
@@ -14,7 +14,7 @@ This queue is derived from the current Rust implementation under `F:\Pdfcraft\pd
 
 ### [~] P0.1 — Custom dark LCL controls and Win32 dark chrome
 
-**Completed slice:** Recursive Win32 theme propagation, DWM titlebar application during `CreateWnd`, recursive native-control token application, a reusable 16 ms eased overlay scrollbar, explicit main-form showing, classified phase-aware startup errors, guarded nested-panel accessibility metadata, deferred document-strip accessibility metadata, and OCR Verify modal title-bar theming are implemented. The overlay container is wired into the main rail, Edit Toolbar, Edit PDF, Fill & Sign, Preferences, and Print scroll hosts. The full build, core tests, and ZIP packaging pass. The single allowed Tick 10 live boot occurred before the final static removal of the remaining early `TDocumentStrip.CreateWnd` accessibility setters and exposed `EInvalidOperation: Control '' has no parent form or frame` before the editor window appeared; the post-fix rebuild passed headlessly, but no second live boot was permitted, so no live editor screenshot was accepted.
+**Completed slice:** Recursive Win32 theme propagation, DWM titlebar application during `CreateWnd`, recursive native-control token application, a reusable 16 ms eased overlay scrollbar, explicit main-form showing, classified phase-aware startup errors, guarded nested-panel accessibility metadata, deferred document-strip accessibility metadata, Fill & Sign live-region construction safety, toolbar selection metadata safety, and OCR Verify modal title-bar theming are implemented. The overlay container is wired into the main rail, Edit Toolbar, Edit PDF, Fill & Sign, Preferences, and Print scroll hosts. The full build, core tests, and ZIP packaging pass. The single Tick 11 live boot still exposed `EInvalidOperation: Control '' has no parent form or frame` before the editor window appeared; the final Fill & Sign and toolbar guards were then rebuilt successfully headlessly, but no second live boot was permitted. The required `build\\tick-verify.png` read was an all-black fallback capture, so no live editor screenshot was accepted.
 
 **Remaining for next tick:**
 - Launch the next rebuild once with the complete main-window accessibility guards and confirm the real `PdfCraft-Pas Window` is visible and stays alive.

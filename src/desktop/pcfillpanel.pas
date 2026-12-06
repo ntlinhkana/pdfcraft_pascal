@@ -481,9 +481,12 @@ end;
 procedure TFillSignPanel.Status(const MessageText: string);
 begin
   FStatus.Caption := MessageText;
-  if GetParentForm(FStatus) <> nil then FStatus.AccessibleName := MessageText;
-  FStatus.AccessibleValue := MessageText;
-  if FStatus.HandleAllocated then NotifyAccessibility($8019, FStatus.Handle, -4, 0);
+  if GetParentForm(FStatus) <> nil then
+  begin
+    FStatus.AccessibleName := MessageText;
+    FStatus.AccessibleValue := MessageText;
+    if FStatus.HandleAllocated then NotifyAccessibility($8019, FStatus.Handle, -4, 0);
+  end;
 end;
 
 procedure TFillSignPanel.FocusText;
