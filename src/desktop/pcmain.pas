@@ -7,7 +7,7 @@ interface
 uses Classes, SysUtils, Types, Controls, Graphics, Forms, StdCtrls, ExtCtrls,
   ComCtrls, Dialogs, Menus, ActnList, LCLType, LMessages, fpjson, pcbase, pcdocument, pcsession,
   pccommands, pccontrol, pcview, pcgrid, pcdialogs, pcsettings, pcedits, pcchrome, pcbookmarktree, pcreviewpanel, pcfind,
-  pctoolbaredit, pcworkbenchstate;
+  pctoolbaredit, pcworkbenchstate, pcfillpanel;
 
 type
   TDesktopAction = (daOpen, daNew, daSave, daSaveAs, daClose, daReopen, daReveal,
@@ -75,6 +75,10 @@ type
     FQuitRequested: Boolean;
     FSettings: TDesktopSettings;
     FFillDraft: TJSONObject;
+    FFillPanel: TFillSignPanel;
+    FFillSessionId: string;
+    FFillVersion, FFillPage: Integer;
+    FFillSelection: string;
     FViews: TList;
     FView: TDocumentView;
     FActions: array[TDesktopAction] of TAction;
@@ -187,6 +191,10 @@ type
     procedure ChooseInspector(Sender: TObject);
     procedure ShowInspector(Section: TInspectorSection; Toggle: Boolean = False);
     procedure PopulateTools;
+    procedure RefreshFillPanel;
+    procedure ViewerFillSelection(Sender: TObject);
+    procedure FillToolChosen(Sender: TObject; const Kind: string);
+    procedure FillItemCommand(Sender: TObject; const Operation: string; Values: TJSONObject);
     procedure PaintTool(Control: TWinControl; Index: Integer; Bounds: TRect; State: TOwnerDrawState);
     procedure PaintRecent(Control: TWinControl; Index: Integer; Bounds: TRect; State: TOwnerDrawState);
     procedure ToolMouseUp(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
@@ -995,6 +1003,14 @@ begin
     FToolList.OnDrawItem := @PaintTool;
     FToolList.OnMouseUp := @ToolMouseUp;
     FToolList.OnKeyDown := @PageKey;
+    FFillPanel := TFillSignPanel.Create(Self);
+    FFillPanel.Parent := FTools;
+    FFillPanel.Align := alClient;
+    FFillPanel.Visible := False;
+    FFillPanel.OnTool := @FillToolChosen;
+    FFillPanel.OnItem := @FillItemCommand;
+    FFillPanel.LoadDefaults(FSettings.Data);
+    FFillVersion := -1;
     PopulateTools;
 
     FToolsSplit := TSplitter.Create(Self);
@@ -1228,6 +1244,7 @@ begin
     FViewer.OnActivate := @ViewerActivate;
     FViewer.OnMarkup := @ViewerMarkup;
     FViewer.OnArtwork := @ViewerArtwork;
+    FViewer.OnFillSelection := @ViewerFillSelection;
     FViewer.OnArtworkMenu := @ViewerArtworkMenu;
     FViewer.OnEditText := @ViewerEditText;
     FArtworkMenu := TPopupMenu.Create(Self);
@@ -1669,6 +1686,8 @@ begin
     FInspectorShown := FSettings.Data.Get('inspector_open', True);
     if (Changes.Find('tools_side') <> nil) or (Changes.Find('rail_side') <> nil) then ApplyPanelDocking;
     ApplyDocumentPreferences(Changes);
+    if (Changes.Find('fill_date_format') <> nil) or (Changes.Find('fill_date_language') <> nil) then
+      FFillPanel.ReloadDateSettings(FSettings.Data);
     ApplyThemePreference;
     if (Changes.Find('system_title_bar') <> nil) and HandleAllocated then RecreateWnd(Self);
     SetTheme;
@@ -1918,6 +1937,7 @@ begin
   SetNativeTheme(FViewer, FDark);
   SetTitleTheme(Self, FDark);
   FQuickTools.ApplyTheme(FTheme);
+  FFillPanel.ApplyTheme(FTheme);
   TChromeFrame(FHomeCard).UseFrame(FTheme.Workspace, FTheme.Border);
   TChromeFrame(FStartCard).UseFrame(FTheme.Workspace, FTheme.Border);
   Invalidate;
@@ -2052,7 +2072,12 @@ begin
   FToolsShown := True;
   PopulateTools;
   ChangeVisibility;
-  if FToolList.CanFocus then FToolList.SetFocus;
+  if FFillPanel.Visible then
+  begin
+    RefreshFillPanel;
+    FFillPanel.FocusText;
+  end
+  else if FToolList.CanFocus then FToolList.SetFocus;
 end;
 
 procedure TMainWindow.ResizeHomeTools(Sender: TObject);
@@ -2255,6 +2280,8 @@ begin
     FToolsTitle.Caption := ToolLabel(TDesktopAction(FToolGroup), tmAll);
   end
   else FToolsTitle.Left := 16;
+  FFillPanel.Visible := FToolGroup = Ord(daTypedSignature);
+  FToolList.Visible := not FFillPanel.Visible;
   FToolList.Items.BeginUpdate;
   try
     FToolList.Clear;
@@ -2838,12 +2865,25 @@ begin
     'ink': FQuickTools.SelectTool(Ord(daInk));
     'freehand_highlight': FQuickTools.SelectTool(Ord(daFreehandHighlight));
     'edit content': FQuickTools.SelectTool(Ord(daEditContent));
+    'fill-sign':
+      if FFillDraft <> nil then
+        case FFillDraft.Get('type', '') of
+          'text': FQuickTools.SelectTool(Ord(daFillText));
+          'date': FQuickTools.SelectTool(Ord(daFillDate));
+          'check': FQuickTools.SelectTool(Ord(daFillCheck));
+          'cross': FQuickTools.SelectTool(Ord(daFillCross));
+          'dot': FQuickTools.SelectTool(Ord(daFillDot));
+          'line': FQuickTools.SelectTool(Ord(daFillLine));
+          'initials': FQuickTools.SelectTool(Ord(daFillInitials));
+          else FQuickTools.SelectTool(Ord(daTypedSignature));
+        end;
     else FQuickTools.SelectTool(-1);
   end;
   for Section := Low(TInspectorSection) to High(TInspectorSection) do
     FInspectorButtons[Section].Selected := FInspectorShown and
       (FInspectorTitle.Caption = SectionLabels[Section]);
   FToolList.Invalidate;
+  RefreshFillPanel;
 end;
 
 procedure TMainWindow.UpdateStatus(const Detail: string);
@@ -3228,6 +3268,7 @@ begin
   if FView <> nil then FView.Page := Page;
   FNeedsInspector := True;
   if FOrganizing and (Sender <> FGrid) then FGrid.ShowPage(Page);
+  RefreshFillPanel;
   UpdateStatus;
 end;
 

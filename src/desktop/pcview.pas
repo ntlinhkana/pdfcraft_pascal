@@ -134,6 +134,7 @@ type
     FOnArtwork: TViewArtworkEvent;
     FOnArtworkMenu: TViewArtworkMenuEvent;
     FOnEditText: TViewEditTextEvent;
+    FOnFillSelection: TNotifyEvent;
     FArtwork: TArtwork;
     FMarkId: string;
     FArtworkPage, FArtworkDrag: Integer;
@@ -247,6 +248,7 @@ type
     property SelectionPage: Integer read FSelectionPage;
     property Mode: string read FMode write SetMode;
     property OnPage: TViewPageEvent read FOnPage write FOnPage;
+    property OnFillSelection: TNotifyEvent read FOnFillSelection write FOnFillSelection;
     property OnNavigate: TViewPageEvent read FOnNavigate write FOnNavigate;
     property OnActivate: TViewPointEvent read FOnActivate write FOnActivate;
     property OnMarkup: TViewDragEvent read FOnMarkup write FOnMarkup;
@@ -1753,6 +1755,7 @@ begin
   AccessibleDescription := Format('Fill and Sign item on page %d selected. Drag to move it or use the corner handles to resize it.', [Index]);
   if CanFocus then SetFocus;
   Invalidate;
+  if Assigned(FOnFillSelection) then FOnFillSelection(Self);
 end;
 
 function TPageView.SelectedFillMark(out Index: Integer; out Id: string): Boolean;

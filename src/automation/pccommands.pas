@@ -212,7 +212,7 @@ const
       Description:'Straighten a photographed page using eight corner coordinates in displayed page points, or detect the edges automatically. Changes can be undone.';
       Arguments:'doc:i page:i corners:a mode:s level:i'; ReadOnly:False; Compact:False)
   );
-  ContentSpecs: array[0..20] of TToolSpec = (
+  ContentSpecs: array[0..23] of TToolSpec = (
     (Name:'content_list'; Title:'Page text objects'; Description:'List editable PDF text objects or aligned paragraphs on a page.';
       Arguments:'doc:i page:i paragraph:b'; ReadOnly:True; Compact:False),
     (Name:'text_edit'; Title:'Replace existing text';
@@ -270,7 +270,13 @@ const
     (Name:'fill_sign_flatten'; Title:'Lock Fill & Sign items'; Description:'Bake visible Fill & Sign marks into pages while retaining other comments and form fields.';
       Arguments:'doc:i pages:p'; ReadOnly:False; Compact:False),
     (Name:'fill_sign_date_format'; Title:'Set Fill & Sign date format'; Description:'Read or set the date pattern and language for this automation session.';
-      Arguments:'format:s language:s'; ReadOnly:False; Compact:False)
+      Arguments:'format:s language:s'; ReadOnly:False; Compact:False),
+    (Name:'fill_sign_edit'; Title:'Edit Fill & Sign text'; Description:'Regenerate the appearance of a text or date item while retaining its identity and top-left position.';
+      Arguments:'doc:i page:i id:s! text:s font_size:n color:s border:n border_color:s border_shape:s'; ReadOnly:False; Compact:False),
+    (Name:'fill_sign_delete'; Title:'Delete Fill & Sign item'; Description:'Remove an unlocked Fill & Sign item. Undoable.';
+      Arguments:'doc:i page:i id:s!'; ReadOnly:False; Compact:False),
+    (Name:'fill_sign_lock'; Title:'Lock or unlock Fill & Sign item'; Description:'Protect or release an item without flattening its appearance.';
+      Arguments:'doc:i page:i id:s! locked:b!'; ReadOnly:False; Compact:False)
   );
   StructureSpecs: array[0..27] of TToolSpec = (
     (Name:'bookmark_add'; Title:'Add bookmark'; Description:'Create a bookmark targeting a page, optionally under a parent.';
@@ -995,7 +1001,9 @@ begin
     try
       for Placed in FillMarksOnPage(S.Doc, Page) do
         Entries.Add(TJSONObject.Create(['id', Placed.Id, 'type', Placed.Kind, 'rect', JsonRect(Placed.Box),
-          'locked', Placed.Locked]));
+          'locked', Placed.Locked, 'editable', Placed.Editable, 'text', Placed.Text, 'author', Placed.Author,
+          'font_size', Placed.FontSize, 'color', '#' + IntToHex(Placed.Color, 6), 'border', Placed.Border,
+          'border_color', '#' + IntToHex(Placed.BorderColor, 6), 'border_shape', Placed.BorderShape]));
       Result := Entries;
     except
       Entries.Free;
@@ -1007,6 +1015,35 @@ begin
   begin
     S.Change('Move or resize Fill & Sign item', MoveFillMark(S.Doc, Page, Args.Strings['id'], RectArg(Args, 'rect')));
     Exit(SessionSummary(S));
+  end;
+  if Tool = 'fill_sign_delete' then
+  begin
+    S.Change('Delete Fill & Sign item', DeleteFillMark(S.Doc, Page, Args.Strings['id']));
+    Exit(SessionSummary(S));
+  end;
+  if Tool = 'fill_sign_lock' then
+  begin
+    S.Change('Lock or unlock Fill & Sign item', LockFillMark(S.Doc, Page, Args.Strings['id'], Args.Booleans['locked']));
+    Exit(SessionSummary(S));
+  end;
+  if Tool = 'fill_sign_edit' then
+  begin
+    Id := Args.Strings['id'];
+    for Placed in FillMarksOnPage(S.Doc, Page) do
+      if Placed.Id = Id then
+      begin
+        Mark := Default(TFillMark);
+        Mark.Kind := Placed.Kind;
+        Mark.Text := Args.Get('text', Placed.Text);
+        Mark.FontSize := Args.Get('font_size', Placed.FontSize);
+        Mark.Color := ColorArg(Args, 'color', '#' + IntToHex(Placed.Color, 6));
+        Mark.Border := Args.Get('border', Placed.Border);
+        Mark.BorderColor := ColorArg(Args, 'border_color', '#' + IntToHex(Placed.BorderColor, 6));
+        Mark.BorderShape := Args.Get('border_shape', Placed.BorderShape);
+        S.Change('Edit Fill & Sign text', EditFillMark(S.Doc, Page, Id, Mark));
+        Exit(SessionSummary(S));
+      end;
+    raise EPdf.Create('The fill mark was not found');
   end;
   S.Doc.Require(pcComment);
   Mark := Default(TFillMark);
@@ -3432,7 +3469,8 @@ begin
     'doc_reduce', 'doc_export_text', 'doc_export_office':
       Exit(Content(Tool, Args));
     'page_images', 'image_hit', 'image_edit', 'image_save': Exit(Artwork(Tool, Args));
-    'fill_sign_add', 'fill_sign_list', 'fill_sign_move', 'fill_sign_flatten', 'fill_sign_date_format':
+    'fill_sign_add', 'fill_sign_list', 'fill_sign_move', 'fill_sign_flatten', 'fill_sign_date_format',
+    'fill_sign_edit', 'fill_sign_delete', 'fill_sign_lock':
       Exit(FillSign(Tool, Args));
     'redact_list', 'redact_mark', 'redact_clear', 'redact_apply': Exit(Redact(Tool, Args));
     'doc_list':
