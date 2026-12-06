@@ -207,6 +207,7 @@ procedure DrawChromeIcon(Canvas: TCanvas; const Bounds: TRect; Glyph: Word; Colo
   Size: Integer = 16);
 procedure ChromeCard(Canvas: TCanvas; const Bounds: TRect; Fill, Edge: TColor; Radius: Integer = 8);
 procedure SetNativeTheme(Control: TWinControl; Dark: Boolean);
+function AccessibilityReady(Control: TControl): Boolean;
 procedure ApplyChromeControls(Control: TWinControl; const Theme: TChromeTheme; Dark: Boolean);
 procedure SetTitleTheme(Control: TWinControl; Dark: Boolean);
 
@@ -602,6 +603,23 @@ begin
   end;
 end;
 
+function AccessibilityReady(Control: TControl): Boolean;
+var
+  ParentControl: TControl;
+begin
+  Result := False;
+  ParentControl := Control;
+  while ParentControl <> nil do
+  begin
+    if ParentControl is TCustomForm then
+    begin
+      Result := TCustomForm(ParentControl).HandleAllocated;
+      Exit;
+    end;
+    ParentControl := ParentControl.Parent;
+  end;
+end;
+
 procedure ApplyChromeControls(Control: TWinControl; const Theme: TChromeTheme; Dark: Boolean);
 var
   I: Integer;
@@ -615,7 +633,7 @@ begin
     if Child is TChromeButton then
     begin
       TChromeButton(Child).UseTheme(Theme);
-      if GetParentForm(Control) <> nil then
+      if AccessibilityReady(Child) then
       begin
         TChromeButton(Child).AccessibleRole := larButton;
         if TChromeButton(Child).AccessibleName = '' then
@@ -625,7 +643,7 @@ begin
     else if Child is TDarkScrollContainer then
     begin
       TDarkScrollContainer(Child).UseTheme(Theme);
-      if GetParentForm(Control) <> nil then
+      if AccessibilityReady(Child) then
       begin
         TDarkScrollContainer(Child).AccessibleRole := larScrollBar;
         if TDarkScrollContainer(Child).AccessibleName = '' then
@@ -634,7 +652,7 @@ begin
     end
     else if Child is TDarkOverlayScrollbar then
     begin
-      if GetParentForm(Control) <> nil then
+      if AccessibilityReady(Child) then
       begin
         TDarkOverlayScrollbar(Child).AccessibleRole := larScrollBar;
         TDarkOverlayScrollbar(Child).AccessibleName := 'Vertical scroll bar';
@@ -642,7 +660,7 @@ begin
     end
     else if Child is TDocumentStrip then
     begin
-      if GetParentForm(Control) <> nil then
+      if AccessibilityReady(Child) then
       begin
         TDocumentStrip(Child).AccessibleRole := larTabControl;
         if TDocumentStrip(Child).AccessibleName = '' then

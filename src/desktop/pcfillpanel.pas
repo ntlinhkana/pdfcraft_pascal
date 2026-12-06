@@ -121,7 +121,7 @@ begin
   Labelled(SContent);
   FText := TMemo.Create(Self);
   FText.Parent := FBody;
-  if GetParentForm(FText) <> nil then FText.AccessibleName := SContent;
+  if AccessibilityReady(FText) then FText.AccessibleName := SContent;
   FText.MaxLength := 8192;
   FText.ScrollBars := ssVertical;
   FText.WantTabs := False;
@@ -132,7 +132,7 @@ begin
   FShape := TComboBox.Create(Self);
   FShape.Parent := FBody;
   FShape.Style := csDropDownList;
-  if GetParentForm(FShape) <> nil then FShape.AccessibleName := SShape;
+  if AccessibilityReady(FShape) then FShape.AccessibleName := SShape;
   FShape.Items.AddStrings(['rectangle', 'oval', 'circle']);
   FShape.ItemIndex := 0;
   FDateFormat := Edit(SDateFormat);
@@ -140,7 +140,7 @@ begin
   FPage := Labelled(Format(SPlaced, [1]));
   FItems := TListBox.Create(Self);
   FItems.Parent := FBody;
-  if GetParentForm(FItems) <> nil then FItems.AccessibleName := FPage.Caption;
+  if AccessibilityReady(FItems) then FItems.AccessibleName := FPage.Caption;
   FItems.OnClick := @SelectionChanged;
   FSelect := Button(SSelect, @ItemClick);
   FApply := Button(SApply, @ItemClick);
@@ -154,7 +154,7 @@ begin
   FStatus := TStaticText.Create(Self);
   FStatus.Parent := FBody;
   FStatus.Caption := SReady;
-  if GetParentForm(FStatus) <> nil then FStatus.AccessibleName := SReady;
+  if AccessibilityReady(FStatus) then FStatus.AccessibleName := SReady;
   FStatus.AutoSize := False;
   LoadDefaults(nil);
   SetItems(1, nil, False, False);
@@ -165,7 +165,7 @@ begin
   Result := TLabel.Create(Self);
   Result.Parent := FBody;
   Result.Caption := CaptionText;
-  if GetParentForm(Result) <> nil then Result.AccessibleName := CaptionText;
+  if AccessibilityReady(Result) then Result.AccessibleName := CaptionText;
   Result.AutoSize := False;
   Insert(Result, FLabels, Length(FLabels));
 end;
@@ -175,7 +175,7 @@ begin
   Labelled(CaptionText);
   Result := TEdit.Create(Self);
   Result.Parent := FBody;
-  if GetParentForm(Result) <> nil then Result.AccessibleName := CaptionText;
+  if AccessibilityReady(Result) then Result.AccessibleName := CaptionText;
   Result.MaxLength := 120;
 end;
 
@@ -184,7 +184,7 @@ begin
   Result := TChromeButton.Create(Self);
   Result.Parent := FBody;
   Result.Caption := CaptionText;
-  if GetParentForm(Result) <> nil then Result.AccessibleName := CaptionText;
+  if AccessibilityReady(Result) then Result.AccessibleName := CaptionText;
   Result.Style := cbOutline;
   Result.OnClick := Handler;
 end;
@@ -332,7 +332,7 @@ begin
   FDelete.Enabled := FMove.Enabled;
   FLock.Enabled := (I >= 0) and FCanComment;
   if M.Locked then FLock.Caption := SUnlock else FLock.Caption := SLock;
-  if GetParentForm(FLock) <> nil then FLock.AccessibleName := FLock.Caption;
+  if AccessibilityReady(FLock) then FLock.AccessibleName := FLock.Caption;
 end;
 
 procedure TFillSignPanel.SetItems(Page: Integer; const Rows: TPlacedFillMarks; CanComment, CanModify: Boolean;
@@ -361,7 +361,7 @@ begin
     end;
   finally FItems.Items.EndUpdate; end;
   FPage.Caption := Format(SPlaced, [Page]);
-  if GetParentForm(FItems) <> nil then FItems.AccessibleName := FPage.Caption;
+  if AccessibilityReady(FItems) then FItems.AccessibleName := FPage.Caption;
   for I := 0 to High(FTools) do FTools[I].Enabled := CanComment;
   FFlatten.Enabled := CanModify;
   SelectItem(Id);
@@ -481,7 +481,7 @@ end;
 procedure TFillSignPanel.Status(const MessageText: string);
 begin
   FStatus.Caption := MessageText;
-  if GetParentForm(FStatus) <> nil then
+  if AccessibilityReady(FStatus) then
   begin
     FStatus.AccessibleName := MessageText;
     FStatus.AccessibleValue := MessageText;

@@ -69,10 +69,10 @@ begin
   FHeading.Parent := Self;
   FHeading.AutoSize := False;
   FHeading.Caption := SEditPageText;
-  if GetParentForm(FHeading) <> nil then FHeading.AccessibleName := SEditPageText;
+  if AccessibilityReady(FHeading) then FHeading.AccessibleName := SEditPageText;
   FText := TMemo.Create(Self);
   FText.Parent := Self;
-  if GetParentForm(FText) <> nil then
+  if AccessibilityReady(FText) then
   begin
     FText.AccessibleName := SEditPageText;
     FText.AccessibleDescription := SInstructions;
@@ -85,21 +85,21 @@ begin
   FApply := TChromeButton.Create(Self);
   FApply.Parent := Self;
   FApply.Caption := SApply;
-  if GetParentForm(FApply) <> nil then FApply.AccessibleName := SApply;
+  if AccessibilityReady(FApply) then FApply.AccessibleName := SApply;
   FApply.Style := cbPrimary;
   FApply.ShortcutText := 'Ctrl+Enter';
   FApply.OnClick := @ApplyClick;
   FCancel := TChromeButton.Create(Self);
   FCancel.Parent := Self;
   FCancel.Caption := SCancel;
-  if GetParentForm(FCancel) <> nil then FCancel.AccessibleName := SCancel;
+  if AccessibilityReady(FCancel) then FCancel.AccessibleName := SCancel;
   FCancel.Style := cbOutline;
   FCancel.OnClick := @CancelClick;
   FStatus := TStaticText.Create(Self);
   FStatus.Parent := Self;
   FStatus.AutoSize := False;
   FStatus.Caption := SInstructions;
-  if GetParentForm(FStatus) <> nil then FStatus.AccessibleName := SInstructions;
+  if AccessibilityReady(FStatus) then FStatus.AccessibleName := SInstructions;
   SetBounds(0, 0, 420, 220);
 end;
 
@@ -154,10 +154,10 @@ begin
     FText.Text := Value;
     FError := '';
     FStatus.Caption := SInstructions;
-    FStatus.AccessibleName := SInstructions;
+    if AccessibilityReady(FStatus) then FStatus.AccessibleName := SInstructions;
   end;
   FHeading.Caption := Format('Edit page text — page %d', [Context.Page]);
-  FHeading.AccessibleName := FHeading.Caption;
+  if AccessibilityReady(FHeading) then FHeading.AccessibleName := FHeading.Caption;
   Visible := True;
   BringToFront;
   if (GetParentForm(Self) <> nil) and GetParentForm(Self).Visible and FText.CanFocus then FText.SetFocus;
@@ -200,9 +200,12 @@ begin
       begin
         FError := E.Message;
         FStatus.Caption := FError;
-        FStatus.AccessibleName := FError;
-        FStatus.AccessibleValue := FError;
-        if FStatus.HandleAllocated then NotifyEditStatus($8019, FStatus.Handle, -4, 0);
+        if AccessibilityReady(FStatus) then
+        begin
+          FStatus.AccessibleName := FError;
+          FStatus.AccessibleValue := FError;
+          if FStatus.HandleAllocated then NotifyEditStatus($8019, FStatus.Handle, -4, 0);
+        end;
         if (GetParentForm(Self) <> nil) and GetParentForm(Self).Visible and FText.CanFocus then FText.SetFocus;
         Result := False;
       end;

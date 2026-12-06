@@ -517,17 +517,17 @@ end;
 
 procedure SafeAccessibleName(Control: TControl; const Value: string);
 begin
-  if (Control <> nil) and (GetParentForm(Control) <> nil) then Control.AccessibleName := Value;
+  if AccessibilityReady(Control) then Control.AccessibleName := Value;
 end;
 
 procedure SafeAccessibleDescription(Control: TControl; const Value: string);
 begin
-  if (Control <> nil) and (GetParentForm(Control) <> nil) then Control.AccessibleDescription := Value;
+  if AccessibilityReady(Control) then Control.AccessibleDescription := Value;
 end;
 
 procedure SafeAccessibleRole(Control: TControl; Value: TLazAccessibilityRole);
 begin
-  if (Control <> nil) and (GetParentForm(Control) <> nil) then Control.AccessibleRole := Value;
+  if AccessibilityReady(Control) then Control.AccessibleRole := Value;
 end;
 
 function AddList(Owner: TComponent; Parent: TWinControl; const ToolName: string): TListBox;
@@ -5233,6 +5233,7 @@ var
   Recovered: TPdfSession;
 begin
   FInitialized := True;
+  SetTheme;
   Item := FSettings.Data.Find('recent');
   if (Item <> nil) and (Item.JSONType = jtArray) then
   begin

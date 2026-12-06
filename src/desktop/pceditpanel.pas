@@ -72,7 +72,7 @@ begin
   FStatus.Parent := FBody;
   FStatus.AutoSize := False;
   FStatus.Caption := SMore;
-  if GetParentForm(FStatus) <> nil then
+  if AccessibilityReady(FStatus) then
   begin
     FStatus.AccessibleName := SMore;
     FStatus.AccessibleDescription := SMore;
@@ -86,7 +86,7 @@ begin
   Result := TChromeButton.Create(Self);
   Result.Parent := FBody;
   Result.Caption := CaptionText;
-  if GetParentForm(Result) <> nil then Result.AccessibleName := CaptionText;
+  if AccessibilityReady(Result) then Result.AccessibleName := CaptionText;
   Result.Style := Style;
   Result.Tag := Length(FButtons);
   Result.OnClick := @CommandClick;
@@ -166,8 +166,11 @@ end;
 procedure TEditPdfPanel.SetStatus(const MessageText: string);
 begin
   FStatus.Caption := MessageText;
-  FStatus.AccessibleName := MessageText;
-  FStatus.AccessibleDescription := MessageText;
+  if AccessibilityReady(FStatus) then
+  begin
+    FStatus.AccessibleName := MessageText;
+    FStatus.AccessibleDescription := MessageText;
+  end;
 end;
 
 end.

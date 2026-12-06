@@ -198,7 +198,7 @@ begin
   FGear.Align := alBottom;
   FGear.Height := 36;
   FGear.Caption := 'Edit toolbar';
-  if GetParentForm(FGear) <> nil then FGear.AccessibleName := FGear.Caption;
+  if AccessibilityReady(FGear) then FGear.AccessibleName := FGear.Caption;
   FGear.Glyph := IconSettings;
   FGear.IconOnly := True;
   FGear.Hint := FGear.Caption;
@@ -300,7 +300,7 @@ var
       if Fixed then TToolbarSlot(Slot).FKind := tbFixed
       else TToolbarSlot(Slot).FKind := tbPinned;
       Slot.Action := FCommands[Id].Action;
-      if GetParentForm(Slot) <> nil then Slot.AccessibleName := FCommands[Id].LabelText;
+      if AccessibilityReady(Slot) then Slot.AccessibleName := FCommands[Id].LabelText;
       Slot.Hint := FCommands[Id].LabelText;
       Slot.ShowHint := True;
       Slot.IconOnly := True;
@@ -319,7 +319,7 @@ var
             Menu.Items.Add(Item);
           end;
           TToolbarSlot(Slot).PopupMenu := Menu;
-          if GetParentForm(Slot) <> nil then
+          if AccessibilityReady(Slot) then
             Slot.AccessibleDescription := 'Open the tool group with Alt+Down or the context menu key.';
         end;
       end
@@ -383,7 +383,7 @@ begin
       Chosen := ToolbarGroupCommand(Root, Root, Id, FCommands[Root].Alternatives);
       Slot.Action := FCommands[Chosen].Action;
       Slot.Glyph := FCommands[Chosen].Glyph;
-      if GetParentForm(Slot) <> nil then Slot.AccessibleName := FCommands[Chosen].LabelText;
+      if AccessibilityReady(Slot) then Slot.AccessibleName := FCommands[Chosen].LabelText;
       Slot.Hint := FCommands[Chosen].LabelText;
       Slot.Selected := True;
     end;
@@ -405,7 +405,7 @@ var
     Result := TChromeButton.Create(FEditor);
     Result.Parent := Host;
     Result.Caption := Text;
-    if GetParentForm(Result) <> nil then Result.AccessibleName := Text;
+    if AccessibilityReady(Result) then Result.AccessibleName := Text;
     Result.OnClick := Click;
     Result.UseTheme(FTheme);
   end;
@@ -416,7 +416,7 @@ begin
   FEditor.Parent := Parent;
   FEditor.BevelOuter := bvNone;
   FEditor.BorderWidth := Scale96ToForm(8);
-  if GetParentForm(FEditor) <> nil then FEditor.AccessibleName := 'Edit Toolbar drawer';
+  if AccessibilityReady(FEditor) then FEditor.AccessibleName := 'Edit Toolbar drawer';
   Header := TPanel.Create(FEditor);
   Header.Parent := FEditor;
   Header.Align := alTop;
@@ -440,7 +440,7 @@ begin
   FSearch.SetBounds(0, Scale96ToForm(31), Header.ClientWidth, Scale96ToForm(32));
   FSearch.Anchors := [akLeft, akTop, akRight];
   FSearch.TextHint := 'Search tools';
-  if GetParentForm(FSearch) <> nil then FSearch.AccessibleName := 'Search toolbar tools';
+  if AccessibilityReady(FSearch) then FSearch.AccessibleName := 'Search toolbar tools';
   FSearch.OnChange := @FilterChanged;
   FSearch.OnKeyDown := @FilterKey;
   Title := TLabel.Create(FEditor);
@@ -475,7 +475,7 @@ begin
   FCommandScroll.BorderStyle := bsNone;
   FCommandScroll.HorzScrollBar.Visible := False;
   FCommandScroll.VertScrollBar.Visible := False;
-  if GetParentForm(FCommandScroll) <> nil then FCommandScroll.AccessibleName := 'Toolbar commands';
+  if AccessibilityReady(FCommandScroll) then FCommandScroll.AccessibleName := 'Toolbar commands';
   ApplyTheme(FTheme);
 end;
 
@@ -558,7 +558,7 @@ begin
         Button.Action := nil;
         Button.Enabled := Command.Action.Enabled;
         Button.Caption := Command.LabelText;
-        if GetParentForm(Button) <> nil then Button.AccessibleName := Command.LabelText;
+        if AccessibilityReady(Button) then Button.AccessibleName := Command.LabelText;
         Button.Hint := Command.LabelText;
         Button.ShowHint := True;
         Button.Glyph := Command.Glyph;
@@ -623,7 +623,7 @@ begin
   for Button in FCommandButtons do Button.Selected := Button.Tag = Id;
   At := UserIndex(Id);
   if At < 0 then FToggle.Caption := 'Pin tool' else FToggle.Caption := 'Remove tool';
-  if GetParentForm(FToggle) <> nil then FToggle.AccessibleName := FToggle.Caption;
+  if AccessibilityReady(FToggle) then FToggle.AccessibleName := FToggle.Caption;
   FToggle.Enabled := CanPin(Id);
   FEarlier.Enabled := At > 0;
   FLater.Enabled := (At >= 0) and (At < High(FPinned));
