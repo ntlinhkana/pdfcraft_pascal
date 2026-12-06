@@ -18,7 +18,7 @@ function ExportDocumentFile(Owner: TForm; Session: TPdfSession; const Path, Html
 
 implementation
 
-uses Classes, Controls, StdCtrls, ExtCtrls, pcbase, pccommands;
+uses Classes, Controls, StdCtrls, ExtCtrls, Graphics, Windows, pcbase, pccommands;
 
 type
   TInputSnapshot = record
@@ -138,6 +138,7 @@ begin
   Color := Theme.Surface;
   Font.Assign(AOwner.Font);
   Font.Color := Theme.Text;
+  SetTitleTheme(Self, GetRValue(ColorToRGB(Theme.Surface)) < 128);
   FLabel := TLabel.Create(Self);
   FLabel.Parent := Self;
   FLabel.SetBounds(16, 20, 368, 24);
