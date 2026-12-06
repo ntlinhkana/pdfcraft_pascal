@@ -1019,6 +1019,11 @@ begin
     FFillPanel.OnItem := @FillItemCommand;
     FFillPanel.LoadDefaults(FSettings.Data);
     FFillVersion := -1;
+    FEditPanel := TEditPdfPanel.Create(Self);
+    FEditPanel.Parent := FTools;
+    FEditPanel.Align := alClient;
+    FEditPanel.Visible := False;
+    FEditPanel.OnCommand := @EditPanelCommand;
     PopulateTools;
 
     FToolsSplit := TSplitter.Create(Self);
@@ -1269,11 +1274,6 @@ begin
     FInlineText.OnEnd := @InlineTextEnded;
     FInlineText.Visible := False;
     FInlineText.UseTheme(FTheme);
-    FEditPanel := TEditPdfPanel.Create(Self);
-    FEditPanel.Parent := FTools;
-    FEditPanel.Align := alClient;
-    FEditPanel.Visible := False;
-    FEditPanel.OnCommand := @EditPanelCommand;
 
     FGrid := TPageGrid.Create(Self);
     FGrid.Parent := FReader;
