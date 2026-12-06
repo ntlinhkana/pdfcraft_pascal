@@ -1064,6 +1064,7 @@ begin
     Exit;
   end;
   Form := TOcrVerify.CreateVerify(Owner, Commands, Settings, Session, Pages, Options, Editable);
+  SetTitleTheme(Form, GetRValue(ColorToRGB(Theme.Surface)) < 128);
   try
     Result := Form.ShowModal = mrOk;
     if Result then

@@ -458,20 +458,11 @@ end;
 procedure TDarkOverlayScrollbar.CreateWnd;
 begin
   inherited CreateWnd;
-  AccessibleRole := larScrollBar;
-  AccessibleName := 'Vertical scroll bar';
 end;
 
 procedure TDarkScrollContainer.CreateWnd;
 begin
   inherited CreateWnd;
-  AccessibleRole := larScrollBar;
-  AccessibleName := 'Scrollable panel';
-  if FOverlay <> nil then
-  begin
-    FOverlay.AccessibleRole := larScrollBar;
-    FOverlay.AccessibleName := 'Vertical scroll bar';
-  end;
   if HandleAllocated then
   begin
     ShowScrollBar(Handle, SB_VERT, False);
@@ -621,8 +612,45 @@ begin
   for I := 0 to Control.ControlCount - 1 do
   begin
     Child := Control.Controls[I];
-    if Child is TChromeButton then TChromeButton(Child).UseTheme(Theme)
-    else if Child is TDarkScrollContainer then TDarkScrollContainer(Child).UseTheme(Theme)
+    if Child is TChromeButton then
+    begin
+      TChromeButton(Child).UseTheme(Theme);
+      if GetParentForm(Control) <> nil then
+      begin
+        TChromeButton(Child).AccessibleRole := larButton;
+        if TChromeButton(Child).AccessibleName = '' then
+          TChromeButton(Child).AccessibleName := TChromeButton(Child).Caption;
+      end;
+    end
+    else if Child is TDarkScrollContainer then
+    begin
+      TDarkScrollContainer(Child).UseTheme(Theme);
+      if GetParentForm(Control) <> nil then
+      begin
+        TDarkScrollContainer(Child).AccessibleRole := larScrollBar;
+        if TDarkScrollContainer(Child).AccessibleName = '' then
+          TDarkScrollContainer(Child).AccessibleName := 'Scrollable panel';
+      end;
+    end
+    else if Child is TDarkOverlayScrollbar then
+    begin
+      if GetParentForm(Control) <> nil then
+      begin
+        TDarkOverlayScrollbar(Child).AccessibleRole := larScrollBar;
+        TDarkOverlayScrollbar(Child).AccessibleName := 'Vertical scroll bar';
+      end;
+    end
+    else if Child is TDocumentStrip then
+    begin
+      if GetParentForm(Control) <> nil then
+      begin
+        TDocumentStrip(Child).AccessibleRole := larTabControl;
+        if TDocumentStrip(Child).AccessibleName = '' then
+          TDocumentStrip(Child).AccessibleName := 'Open PDF documents';
+        TDocumentStrip(Child).AccessibleDescription :=
+          'Use Left and Right to switch tabs, or Delete to close the selected tab.';
+      end;
+    end
     else if Child is TEdit then
     begin
       TEdit(Child).Color := Theme.Surface;
@@ -709,7 +737,6 @@ end;
 procedure TChromeButton.CreateWnd;
 begin
   inherited CreateWnd;
-  AccessibleRole := larButton;
 end;
 
 procedure TChromeButton.UseTheme(const Theme: TChromeTheme);
@@ -922,8 +949,6 @@ begin
   ControlStyle := (ControlStyle + [csOpaque]) - [csClickEvents];
   DoubleBuffered := True;
   TabStop := True;
-  AccessibleName := 'Open PDF documents';
-  AccessibleDescription := 'Use Left and Right to switch tabs, or Delete to close the selected tab.';
   FActive := -1;
   FHover := -1;
   FTheme := WorkbenchTheme(False);
@@ -932,7 +957,6 @@ begin
   FOpenButton := TChromeButton.Create(Self);
   FOpenButton.Parent := Self;
   FOpenButton.Caption := 'Open…';
-  FOpenButton.AccessibleName := 'Open…';
   FOpenButton.Glyph := IconAdd;
   FOpenButton.OnClick := @OpenClick;
 end;
