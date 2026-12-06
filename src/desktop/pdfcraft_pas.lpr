@@ -95,7 +95,7 @@ begin
   except
     on E: Exception do
     begin
-      MessageDlg('PdfCraft-Pas', E.Message, mtError, [mbOK], 0);
+      MessageDlg('PdfCraft-Pas', E.ClassName + ': ' + E.Message, mtError, [mbOK], 0);
       ExitCode := 1;
     end;
   end;
