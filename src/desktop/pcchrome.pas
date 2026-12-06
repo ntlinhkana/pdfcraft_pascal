@@ -267,16 +267,29 @@ function ApplyDwmAttribute(Window: HWND; Attribute: DWORD; Value: Pointer; Size:
   external 'dwmapi.dll' name 'DwmSetWindowAttribute';
 
 procedure SetNativeTheme(Control: TWinControl; Dark: Boolean);
+var
+  I: Integer;
+  Child: TControl;
 begin
-  if not Control.HandleAllocated then Exit;
-  if Dark then ApplyWindowTheme(Control.Handle, 'DarkMode_Explorer', nil)
-  else ApplyWindowTheme(Control.Handle, 'Explorer', nil);
+  if Control = nil then Exit;
+  if Control.HandleAllocated then
+  begin
+    if Dark then ApplyWindowTheme(Control.Handle, 'DarkMode_Explorer', nil)
+    else ApplyWindowTheme(Control.Handle, 'Explorer', nil);
+  end;
+  for I := 0 to Control.ControlCount - 1 do
+  begin
+    Child := Control.Controls[I];
+    if Child is TWinControl then SetNativeTheme(TWinControl(Child), Dark);
+  end;
 end;
 
 procedure SetTitleTheme(Control: TWinControl; Dark: Boolean);
 var
   Enabled: LongBool;
 begin
+  if Control = nil then Exit;
+  SetNativeTheme(Control, Dark);
   if not Control.HandleAllocated then Exit;
   Enabled := Dark;
   if ApplyDwmAttribute(Control.Handle, 20, @Enabled, SizeOf(Enabled)) <> 0 then
