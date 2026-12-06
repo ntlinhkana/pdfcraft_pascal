@@ -332,6 +332,27 @@ begin
   else FFillPanel.SetTool('');
 end;
 
+procedure TMainWindow.EditPanelCommand(Sender: TObject; const Command: string);
+var
+  CommandAction: TDesktopAction;
+begin
+  try
+    if Command = 'edit_mode' then CommandAction := daEditContent
+    else if Command = 'edit_text' then CommandAction := daEditText
+    else if Command = 'add_text' then CommandAction := daAddText
+    else if Command = 'add_image' then CommandAction := daAddImage
+    else if Command = 'choose_artwork' then CommandAction := daChooseArtwork
+    else if Command = 'crop' then CommandAction := daCrop
+    else if Command = 'add_link' then CommandAction := daAddLink
+    else if Command = 'decorate' then CommandAction := daDecorate
+    else if Command = 'organize' then CommandAction := daOrganize
+    else raise EPdf.Create('Unknown Edit PDF panel command');
+    DispatchAction(CommandAction);
+  except
+    on E: Exception do ShowError(E.Message);
+  end;
+end;
+
 procedure TMainWindow.ViewerFillSelection(Sender: TObject);
 begin
   if not FChanging then RefreshFillPanel;

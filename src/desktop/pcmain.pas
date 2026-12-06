@@ -7,7 +7,7 @@ interface
 uses Classes, SysUtils, Types, Controls, Graphics, Forms, StdCtrls, ExtCtrls,
   ComCtrls, Dialogs, Menus, ActnList, LCLType, LMessages, fpjson, pcbase, pcdocument, pcsession,
   pccommands, pccontrol, pcview, pcgrid, pcdialogs, pcsettings, pcedits, pcchrome, pcbookmarktree, pcreviewpanel, pcfind,
-  pctoolbaredit, pcworkbenchstate, pcfillpanel, pcinlineedit;
+  pctoolbaredit, pcworkbenchstate, pcfillpanel, pcinlineedit, pceditpanel;
 
 type
   TDesktopAction = (daOpen, daNew, daSave, daSaveAs, daClose, daReopen, daReveal,
@@ -99,6 +99,7 @@ type
     FQuickTools: TQuickToolbar;
     FInlineText: TInlineTextEditor;
     FInlineTextSessionId: string;
+    FEditPanel: TEditPdfPanel;
     FToolsSplit, FInspectorSplit: TSplitter;
     FPreferredTools, FPreferredInspector: Integer;
     FFindCount, FPageCount, FToolsTitle, FInspectorTitle, FRecentEmpty, FCommentCount: TLabel;
@@ -196,6 +197,7 @@ type
     procedure BeginInlineText(Page, Number: Integer);
     procedure InlineTextCommit(Sender: TObject; const Context: TTextEditContext; const Value: string);
     procedure InlineTextEnded(Sender: TObject);
+    procedure EditPanelCommand(Sender: TObject; const Command: string);
     procedure RefreshFillPanel;
     procedure ViewerFillSelection(Sender: TObject);
     procedure FillToolChosen(Sender: TObject; const Kind: string);
@@ -1267,6 +1269,11 @@ begin
     FInlineText.OnEnd := @InlineTextEnded;
     FInlineText.Visible := False;
     FInlineText.UseTheme(FTheme);
+    FEditPanel := TEditPdfPanel.Create(Self);
+    FEditPanel.Parent := FTools;
+    FEditPanel.Align := alClient;
+    FEditPanel.Visible := False;
+    FEditPanel.OnCommand := @EditPanelCommand;
 
     FGrid := TPageGrid.Create(Self);
     FGrid.Parent := FReader;
@@ -1952,6 +1959,7 @@ begin
   FQuickTools.ApplyTheme(FTheme);
   FFillPanel.ApplyTheme(FTheme);
   FInlineText.UseTheme(FTheme);
+  FEditPanel.ApplyTheme(FTheme);
   TChromeFrame(FHomeCard).UseFrame(FTheme.Workspace, FTheme.Border);
   TChromeFrame(FStartCard).UseFrame(FTheme.Workspace, FTheme.Border);
   Invalidate;
@@ -2091,6 +2099,7 @@ begin
     RefreshFillPanel;
     FFillPanel.FocusText;
   end
+  else if FEditPanel.Visible then FEditPanel.FocusFirst
   else if FToolList.CanFocus then FToolList.SetFocus;
 end;
 
@@ -2279,6 +2288,7 @@ procedure TMainWindow.PopulateTools;
 var
   Mode: TToolMode;
   I, Count: Integer;
+  S: TPdfSession;
   procedure Add(const Actions: array of TDesktopAction);
   var
     A: TDesktopAction;
@@ -2295,7 +2305,14 @@ begin
   end
   else FToolsTitle.Left := 16;
   FFillPanel.Visible := FToolGroup = Ord(daTypedSignature);
-  FToolList.Visible := not FFillPanel.Visible;
+  FEditPanel.Visible := FToolGroup = Ord(daEditContent);
+  FToolList.Visible := not FFillPanel.Visible and not FEditPanel.Visible;
+  if FEditPanel.Visible then
+  begin
+    S := ActiveSession;
+    FEditPanel.SetAvailability(S <> nil, (S <> nil) and (pcModify in S.Doc.Access.Allowed),
+      (S <> nil) and (pcCopy in S.Doc.Access.Allowed));
+  end;
   FToolList.Items.BeginUpdate;
   try
     FToolList.Clear;
