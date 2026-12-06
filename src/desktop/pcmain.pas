@@ -7,7 +7,7 @@ interface
 uses Classes, SysUtils, Types, Controls, Graphics, Forms, StdCtrls, ExtCtrls,
   ComCtrls, Dialogs, Menus, ActnList, LCLType, LMessages, fpjson, pcbase, pcdocument, pcsession,
   pccommands, pccontrol, pcview, pcgrid, pcdialogs, pcsettings, pcedits, pcchrome, pcbookmarktree, pcreviewpanel, pcfind,
-  pctoolbaredit, pcworkbenchstate, pcfillpanel;
+  pctoolbaredit, pcworkbenchstate, pcfillpanel, pcinlineedit;
 
 type
   TDesktopAction = (daOpen, daNew, daSave, daSaveAs, daClose, daReopen, daReveal,
@@ -97,6 +97,8 @@ type
     FReader, FFormBand, FCommandsTray, FBarSeparator, FHome, FHomeGreeting, FStartCard, FHomeCard,
       FRecentPanel, FRecentHeader: TPanel;
     FQuickTools: TQuickToolbar;
+    FInlineText: TInlineTextEditor;
+    FInlineTextSessionId: string;
     FToolsSplit, FInspectorSplit: TSplitter;
     FPreferredTools, FPreferredInspector: Integer;
     FFindCount, FPageCount, FToolsTitle, FInspectorTitle, FRecentEmpty, FCommentCount: TLabel;
@@ -191,6 +193,9 @@ type
     procedure ChooseInspector(Sender: TObject);
     procedure ShowInspector(Section: TInspectorSection; Toggle: Boolean = False);
     procedure PopulateTools;
+    procedure BeginInlineText(Page, Number: Integer);
+    procedure InlineTextCommit(Sender: TObject; const Context: TTextEditContext; const Value: string);
+    procedure InlineTextEnded(Sender: TObject);
     procedure RefreshFillPanel;
     procedure ViewerFillSelection(Sender: TObject);
     procedure FillToolChosen(Sender: TObject; const Kind: string);
@@ -597,6 +602,7 @@ begin
   FreeAndNil(FControl);
   FCommentScan.Free;
   FFillDraft.Free;
+  FreeAndNil(FInlineText);
   FreeAndNil(FViewer);
   FreeAndNil(FGrid);
   FreeAndNil(FThumbs);
@@ -1254,6 +1260,13 @@ begin
     FQuickTools.Parent := FReader;
     FQuickTools.OnChanged := @SaveToolbar;
     FReader.OnResize := @LayoutToolbar;
+    FInlineText := TInlineTextEditor.Create(Self);
+    FInlineText.Parent := FReader;
+    FInlineText.Align := alBottom;
+    FInlineText.OnCommit := @InlineTextCommit;
+    FInlineText.OnEnd := @InlineTextEnded;
+    FInlineText.Visible := False;
+    FInlineText.UseTheme(FTheme);
 
     FGrid := TPageGrid.Create(Self);
     FGrid.Parent := FReader;
@@ -1938,6 +1951,7 @@ begin
   SetTitleTheme(Self, FDark);
   FQuickTools.ApplyTheme(FTheme);
   FFillPanel.ApplyTheme(FTheme);
+  FInlineText.UseTheme(FTheme);
   TChromeFrame(FHomeCard).UseFrame(FTheme.Workspace, FTheme.Border);
   TChromeFrame(FStartCard).UseFrame(FTheme.Workspace, FTheme.Border);
   Invalidate;
@@ -2686,6 +2700,7 @@ begin
   ChangedDocument := FView <> NewView;
   if ChangedDocument then
   begin
+    if (FInlineText <> nil) and FInlineText.Visible then FInlineText.Cancel;
     RememberView;
     FQuickTools.CloseEditor(nil);
     if (FViewer.Mode = 'fill-sign') or (FViewer.Mode = 'print area') then FViewer.Mode := 'select';
@@ -3261,6 +3276,8 @@ end;
 
 procedure TMainWindow.PageChanged(Sender: TObject; Page: Integer);
 begin
+  if (FInlineText <> nil) and FInlineText.Visible and (Page <> FInlineText.Context.Page) then
+    FInlineText.Cancel;
   if FFindAt < 0 then FFindFollowing := False;
   if FChanging then Exit;
   if Sender = FThumbs then ViewerNavigate(Sender, Page)
@@ -3751,11 +3768,17 @@ end;
 function TMainWindow.SaveView(View: TDocumentView; SaveAs: Boolean): Boolean;
 var
   Target, Choice, Suggested, Method: string;
+  InlineCommitted: Boolean;
   LockAllowed, Flatten, Always: Boolean;
   Reply: TJSONData;
 begin
   Result := False;
   if View = nil then Exit;
+  if (FInlineText <> nil) and FInlineText.Visible and (View.Session = ActiveSession) then
+  begin
+    InlineCommitted := FInlineText.Commit;
+    if not InlineCommitted then Exit;
+  end;
   Target := View.Session.Path;
   Suggested := View.Session.Title;
   if View.Session.Path <> '' then Suggested := View.Session.Path;
@@ -4002,6 +4025,7 @@ var
   I: Integer;
 begin
   CanClose := False;
+  if (FInlineText <> nil) and FInlineText.Visible and not FInlineText.Commit then Exit;
   try
     for I := 0 to FViews.Count - 1 do
       if not ConfirmClose(ViewAt(I)) then Exit;
@@ -4988,6 +5012,11 @@ begin
     Key := 0;
     FQuickTools.CloseEditor(Self);
     Exit;
+  end;
+  if (FInlineText <> nil) and FInlineText.Visible then
+  begin
+    FInlineText.HandleKey(Key, Shift);
+    if Key = 0 then Exit;
   end;
   if FBar.Visible and (((Key = VK_F10) and (Shift = [])) or (Shift = [ssAlt])) then
     for I := 0 to High(FMenuButtons) do

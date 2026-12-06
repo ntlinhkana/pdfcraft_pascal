@@ -217,7 +217,7 @@ const
       Arguments:'doc:i page:i paragraph:b'; ReadOnly:True; Compact:False),
     (Name:'text_edit'; Title:'Replace existing text';
       Description:'Replace a text object or an aligned paragraph using its original font.';
-      Arguments:'doc:i page:i object:i! text:s! paragraph:b'; ReadOnly:False; Compact:False),
+      Arguments:'doc:i page:i object:i! text:s! paragraph:b generation:i'; ReadOnly:False; Compact:False),
     (Name:'text_replace'; Title:'Find and replace text';
       Description:'Replace the first or all matches in editable page text using its original font. Reports matches skipped. Undoable.';
       Arguments:'doc:i find:s! replace:s! pages:p case_sensitive:b whole_words:b all:b'; ReadOnly:False; Compact:False),
@@ -1936,7 +1936,7 @@ begin
     try
       for Item in PageTextObjects(Doc, P, Args.Get('paragraph', False)) do
         List.Add(TJSONObject.Create(['object', Item.Number, 'text', Item.Content,
-          'rect', JsonRect(Item.Bounds)]));
+          'rect', JsonRect(Item.Bounds), 'generation', S.Version]));
       Exit(List);
     except
       List.Free;
@@ -1945,8 +1945,12 @@ begin
   end;
   case Tool of
     'text_edit':
-      S.Change('Edit page text', ReplacePageText(Doc, P, IntArg(Args, 'object', 1, 1, MaxInt),
-        Args.Strings['text'], Args.Get('paragraph', False)));
+      begin
+        if IntArg(Args, 'generation', S.Version, 0, MaxInt) <> S.Version then
+          raise EPdf.Create('The PDF changed after this text was selected. Select the paragraph again.');
+        S.Change('Edit page text', ReplacePageText(Doc, P, IntArg(Args, 'object', 1, 1, MaxInt),
+          Args.Strings['text'], Args.Get('paragraph', False)));
+      end;
     'text_replace':
       begin
         Replacement := Default(TTextReplaceOptions);

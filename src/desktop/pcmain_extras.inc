@@ -174,17 +174,49 @@ begin
 end;
 
 procedure TMainWindow.ViewerEditText(Sender: TObject; Page, Number: Integer);
+begin
+  BeginInlineText(Page, Number);
+end;
+
+procedure TMainWindow.BeginInlineText(Page, Number: Integer);
 var
   Items: TTextObjects;
+  Context: TTextEditContext;
   I: Integer;
 begin
+  if ActiveSession = nil then Exit;
   Items := PageTextObjects(ActiveSession.Doc, Page, True);
   for I := High(Items) downto 0 do
     if Items[I].Number <= Number then
     begin
-      EditExistingText(Page, Items[I]);
+      Context.SessionId := ActiveSession.Id;
+      Context.Version := ActiveSession.Version;
+      Context.Page := Page;
+      Context.ObjectNumber := Items[I].Number;
+      FInlineTextSessionId := Context.SessionId;
+      FInlineText.StartEdit(Context, Items[I].Content);
+      FViewer.Mode := 'edit content';
+      FInlineText.BringToFront;
+      UpdateStatus('Editing page text. Ctrl+Enter applies; Escape cancels.');
       Exit;
     end;
+end;
+
+procedure TMainWindow.InlineTextCommit(Sender: TObject; const Context: TTextEditContext; const Value: string);
+begin
+  if (ActiveSession = nil) or (ActiveSession.Id <> Context.SessionId) then
+    raise EPdf.Create('The document changed while text was being edited');
+  Apply('text_edit', TJSONObject.Create(['doc', ActiveSession.Number, 'page', Context.Page,
+    'object', Context.ObjectNumber, 'text', Value, 'paragraph', True, 'generation', Context.Version]));
+  FViewer.Mode := 'select';
+  UpdateStatus('Page text updated. Undo is available.');
+end;
+
+procedure TMainWindow.InlineTextEnded(Sender: TObject);
+begin
+  FInlineTextSessionId := '';
+  if FViewer.Mode = 'edit content' then FViewer.Mode := 'select';
+  UpdateCommands;
 end;
 
 procedure TMainWindow.EditExistingText(Page: Integer; const Item: TTextObject);
@@ -201,7 +233,7 @@ begin
   begin
     try
       Apply('text_edit', TJSONObject.Create(['doc', View.Session.Number, 'page', Page,
-        'object', Item.Number, 'text', Value, 'paragraph', True]));
+        'object', Item.Number, 'text', Value, 'paragraph', True, 'generation', View.Session.Version]));
     except
       on E: EPdf do
       begin
@@ -682,7 +714,7 @@ begin
           StringReplace(Copy(Items[I].Content, 1, 240), #10, ' ', [rfReplaceAll]);
         if not ChooseValue(Self, 'Edit existing text', 'Text object', Choices[0], Choices, False, Value) then Exit;
         Index := RequireInt(Copy(Value, 1, Pos(' ', Value) - 1), 'Text object', 1, N) - 1;
-        EditExistingText(P, Items[Index]);
+        BeginInlineText(P, Items[Index].Number);
       end;
     daCrop, daAddImage, daAddLink:
       begin
