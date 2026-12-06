@@ -14,7 +14,7 @@ function ListTabOrder(Doc: TPdfDocument; const Pages: TIntArray): TJSONObject;
 
 implementation
 
-uses Classes, Math, pcqpdf, pcqpdfapi, pcgeometry, pccontent, pcforms, pcformappearance;
+uses Classes, Math, pcqpdf, pcqpdfapi, pcgeometry, pccontent, pcforms, pcformappearance, pcformcalc;
 
 type
   TFieldEntry = record
@@ -309,7 +309,7 @@ begin
         if Kind <> '/Tx' then raise EPdf.Create('Maximum length applies to text fields');
         Limit := Props.Int64s['max_length'];
         if (Limit < 0) or (Limit > 65536) then raise EPdf.Create('Maximum field length is 0 to 65,536');
-        if (Limit > 0) and (Length(UTF8Decode(Q.TextValue(Q.InheritedKey(Node, '/V')))) > Limit) then
+        if (Limit > 0) and (FormTextLength(Q.TextValue(Q.InheritedKey(Node, '/V'))) > Limit) then
           raise EPdf.Create('The current value is longer than the new maximum length');
         Q.Put(Node, '/MaxLen', Q.NewInt(Limit));
       end;

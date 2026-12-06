@@ -102,7 +102,7 @@ type
     FScrollSpeed: TScrollSpeed;
     FScrollAnimation: TScrollAnimation;
     FPageGaps, FPresentationFill: Boolean;
-    FWheelRemainderX, FWheelRemainderY: Integer;
+    FWheelRemainderX, FWheelRemainderY, FWheelPageDelta: Integer;
     FWheelAnimating: Boolean;
     FScrollStatistics: TScrollStatistics;
     FStamp, FTick: QWord;
@@ -134,6 +134,7 @@ type
     FOnArtwork: TViewArtworkEvent;
     FOnArtworkMenu: TViewArtworkMenuEvent;
     FOnEditText: TViewEditTextEvent;
+    FOnFillSelection: TNotifyEvent;
     FArtwork: TArtwork;
     FMarkId: string;
     FArtworkPage, FArtworkDrag: Integer;
@@ -157,6 +158,7 @@ type
     procedure SetOffset(X, Y: Integer; TrackPage: Boolean = True; FromWheel: Boolean = False);
     procedure SetPage(Value: Integer);
     procedure NavigatePage(Value: Integer);
+    function AtVerticalEdge(Direction: Integer): Boolean;
     function TurnAtVerticalEdge(Direction: Integer): Boolean;
     procedure ReadHorizontally(Direction, Distance: Integer; TurnImmediately: Boolean);
     procedure SetZoom(Value: Double);
@@ -210,6 +212,7 @@ type
     destructor Destroy; override;
     procedure Attach(Session: TPdfSession);
     function StepReadingPage(Direction: Integer): Boolean;
+    procedure RevealDestination(const Destination: TPdfDestination);
     procedure MatchOverlay(const Items: TTextMatches; Current: Integer);
     procedure FocusMatch(const Match: TTextMatch);
     procedure ClearSelection;
@@ -245,6 +248,7 @@ type
     property SelectionPage: Integer read FSelectionPage;
     property Mode: string read FMode write SetMode;
     property OnPage: TViewPageEvent read FOnPage write FOnPage;
+    property OnFillSelection: TNotifyEvent read FOnFillSelection write FOnFillSelection;
     property OnNavigate: TViewPageEvent read FOnNavigate write FOnNavigate;
     property OnActivate: TViewPointEvent read FOnActivate write FOnActivate;
     property OnMarkup: TViewDragEvent read FOnMarkup write FOnMarkup;
@@ -259,7 +263,7 @@ procedure DrawPixels(DC: HDC; const Pixels: TPixels; X, Y: Integer);
 
 implementation
 
-uses LCLIntf, Win32Int, pcgeometry, pcfillmarks;
+uses LCLIntf, Win32Int, pcgeometry, pcfillmarks, pcmupdfapi;
 
 const
   FlowLayouts = [vlContinuous, vlTwoUpContinuous, vlTwoUpContinuousCover];
@@ -1024,7 +1028,11 @@ var
   P: Integer;
   MovedX, MovedY: Boolean;
 begin
-  if not FromWheel then StopWheelScroll;
+  if not FromWheel then
+  begin
+    FWheelPageDelta := 0;
+    StopWheelScroll;
+  end;
   X := EnsureRange(X, 0, Max(0, FDocW - ClientWidth));
   Y := EnsureRange(Y, 0, Max(0, FDocH - ClientHeight));
   MovedX := FOffsetX <> X;
@@ -1054,6 +1062,7 @@ end;
 procedure TPageView.SetPage(Value: Integer);
 begin
   if Length(FBaseSize) = 0 then Exit;
+  FWheelPageDelta := 0;
   StopWheelScroll;
   Value := EnsureRange(Value, 1, Length(FBaseSize));
   if FLayout in FlowLayouts then
@@ -1077,6 +1086,67 @@ begin
   else Page := Value;
 end;
 
+procedure TPageView.RevealDestination(const Destination: TPdfDestination);
+var
+  Doc: TPdfDocument;
+  Size: TPageSize;
+  Placement: TPagePlacement;
+  X, Y, W, H, Ratio, UserX, UserY, KeptX, KeptY: Double;
+  Pixel: TPoint;
+  Offset: TPoint;
+begin
+  if (FSession = nil) or (Destination.Page < 1) or (Destination.Page > Length(FSize)) then Exit;
+  Doc := FSession.Doc;
+  KeptX := 0;
+  KeptY := 0;
+  if (Destination.Kind = 0) and (Destination.HasX or Destination.HasY or (Destination.Zoom > 0)) and
+    (FPage >= 1) and (FPage <= Length(FSize)) then
+  begin
+    Placement := FSize[FPage - 1];
+    if (Placement.Width > 0) and (Placement.Height > 0) then
+    begin
+      Doc.PixelToPage(FPage, Placement.Width, Placement.Height, FRotation,
+        FOffsetX + PageGap - Placement.Left, FOffsetY - Placement.Top, UserX, UserY);
+      MapPoint(Doc.DisplayMatrix(FPage), UserX, UserY, KeptX, KeptY);
+    end;
+  end;
+  NavigatePage(Destination.Page);
+  Size := Doc.PageSize(FPage);
+  X := Destination.X;
+  Y := Destination.Y;
+  case Destination.Kind of
+    PCM_VIEW_FIT: Zoom := -1;
+    PCM_VIEW_WIDTH: Zoom := 0;
+    PCM_VIEW_HEIGHT: Zoom := -2;
+    PCM_VIEW_RECT:
+      begin
+        W := Destination.Width;
+        H := Destination.Height;
+        if Odd(FRotation) then Ratio := Min(ClientWidth / H, ClientHeight / W)
+        else Ratio := Min(ClientWidth / W, ClientHeight / H);
+        Zoom := Ratio * 72 / FDisplayPPI;
+        X := X + W / 2;
+        Y := Y + H / 2;
+      end;
+    else
+      begin
+        if Destination.Zoom > 0 then Zoom := Destination.Zoom;
+        if not Destination.HasX then X := KeptX;
+        if not Destination.HasY then Y := KeptY;
+      end;
+  end;
+  if not Destination.HasX and not Destination.HasY and (Destination.Zoom <= 0) then Exit;
+  Placement := FSize[FPage - 1];
+  X := EnsureRange(X, 0, Size.Width);
+  Y := EnsureRange(Y, 0, Size.Height);
+  MapPoint(Invert(Doc.DisplayMatrix(FPage)), X, Y, UserX, UserY);
+  Pixel := Doc.PageToPixel(FPage, Placement.Width, Placement.Height, FRotation, UserX, UserY);
+  if Destination.Kind = PCM_VIEW_RECT then Offset := Types.Point(ClientWidth div 2, ClientHeight div 2)
+  else Offset := Types.Point(PageGap, 0);
+  SetOffset(EnsureRange(Placement.Left + Pixel.X - Offset.X, 0, Placement.RowScrollWidth),
+    Placement.Top + Pixel.Y - Offset.Y, False);
+end;
+
 function TPageView.StepReadingPage(Direction: Integer): Boolean;
 var
   First, Next: Integer;
@@ -1098,13 +1168,16 @@ begin
   Result := True;
 end;
 
+function TPageView.AtVerticalEdge(Direction: Integer): Boolean;
+begin
+  Result := not (FLayout in FlowLayouts) and
+    (((Direction > 0) and (FOffsetY >= FDocH - ClientHeight)) or
+     ((Direction < 0) and (FOffsetY <= 0)));
+end;
+
 function TPageView.TurnAtVerticalEdge(Direction: Integer): Boolean;
 begin
-  Result := False;
-  if (FLayout in FlowLayouts) or
-    ((Direction > 0) and (FOffsetY < FDocH - ClientHeight)) or
-    ((Direction < 0) and (FOffsetY > 0)) then Exit;
-  Result := StepReadingPage(Direction);
+  Result := AtVerticalEdge(Direction) and StepReadingPage(Direction);
   if Result and (Direction < 0) then SetOffset(FOffsetX, FDocH - ClientHeight, False);
 end;
 
@@ -1682,6 +1755,7 @@ begin
   AccessibleDescription := Format('Fill and Sign item on page %d selected. Drag to move it or use the corner handles to resize it.', [Index]);
   if CanFocus then SetFocus;
   Invalidate;
+  if Assigned(FOnFillSelection) then FOnFillSelection(Self);
 end;
 
 function TPageView.SelectedFillMark(out Index: Integer; out Id: string): Boolean;
@@ -2226,15 +2300,36 @@ begin
 end;
 
 function TPageView.DoMouseWheel(Shift: TShiftState; WheelDelta: Integer; MousePos: TPoint): Boolean;
+var
+  Pending, Direction: Integer;
 begin
   Result := FSession <> nil;
   if not Result then Exit;
+  if (Shift * [ssCtrl, ssShift]) <> [] then FWheelPageDelta := 0;
   if ssCtrl in Shift then
     Zoom := FFit * Power(1.15, WheelDelta / 120)
   else if ssShift in Shift then
     AnimateWheel(WheelPixels(-WheelDelta, True), 0)
-  else if not TurnAtVerticalEdge(-Sign(WheelDelta)) then
-    AnimateWheel(0, WheelPixels(-WheelDelta, False));
+  else if WheelDelta <> 0 then
+  begin
+    Pending := WheelDelta;
+    if AtVerticalEdge(-Sign(WheelDelta)) then
+    begin
+      // High-resolution wheels may report a single detent in several messages.
+      // Accumulate the reported delta before turning a whole page or spread.
+      Inc(Pending, FWheelPageDelta);
+      Direction := -Sign(Pending);
+      while (Abs(Pending) >= WHEEL_DELTA) and TurnAtVerticalEdge(Direction) do
+        Inc(Pending, Direction * WHEEL_DELTA);
+      if (Pending = 0) or AtVerticalEdge(Direction) then
+      begin
+        FWheelPageDelta := Pending mod WHEEL_DELTA;
+        Exit;
+      end;
+    end;
+    FWheelPageDelta := 0;
+    AnimateWheel(0, WheelPixels(-Pending, False));
+  end;
 end;
 
 function TPageView.DoMouseWheelHorz(Shift: TShiftState; WheelDelta: Integer; MousePos: TPoint): Boolean;

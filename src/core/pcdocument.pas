@@ -23,9 +23,16 @@ type
     Width, Height: Double;
   end;
 
+  TPdfDestination = record
+    Page, Kind: Integer;
+    HasX, HasY: Boolean;
+    X, Y, Width, Height, Zoom: Double;
+  end;
+
   TBookmark = record
     Title: string;
     Page, Parent: Integer;
+    Destination: TPdfDestination;
   end;
   TBookmarks = array of TBookmark;
 
@@ -131,8 +138,7 @@ type
     function Attachment(Index: Integer): TBytes;
     function FormFields(Index: Integer): TFormFields;
     function HasFillCandidate(Index: Integer; X, Y: Double): Boolean;
-    function LinkPage(Index: Integer; X, Y: Double): Integer;
-    function LinkUrl(Index: Integer; X, Y: Double): string;
+    function LinkDestination(Index: Integer; X, Y: Double; out Url: string): TPdfDestination;
     function TextObjects(Index: Integer): TTextObjects;
     function StyledText(Index: Integer): TStyledTextRuns;
     function EditTextObject(Index, Number: Integer; const Value: string): TBytes;

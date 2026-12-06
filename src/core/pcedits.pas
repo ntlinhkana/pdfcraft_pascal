@@ -60,13 +60,14 @@ function ReadDocumentComments(const Bytes: TBytes; const Password: string;
   Cancelled: TThreadMethod = nil; IncludeHistory: Boolean = False): TPdfComments;
 function SetFormPdf(Doc: TPdfDocument; const Field, Value: string; ResetAll: Boolean): TBytes;
 function SetFormValuesPdf(Doc: TPdfDocument; Values: TJSONObject; ResetAll: Boolean): TBytes;
+function ResetFormFieldsPdf(Doc: TPdfDocument; Fields: TJSONArray): TBytes;
 function InspectPdf(Doc: TPdfDocument; IncludeFonts: Boolean = False): TJSONObject;
 function SaveObjects(Doc: TPdfDocument; Q: TQPdf; const Changed: TQObjects): TBytes;
 function WinAnsiHex(const S: string): RawByteString;
 
 implementation
 
-uses Windows, Math, DateUtils, pcpages, pcformappearance;
+uses Windows, Math, DateUtils, pcpages, pcpagelabels, pcformappearance, pcformcalc;
 
 function SaveObjects(Doc: TPdfDocument; Q: TQPdf; const Changed: TQObjects): TBytes;
 begin
@@ -200,35 +201,12 @@ begin
 end;
 
 function SetPageLabelPdf(Doc: TPdfDocument; Page: Integer; const LabelText: string): TBytes;
-var
-  Q: TQPdf;
-  Labels, Nums, Item, Root: TQObj;
-  I: Integer;
-  S: string;
 begin
   Doc.Require(pcAssemble);
   if (Page < 1) or (Page > Doc.PageCount) then raise EPdf.Create('Page number is out of range');
   if (LabelText = '') or (Length(LabelText) > 1024) then raise EPdf.Create('A page label is required');
   if LabelText = Doc.PageLabel(Page) then Exit(Doc.Bytes);
-  Q := Doc.OpenObjects;
-  try
-    Root := Q.Root;
-    Labels := Q.NewDict;
-    Nums := Q.NewArray;
-    for I := 1 to Doc.PageCount do
-    begin
-      if I = Page then S := LabelText else S := Doc.PageLabel(I);
-      Item := Q.NewDict;
-      Q.Put(Item, '/P', Q.NewText(S));
-      Q.Add(Nums, Q.NewInt(I - 1));
-      Q.Add(Nums, Item);
-    end;
-    Q.Put(Labels, '/Nums', Nums);
-    Q.Put(Root, '/PageLabels', Labels);
-    Result := SaveObjects(Doc, Q, TQObjects.Create(Root));
-  finally
-    Q.Free;
-  end;
+  Result := NumberPagesPdf(Doc, Page, Page, 'none', LabelText, 1);
 end;
 
 function ProtectPdf(Doc: TPdfDocument; const UserPass, OwnerPass: UTF8String;
@@ -1161,15 +1139,17 @@ begin
   end;
 end;
 
-function SetFormValuesPdf(Doc: TPdfDocument; Values: TJSONObject; ResetAll: Boolean): TBytes;
+function WriteFormValues(Doc: TPdfDocument; Values: TJSONObject; ResetAll: Boolean; ResetNames: TJSONArray): TBytes;
 var
   Q: TQPdf;
+  Calculations: TFormCalculations;
   Form, Fields: TQObj;
   Requested: TStringList;
   Seen: array of Boolean;
-  Budget, I: Integer;
+  Budget, ValueBytesLeft, I: Integer;
   PixelBudget: Int64;
   Changed: Boolean;
+  ResetName: string;
 
   function ChoiceValue(Field: TQObj; Input: TJSONData; DefaultValue: TQObj;
     Flags: Int64): TQObj;
@@ -1387,9 +1367,22 @@ var
     Result := Q.NewName('/' + State);
   end;
 
+  function ReadDefault(var Value: TQObj): Boolean;
+  var
+    Raw: RawByteString;
+  begin
+    if not Q.IsStream(Value) then Exit(True);
+    // A stream that could not be decoded is an unknown default. Retaining the
+    // old field value is preferable to clearing it as though the default were empty.
+    try Raw := Q.DecodedStream(Value, ValueBytesLeft); except on E: EPdf do Exit(False); end;
+    Dec(ValueBytesLeft, Length(Raw));
+    Value := qpdf_oh_new_binary_string(Q.Handle, PAnsiChar(Raw), Length(Raw));
+    Result := True;
+  end;
+
   procedure Visit(Item: TQObj; const Prefix: string; Depth: Integer);
   var
-    Kids, Widget, FieldValue, DefaultValue: TQObj;
+    Kids, FieldValue, DefaultValue: TQObj;
     Name, Kind, InputText: string;
     Input: TJSONData;
     Flags, MaxLen: Int64;
@@ -1410,15 +1403,15 @@ var
         Inc(ChildFields);
       end;
     if ChildFields > 0 then Exit;
+    Calculations.RegisterField(Q, Item, Kids, Name);
     Input := nil;
-    if not ResetAll then
+    if not ResetAll or Assigned(ResetNames) then
     begin
       Request := Requested.IndexOf(Name);
       if Request < 0 then Exit;
-      Request := PtrInt(Requested.Objects[Request]) - 1;
-      if Seen[Request] then raise EPdf.Create('The field name is ambiguous: ' + Name);
+      if Seen[Request] and not ResetAll then raise EPdf.Create('The field name is ambiguous: ' + Name);
       Seen[Request] := True;
-      Input := Values.Items[Request];
+      if not ResetAll then Input := Values.Items[PtrInt(Requested.Objects[Request]) - 1];
     end;
     Kind := Q.NameValue(Q.InheritedKey(Item, '/FT'));
     Flags := Q.IntegerValue(Q.InheritedKey(Item, '/Ff'));
@@ -1429,33 +1422,33 @@ var
       Exit;
     end;
     DefaultValue := Q.InheritedKey(Item, '/DV');
+    if ResetAll and not ReadDefault(DefaultValue) then Exit;
     if Kind = '/Tx' then
     begin
       if ResetAll then InputText := Q.TextValue(DefaultValue)
       else if Input.JSONType = jtString then InputText := Input.AsString
       else if Input.JSONType = jtNull then InputText := ''
       else raise EPdf.Create('Enter text for ' + Name);
-      if InputText = Q.TextValue(Q.InheritedKey(Item, '/V')) then Exit;
       if Length(InputText) > 65536 then raise EPdf.Create('The form value exceeds its size limit');
       MaxLen := Q.IntegerValue(Q.InheritedKey(Item, '/MaxLen'));
-      if (MaxLen > 0) and (Length(UTF8Decode(InputText)) > MaxLen) then
+      if (MaxLen > 0) and (FormTextLength(InputText) > MaxLen) then
         raise EPdf.Create('The text exceeds the field length limit');
+      ValidateTextField(Q, Item, Kids, Name, InputText);
+      FieldValue := Q.InheritedKey(Item, '/V');
+      if not Q.IsStream(FieldValue) and (InputText = Q.TextValue(FieldValue)) and
+        (ResetAll or not Q.Has(Item, '/RV')) then Exit;
+      if Q.Has(Item, '/RV') then Q.Remove(Item, '/RV');
       FieldValue := Q.NewText(InputText);
     end
     else if Kind = '/Ch' then FieldValue := ChoiceValue(Item, Input, DefaultValue, Flags)
     else if Kind = '/Btn' then FieldValue := ButtonValue(Item, Kids, DefaultValue, Input, Flags)
     else if ResetAll then Exit
     else raise EPdf.Create('This form field type cannot be edited');
-    Q.Put(Item, '/V', FieldValue);
+    if (Kind = '/Tx') and (InputText = '') and Q.IsNull(Q.InheritedKey(Q.Key(Item, '/Parent'), '/V')) then
+      Q.Remove(Item, '/V')
+    else Q.Put(Item, '/V', FieldValue);
     if (Kind = '/Tx') or (Kind = '/Ch') then
-    begin
-      for K := 0 to Max(1, Q.Count(Kids)) - 1 do
-      begin
-        if Q.Count(Kids) = 0 then Widget := Item else Widget := Q.Item(Kids, K);
-        UpdateFieldAppearance(Q, Form, Item, Widget, PixelBudget);
-      end;
-      if string(qpdf_get_pdf_version(Q.Handle)) < '1.4' then Q.Put(Q.Root, '/Version', Q.NewName('/1.4'));
-    end;
+      UpdateFilledAppearances(Q, Form, Item, PixelBudget);
     Changed := True;
   end;
 
@@ -1463,14 +1456,15 @@ begin
   Doc.Require(pcForm);
   if not ResetAll and ((Values = nil) or (Values.Count = 0)) then Exit(Doc.Bytes);
   Requested := TStringList.Create;
+  Calculations := nil;
   Q := nil;
   try
+    Calculations := TFormCalculations.Create;
     Requested.CaseSensitive := True;
     Requested.Sorted := True;
     if not ResetAll then
     begin
       if Values.Count > 1000 then raise EPdf.Create('Set at most 1000 fields in one operation');
-      SetLength(Seen, Values.Count);
       for I := 0 to Values.Count - 1 do
       begin
         if (Values.Names[I] = '') or (Length(Values.Names[I]) > 65536) then
@@ -1478,22 +1472,45 @@ begin
         if Requested.IndexOf(Values.Names[I]) >= 0 then raise EPdf.Create('A form field is specified twice');
         Requested.AddObject(Values.Names[I], TObject(PtrInt(I + 1)));
       end;
-    end;
+    end
+    else if Assigned(ResetNames) then
+      for I := 0 to ResetNames.Count - 1 do
+      begin
+        if ResetNames.Items[I].JSONType <> jtString then raise EPdf.Create('Field names must be text');
+        ResetName := ResetNames.Strings[I];
+        if Requested.IndexOf(ResetName) < 0 then Requested.Add(ResetName);
+      end;
+    SetLength(Seen, Requested.Count);
     Q := Doc.OpenObjects;
     Form := Q.Key(Q.Root, '/AcroForm');
     if Q.Has(Form, '/XFA') then raise EPdf.Create('XFA form editing requires a dynamic form engine');
     Fields := Q.Key(Form, '/Fields');
+    if ResetAll and (Q.Count(Fields) = 0) then raise EPdf.Create('This document has no form fields');
     Budget := 50000;
+    ValueBytesLeft := 64 * 1024 * 1024;
     PixelBudget := 32000000;
     Changed := False;
     for I := 0 to Q.Count(Fields) - 1 do Visit(Q.Item(Fields, I), '', 0);
     for I := 0 to High(Seen) do
-      if not Seen[I] then raise EPdf.Create('No form field has the name ' + Values.Names[I]);
-    if Changed then Result := Q.Edited else Result := Doc.Bytes;
+      if not Seen[I] then raise EPdf.Create('No form field has the name ' + Requested[I]);
+    if Changed or ResetAll then Calculations.Apply(Q, Form, PixelBudget, Changed);
+    if Changed then Result := Q.Edited
+    else Result := Doc.Bytes;
   finally
+    Calculations.Free;
     Q.Free;
     Requested.Free;
   end;
+end;
+
+function ResetFormFieldsPdf(Doc: TPdfDocument; Fields: TJSONArray): TBytes;
+begin
+  Result := WriteFormValues(Doc, nil, True, Fields);
+end;
+
+function SetFormValuesPdf(Doc: TPdfDocument; Values: TJSONObject; ResetAll: Boolean): TBytes;
+begin
+  Result := WriteFormValues(Doc, Values, ResetAll, nil);
 end;
 
 function SetFormPdf(Doc: TPdfDocument; const Field, Value: string; ResetAll: Boolean): TBytes;

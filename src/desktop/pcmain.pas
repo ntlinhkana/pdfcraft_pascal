@@ -7,7 +7,7 @@ interface
 uses Classes, SysUtils, Types, Controls, Graphics, Forms, StdCtrls, ExtCtrls,
   ComCtrls, Dialogs, Menus, ActnList, LCLType, LMessages, fpjson, pcbase, pcdocument, pcsession,
   pccommands, pccontrol, pcview, pcgrid, pcdialogs, pcsettings, pcedits, pcchrome, pcbookmarktree, pcreviewpanel, pcfind,
-  pctoolbaredit;
+  pctoolbaredit, pcworkbenchstate, pcfillpanel;
 
 type
   TDesktopAction = (daOpen, daNew, daSave, daSaveAs, daClose, daReopen, daReveal,
@@ -32,7 +32,7 @@ type
     daCommentAuthor, daFillInitials, daFillText, daFillDate, daFillCheck, daFillCross,
     daFillDot, daFillLine, daFillLock, daFillPreferences, daFillMove, daPrintArea, daPreviousView,
     daNextView, daEnhanceScan, daScrollSpeed, daA11yAlt, daFindReplace, daShortcuts, daSecurityInfo, daEditToolbar,
-    daPreferences, daFreehandHighlight, daPresentation);
+    daPreferences, daFreehandHighlight, daPresentation, daEnhanceCamera, daNumberPages);
   TChromeButtonArray = array of TChromeButton;
   TToolMode = (tmAll, tmRead, tmEdit, tmConvert, tmSign);
   TDesktopScreenMode = (smWindowed, smFullMenu, smPresentation);
@@ -75,6 +75,10 @@ type
     FQuitRequested: Boolean;
     FSettings: TDesktopSettings;
     FFillDraft: TJSONObject;
+    FFillPanel: TFillSignPanel;
+    FFillSessionId: string;
+    FFillVersion, FFillPage: Integer;
+    FFillSelection: string;
     FViews: TList;
     FView: TDocumentView;
     FActions: array[TDesktopAction] of TAction;
@@ -187,6 +191,10 @@ type
     procedure ChooseInspector(Sender: TObject);
     procedure ShowInspector(Section: TInspectorSection; Toggle: Boolean = False);
     procedure PopulateTools;
+    procedure RefreshFillPanel;
+    procedure ViewerFillSelection(Sender: TObject);
+    procedure FillToolChosen(Sender: TObject; const Kind: string);
+    procedure FillItemCommand(Sender: TObject; const Operation: string; Values: TJSONObject);
     procedure PaintTool(Control: TWinControl; Index: Integer; Bounds: TRect; State: TOwnerDrawState);
     procedure PaintRecent(Control: TWinControl; Index: Integer; Bounds: TRect; State: TOwnerDrawState);
     procedure ToolMouseUp(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
@@ -286,6 +294,7 @@ type
     procedure SaveAttachment(OpenAfter: Boolean);
     procedure RecognizeScan(Folder: Boolean);
     procedure EnhanceScan;
+    procedure EnhanceCamera;
     procedure EditContent(CommandAction: TDesktopAction);
     procedure EditStructure(CommandAction: TDesktopAction);
     procedure PrintActive(Page: Integer; const Area: TPdfRect);
@@ -305,6 +314,7 @@ type
     function ViewAt(Index: Integer): TDocumentView;
     function AllowAction(CommandAction: TDesktopAction): Boolean;
     procedure PollControl(Sender: TObject);
+    procedure ControlReady(var Message: TLMessage); message ControlReadyMessage;
     procedure QueuedAction(Value: PtrInt);
     procedure QueuedChromeClick(Value: PtrInt);
     function ControlRequest(const Method: string; Params: TJSONObject): TJSONData;
@@ -336,7 +346,8 @@ implementation
 uses Windows, Math, StrUtils, LCLProc, Registry, Clipbrd, ShellApi, LCLIntf, Win32Int, Base64, pcpages, pcocr, pcocrview,
   pcwindowframe, pcprinting, pcextradialogs, pcforms, pcicons, pcgeometry, pcredactview, pcinitialview, pcprintview, pcsource,
   pcpreferences,
-  pcfillmarks, pcfilldialog, pcscanclean, pcscancleanview, pcmpedittext;
+  pcfillmarks, pcfilldialog, pcscanclean, pcscancleanview, pcmpedittext, pccameraview, pcnumberpages,
+  pcocroptions;
 
 type
   TArtworkMenuAction = (amMove, amRotate, amRotateAngle, amFlipHorizontal, amFlipVertical,
@@ -375,7 +386,7 @@ const
     'Place line', 'Lock Fill & Sign items', 'Fill & Sign settings…', 'Move or resize placed item…', 'Print selected area',
     'Previous view', 'Next view', 'Enhance scanned file…', 'Scroll speed…', 'Add alternate text…', 'Find and replace',
     'Keyboard shortcuts…', 'Security settings', 'Edit toolbar', 'Preferences', 'Freehand-Highlight',
-    'Full screen mode');
+    'Full screen mode', 'Enhance camera image…', 'Number pages…');
 
   HomeTools: array[0..18] of TDesktopAction = (
     daExportText, daTypedSignature, daEditContent, daNew, daCombine, daOrganize,
@@ -389,9 +400,9 @@ const
     daEditContent, daChooseArtwork, daEditText, daFindReplace, daAddText, daAddImage, daAddLink, daDecorate, daOrganize, daCrop,
     daRotatePages, daDeletePages, daInsertBlank, daInsertPdf, daNote, daHighlight,
     daUnderline, daStrikeout, daLine, daSquare, daCircle, daInk, daTextBox, daLayer, daSanitize);
-  ConvertTools: array[0..12] of TDesktopAction = (
+  ConvertTools: array[0..13] of TDesktopAction = (
     daNew, daFromImage, daFromText, daFromClipboard, daCombine, daExtract,
-    daSplit, daOcr, daOcrFolder, daEnhanceScan, daExportPng, daExportText, daReduce);
+    daSplit, daOcr, daOcrFolder, daEnhanceScan, daEnhanceCamera, daExportPng, daExportText, daReduce);
   SignTools: array[0..16] of TDesktopAction = (
     daTypedSignature, daFillInitials, daFillText, daFillDate, daFillCheck, daFillCross, daFillDot, daFillLine,
     daFillMove, daFillLock, daFillPreferences, daSignCertificate, daVerifySignatures, daEditForm,
@@ -440,7 +451,7 @@ const
     'sign.fill.cross', 'sign.fill.dot', 'sign.fill.line', 'sign.fill.lock', 'sign.fill.preferences', 'sign.fill.move',
     'doc.print-area', 'view.previous_view', 'view.next_view', 'ocr.enhance', 'view.scroll_speed', 'a11y.alt_text',
     'edit.replace', 'help.shortcuts', 'doc.security-settings', 'ui.edit-toolbar', 'ui.preferences',
-    'comment.freehand_highlight', 'view.full_screen');
+    'comment.freehand_highlight', 'view.full_screen', 'ocr.enhance_camera', 'page.number');
   LayoutNames: array[TViewLayout] of string = ('continuous', 'single', 'two-up', 'two-up-continuous',
     'two-up-cover', 'two-up-continuous-cover');
   ScrollSpeedNames: array[TScrollSpeed] of string = ('Slow', 'Normal', 'Fast');
@@ -583,7 +594,7 @@ begin
   if FUpdateTimer <> nil then FUpdateTimer.Enabled := False;
   if FControlTimer <> nil then FControlTimer.Enabled := False;
   FreeAndNil(FFindWorker);
-  FControl.Free;
+  FreeAndNil(FControl);
   FCommentScan.Free;
   FFillDraft.Free;
   FreeAndNil(FViewer);
@@ -612,6 +623,7 @@ begin
   inherited CreateWnd;
   if not SystemTitleBar then IntegrateCaption(Self);
   if FFindWorker <> nil then FFindWorker.NotifyWindow(Handle);
+  if FControl <> nil then FControl.NotifyWindow(Handle);
 end;
 
 function TMainWindow.SystemTitleBar: Boolean;
@@ -636,6 +648,7 @@ end;
 procedure TMainWindow.DestroyWnd;
 begin
   if FFindWorker <> nil then FFindWorker.NotifyWindow(0);
+  if FControl <> nil then FControl.NotifyWindow(0);
   inherited DestroyWnd;
 end;
 
@@ -724,7 +737,7 @@ begin
   Sub := MakeMenuItem(FMenu, EditGroup, '&Pages');
   Put(Sub, [daOrganize, daRotatePages, daDeletePages, daMoveEarlier, daMoveLater,
     daDuplicatePages, daReversePages, daReplacePages, daInsertBlank, daInsertPdf,
-    daCombine, daExtract, daSplit, daPageLabel, daCrop,
+    daCombine, daExtract, daSplit, daNumberPages, daPageLabel, daCrop,
     daAddBookmark, daEditBookmark, daDeleteBookmark]);
   Sub := MakeMenuItem(FMenu, EditGroup, '&Review');
   Put(Sub, [daSelect, daHand, daNote, daHighlight, daFreehandHighlight, daUnderline, daStrikeout, daSquare,
@@ -738,7 +751,7 @@ begin
     daAttachment, daOpenAttachment, daAddAttachment, daDeleteAttachment,
     daLanguage, daA11y, daA11yAlt, daSanitize, daReduce, daCompare, daExportPng, daExportText]);
   Sub := MakeMenuItem(FMenu, FileGroup, '&Scan');
-  Put(Sub, [daOcr, daOcrFolder, daEnhanceScan]);
+  Put(Sub, [daOcr, daOcrFolder, daEnhanceScan, daEnhanceCamera]);
   Group := NewGroup('&Window');
   Put(Group, [daReopen, daClose, daCloseAll, daReveal, daTools, daInspector, daFull]);
   Group := NewGroup('&Help');
@@ -764,7 +777,7 @@ begin
     daCommentImport, daCommentExport, daCommentExportSelected, daCommentAuthor] do
     MakeMenuItem(FReviewMenu, FReviewMenu.Items, '').Action := FActions[A];
   for A in [daRotatePages, daDeletePages, daDuplicatePages, daReversePages, daReplacePages,
-    daExtract, daInsertBlank, daInsertPdf, daCrop] do
+    daExtract, daInsertBlank, daInsertPdf, daNumberPages, daCrop] do
     MakeMenuItem(FPageMenu, FPageMenu.Items, '').Action := FActions[A];
 end;
 
@@ -990,6 +1003,14 @@ begin
     FToolList.OnDrawItem := @PaintTool;
     FToolList.OnMouseUp := @ToolMouseUp;
     FToolList.OnKeyDown := @PageKey;
+    FFillPanel := TFillSignPanel.Create(Self);
+    FFillPanel.Parent := FTools;
+    FFillPanel.Align := alClient;
+    FFillPanel.Visible := False;
+    FFillPanel.OnTool := @FillToolChosen;
+    FFillPanel.OnItem := @FillItemCommand;
+    FFillPanel.LoadDefaults(FSettings.Data);
+    FFillVersion := -1;
     PopulateTools;
 
     FToolsSplit := TSplitter.Create(Self);
@@ -1223,6 +1244,7 @@ begin
     FViewer.OnActivate := @ViewerActivate;
     FViewer.OnMarkup := @ViewerMarkup;
     FViewer.OnArtwork := @ViewerArtwork;
+    FViewer.OnFillSelection := @ViewerFillSelection;
     FViewer.OnArtworkMenu := @ViewerArtworkMenu;
     FViewer.OnEditText := @ViewerEditText;
     FArtworkMenu := TPopupMenu.Create(Self);
@@ -1387,20 +1409,18 @@ end;
 
 procedure TMainWindow.FitSidePanels(Sender: TObject);
 var
-  Available, ToolsWidth, InspectorWidth, Excess, Reduced: Integer;
+  Available, ToolsWidth, InspectorWidth: Integer;
 begin
   if (FPreferredTools <= 0) or (FPreferredInspector <= 0) then Exit;
   ToolsWidth := FPreferredTools;
   InspectorWidth := FPreferredInspector;
-  // Keep a readable column when the window narrows. The user's preferred
-  // widths stay available when the window grows or the other panel closes.
-  if FTools.Visible and FInspector.Visible then
+  // Keep a readable document column whenever either rail is open. The pure
+  // sizing rule also clamps a panel restored from an oversized old profile.
+  if FTools.Visible or FInspector.Visible then
   begin
-    Available := ScaleFormTo96(FBody.ClientWidth - FInspectorRail.Width) - 360;
-    Excess := Max(0, ToolsWidth + InspectorWidth - Available);
-    Reduced := Min(Excess, Max(0, ToolsWidth - 182));
-    Dec(ToolsWidth, Reduced);
-    InspectorWidth := Max(Min(InspectorWidth, 200), InspectorWidth - (Excess - Reduced));
+    Available := ScaleFormTo96(FBody.ClientWidth - FInspectorRail.Width);
+    FitWorkbenchPanels(Available, ToolsWidth, InspectorWidth, 182, 200, 360,
+      FTools.Visible, FInspector.Visible, ToolsWidth, InspectorWidth);
   end;
   FTools.Width := Scale96ToForm(ToolsWidth);
   FInspector.Width := Scale96ToForm(InspectorWidth);
@@ -1666,6 +1686,8 @@ begin
     FInspectorShown := FSettings.Data.Get('inspector_open', True);
     if (Changes.Find('tools_side') <> nil) or (Changes.Find('rail_side') <> nil) then ApplyPanelDocking;
     ApplyDocumentPreferences(Changes);
+    if (Changes.Find('fill_date_format') <> nil) or (Changes.Find('fill_date_language') <> nil) then
+      FFillPanel.ReloadDateSettings(FSettings.Data);
     ApplyThemePreference;
     if (Changes.Find('system_title_bar') <> nil) and HandleAllocated then RecreateWnd(Self);
     SetTheme;
@@ -1915,6 +1937,7 @@ begin
   SetNativeTheme(FViewer, FDark);
   SetTitleTheme(Self, FDark);
   FQuickTools.ApplyTheme(FTheme);
+  FFillPanel.ApplyTheme(FTheme);
   TChromeFrame(FHomeCard).UseFrame(FTheme.Workspace, FTheme.Border);
   TChromeFrame(FStartCard).UseFrame(FTheme.Workspace, FTheme.Border);
   Invalidate;
@@ -2049,7 +2072,12 @@ begin
   FToolsShown := True;
   PopulateTools;
   ChangeVisibility;
-  if FToolList.CanFocus then FToolList.SetFocus;
+  if FFillPanel.Visible then
+  begin
+    RefreshFillPanel;
+    FFillPanel.FocusText;
+  end
+  else if FToolList.CanFocus then FToolList.SetFocus;
 end;
 
 procedure TMainWindow.ResizeHomeTools(Sender: TObject);
@@ -2165,7 +2193,7 @@ begin
     daFromImage, daCombine, daSplit, daExtract: Result := IconPages;
     daOrganize, daCrop: Result := IconGrid;
     daNote, daTextBox: Result := IconComment;
-    daOcr, daOcrFolder, daEnhanceScan: Result := IconScan;
+    daOcr, daOcrFolder, daEnhanceScan, daEnhanceCamera: Result := IconScan;
     daProtect, daUnlock, daSanitize: Result := IconLock;
     daRedactArea, daRedactSearch, daRedactClear, daRedactExport: Result := IconStamp;
     daReduce: Result := IconCompress;
@@ -2198,7 +2226,7 @@ begin
       if Dark then Result := RGBToColor(245, 118, 182) else Result := RGBToColor(203, 32, 128);
     daNew, daReduce, daFromImage:
       if Dark then Result := RGBToColor(250, 119, 119) else Result := RGBToColor(218, 48, 54);
-    daOrganize, daOcr, daOcrFolder, daEnhanceScan:
+    daOrganize, daOcr, daOcrFolder, daEnhanceScan, daEnhanceCamera:
       if Dark then Result := RGBToColor(87, 202, 127) else Result := RGBToColor(26, 137, 78);
     daNote, daHighlight, daFreehandHighlight, daTextBox:
       if Dark then Result := RGBToColor(255, 175, 78) else Result := RGBToColor(183, 100, 16);
@@ -2252,6 +2280,8 @@ begin
     FToolsTitle.Caption := ToolLabel(TDesktopAction(FToolGroup), tmAll);
   end
   else FToolsTitle.Left := 16;
+  FFillPanel.Visible := FToolGroup = Ord(daTypedSignature);
+  FToolList.Visible := not FFillPanel.Visible;
   FToolList.Items.BeginUpdate;
   try
     FToolList.Clear;
@@ -2266,10 +2296,10 @@ begin
         daCombine: Add([daCombine, daInsertPdf]);
         daOrganize: Add([daOrganize, daRotatePages, daDeletePages, daMoveEarlier, daMoveLater,
           daDuplicatePages, daReversePages, daReplacePages, daInsertBlank, daInsertPdf,
-          daExtract, daSplit, daPageLabel, daCrop]);
+          daExtract, daSplit, daNumberPages, daPageLabel, daCrop]);
         daNote: Add([daNote, daHighlight, daUnderline, daStrikeout, daTextBox, daInk, daLine,
           daSquare, daCircle, daReply, daEditComment, daDeleteComment, daFlatten]);
-        daOcr: Add([daOcr, daOcrFolder, daEnhanceScan]);
+        daOcr: Add([daOcr, daOcrFolder, daEnhanceScan, daEnhanceCamera]);
         daProtect: Add([daProtect, daUnlock, daUnprotect, daSanitize]);
         daRedactArea: Add([daRedactArea, daRedactSearch, daRedactClear, daRedactExport]);
         daReduce: Add([daReduce, daSanitize]);
@@ -2761,9 +2791,10 @@ begin
     daReveal, daRenameTab, daReloadFile: Result := S.Path <> '';
     daRevisions: Result := Length(S.SavedBytes) > 0;
     daCopy, daExportPng, daExportText, daAttachment, daOpenAttachment: Result := pcCopy in S.Doc.Access.Allowed;
-    daRotatePages, daMoveEarlier, daMoveLater, daInsertBlank, daInsertPdf, daPageLabel, daDeletePages,
+    daRotatePages, daMoveEarlier, daMoveLater, daInsertBlank, daInsertPdf, daPageLabel, daNumberPages, daDeletePages,
     daCrop, daAddBookmark, daEditBookmark, daDeleteBookmark, daDuplicatePages, daReplacePages:
       Result := pcAssemble in S.Doc.Access.Allowed;
+    daEnhanceCamera: Result := [pcModify, pcAssemble] <= S.Doc.Access.Allowed;
     daReversePages: Result := (pcAssemble in S.Doc.Access.Allowed) and (S.Doc.PageCount > 1);
     daExtract, daSplit: Result := [pcAssemble, pcCopy] <= S.Doc.Access.Allowed;
     daNote, daHighlight, daFreehandHighlight, daUnderline, daStrikeout, daSquare, daCircle, daLine, daInk, daTextBox,
@@ -2828,15 +2859,31 @@ begin
     'select': FQuickTools.SelectTool(Ord(daSelect));
     'hand': FQuickTools.SelectTool(Ord(daHand));
     'note': FQuickTools.SelectTool(Ord(daNote));
+    'highlight': FQuickTools.SelectTool(Ord(daHighlight));
+    'underline': FQuickTools.SelectTool(Ord(daUnderline));
+    'strikeout': FQuickTools.SelectTool(Ord(daStrikeout));
     'ink': FQuickTools.SelectTool(Ord(daInk));
     'freehand_highlight': FQuickTools.SelectTool(Ord(daFreehandHighlight));
     'edit content': FQuickTools.SelectTool(Ord(daEditContent));
+    'fill-sign':
+      if FFillDraft <> nil then
+        case FFillDraft.Get('type', '') of
+          'text': FQuickTools.SelectTool(Ord(daFillText));
+          'date': FQuickTools.SelectTool(Ord(daFillDate));
+          'check': FQuickTools.SelectTool(Ord(daFillCheck));
+          'cross': FQuickTools.SelectTool(Ord(daFillCross));
+          'dot': FQuickTools.SelectTool(Ord(daFillDot));
+          'line': FQuickTools.SelectTool(Ord(daFillLine));
+          'initials': FQuickTools.SelectTool(Ord(daFillInitials));
+          else FQuickTools.SelectTool(Ord(daTypedSignature));
+        end;
     else FQuickTools.SelectTool(-1);
   end;
   for Section := Low(TInspectorSection) to High(TInspectorSection) do
     FInspectorButtons[Section].Selected := FInspectorShown and
       (FInspectorTitle.Caption = SectionLabels[Section]);
   FToolList.Invalidate;
+  RefreshFillPanel;
 end;
 
 procedure TMainWindow.UpdateStatus(const Detail: string);
@@ -3221,6 +3268,7 @@ begin
   if FView <> nil then FView.Page := Page;
   FNeedsInspector := True;
   if FOrganizing and (Sender <> FGrid) then FGrid.ShowPage(Page);
+  RefreshFillPanel;
   UpdateStatus;
 end;
 
@@ -3566,7 +3614,11 @@ begin
   if FBookmarkTree.Selected = nil then Exit;
   I := Integer(PtrUInt(FBookmarkTree.Selected.Data)) - 1;
   if (I >= 0) and (I <= High(FBookmarks)) and (FBookmarks[I].Page > 0) then
-    ViewerNavigate(Sender, FBookmarks[I].Page);
+  begin
+    FViewer.RevealDestination(FBookmarks[I].Destination);
+    RememberView;
+    UpdateStatus;
+  end;
 end;
 
 procedure TMainWindow.EditFieldEvent(Sender: TObject);
@@ -3983,6 +4035,7 @@ end;
 procedure TMainWindow.MutatePages(CommandAction: TDesktopAction);
 var
   Pages: TIntArray;
+  Options: TJSONObject;
   Fields: TDialogFields;
   Files: TStringArray;
   S: TPdfSession;
@@ -4053,6 +4106,12 @@ begin
         Fields := TDialogFields.Create(Field('Label', S.Doc.PageLabel(FViewer.Page)));
         if EditFields(Self, 'Set page label', Fields, 'Apply') then
           Apply('page_set_label', TJSONObject.Create(['page', FViewer.Page, 'label', Fields[0].Value]));
+      end;
+    daNumberPages:
+      if NumberPagesDialog(Self, FTheme, S.Doc.PageCount, FViewer.Page, Pages, Options) then
+      begin
+        Options.Add('doc', S.Number);
+        Apply('page_number', Options);
       end;
   end;
 end;
@@ -4221,21 +4280,24 @@ end;
 
 function TMainWindow.ViewerActivate(Sender: TObject; Page: Integer; X, Y: Double): Boolean;
 var
-  P: Integer;
+  Destination: TPdfDestination;
   F: TFormField;
   S: TPdfSession;
   Url: string;
+  ResetFields: TJSONArray;
+  Arguments: TJSONObject;
 begin
   Result := False;
   S := ActiveSession;
   if S = nil then Exit;
-  P := S.Doc.LinkPage(Page, X, Y);
-  if P > 0 then
+  Destination := S.Doc.LinkDestination(Page, X, Y, Url);
+  if Destination.Page > 0 then
   begin
-    ViewerNavigate(Sender, P);
+    FViewer.RevealDestination(Destination);
+    RememberView;
+    UpdateStatus;
     Exit(True);
   end;
-  Url := S.Doc.LinkUrl(Page, X, Y);
   if Url <> '' then
   begin
     if MessageDlg('Open this link in your browser?' + LineEnding + Url, mtConfirmation,
@@ -4249,7 +4311,23 @@ begin
       (Y >= F.Bounds.Bottom) and (Y <= F.Bounds.Top) then
     begin
       FViewer.Page := Page;
-      if (F.Kind = 1) and IsResetFormButton(S.Doc, Page, F.Name) then DispatchAction(daClearForm)
+      if (F.Kind = 1) and TryResetFormButton(S.Doc, Page, F.Name, X, Y, ResetFields) then
+      begin
+        try
+          S.Doc.Require(pcForm);
+          if ConfirmPdfAction(Self, 'Reset form fields', 'Restore the fields this button controls to their defaults?',
+            'Reset fields', 'Cancel', False, FTheme) <> mrYes then Exit(True);
+          Arguments := TJSONObject.Create(['doc', S.Number]);
+          if ResetFields <> nil then
+          begin
+            Arguments.Add('fields', ResetFields);
+            ResetFields := nil;
+          end;
+          Apply('form_reset', Arguments);
+        finally
+          ResetFields.Free;
+        end;
+      end
       else if (F.Kind = 7) and (F.Value = '') then EditSignature(daSignCertificate, F.Name)
       else if F.Kind in [2..6] then EditField(Page, F);
       Exit(True);
@@ -4559,65 +4637,45 @@ end;
 
 procedure TMainWindow.RecognizeScan(Folder: Boolean);
 var
-  Specifications: TDialogFields;
   Options: TOcrOptions;
-  Languages, Selected: TStringArray;
-  Pages, Initial: TIntArray;
+  Pages: TIntArray;
   Recognized: TOcrPages;
   RecognizedPage: TOcrPage;
-  Temp, Source, Destination, OutputMode: string;
-  PageNumber, I, Skipped: Integer;
+  Source, Destination, DocumentId: string;
+  PageCount, PageNumber, Version, Skipped: Integer;
   Session: TPdfSession;
-  SkipTextFiles: PBoolean;
-  Editable: Boolean;
+  Editable, AllowEditable: Boolean;
 begin
-  Options := DefaultOcrOptions;
-  Languages := AvailableOcrLanguages;
-  if Length(Languages) = 0 then raise EPdf.Create('No OCR language files were found in tessdata');
-  Initial := nil;
-  for I := 0 to High(Languages) do
-    if Languages[I] = Options.Language then Initial := TIntArray.Create(I + 1);
-  if not ChooseValues(Self, 'Recognize text', 'Recognition languages', Languages, Initial, Selected) then Exit;
-  if Length(Selected) = 0 then raise EPdf.Create('Choose at least one recognition language');
-  Options.Language := Selected[0];
-  for I := 1 to High(Selected) do Options.Language := Options.Language + '+' + Selected[I];
-  PageNumber := FViewer.Page;
-  Specifications := TDialogFields.Create(Field('DPI', IntToStr(Options.DPI)),
-    Field('Cleanup options', 'auto-rotate, deskew, denoise, binarize'));
-  SkipTextFiles := nil;
-  if Folder then SkipTextFiles := @Options.SkipTextFiles;
+  PageCount := 0;
+  PageNumber := 0;
+  Version := 0;
+  AllowEditable := False;
   if not Folder then
   begin
-    SetLength(Specifications, 3);
-    Specifications[2] := Field('Pages', IntToStr(PageNumber));
+    Session := ActiveSession;
+    if Session = nil then Exit;
+    Session.Doc.Require(pcModify);
+    DocumentId := Session.Id;
+    Version := Session.Version;
+    PageCount := Session.Doc.PageCount;
+    PageNumber := FViewer.Page;
+    AllowEditable := pcCopy in Session.Doc.Access.Allowed;
   end;
-  if not EditFields(Self, 'Recognize text', Specifications, 'Recognize',
-    'Also recognize pages that already have text', @Options.AllowExistingText,
-    'Skip files that already contain text', SkipTextFiles) then Exit;
-  Options.DPI := RequireInt(Specifications[0].Value, 'DPI', 72, 600);
-  Temp := ',' + StringReplace(LowerCase(Specifications[1].Value), ' ', '', [rfReplaceAll]) + ',';
-  Options.AutoRotate := Pos(',auto-rotate,', Temp) > 0;
-  Options.Deskew := Pos(',deskew,', Temp) > 0;
-  Options.Denoise := Pos(',denoise,', Temp) > 0;
-  Options.Binarize := Pos(',binarize,', Temp) > 0;
+  if not ConfigureOcr(Self, FTheme, FSettings.Data, Folder, PageCount, PageNumber, AllowEditable,
+    Options, Pages, Editable) then Exit;
   if Folder then
   begin
     Source := '';
     Destination := '';
     if not SelectDirectory('Select a folder of scanned PDFs', '', Source) then Exit;
     if not SelectDirectory('Select a different output folder', '', Destination) then Exit;
+    StoreOcrSelection(FSettings.Data, Options, Editable, True, AllowEditable);
     UpdateStatus(RunOcrFolder(Self, Source, Destination, Options));
     Exit;
   end;
-  Session := ActiveSession;
-  Pages := ParsePages(Specifications[2].Value, Session.Doc.PageCount);
-  Editable := False;
-  if pcCopy in Session.Doc.Access.Allowed then
-  begin
-    if not ChooseValue(Self, 'OCR output', 'Output type', 'Searchable PDF',
-      TStringArray.Create('Searchable PDF', 'Editable text PDF'), False, OutputMode) then Exit;
-    Editable := OutputMode = 'Editable text PDF';
-  end;
+  Session := FWorkspace.Find(DocumentId);
+  if Session.Version <> Version then raise EPdf.Create('The PDF changed while setting up recognition. Start OCR again.');
+  StoreOcrSelection(FSettings.Data, Options, Editable, False, AllowEditable);
   if ReviewScan(Self, FCommands, FSettings, Session, Pages, Options, FTheme, Editable, Recognized, Destination) then
   begin
     if Editable then OpenPath(Destination, FDefaultLayout)
@@ -4763,7 +4821,7 @@ begin
         if FOrganizing then FReading := False;
       end;
     daRotatePages, daDeletePages, daMoveEarlier, daMoveLater, daInsertBlank, daInsertPdf, daPageLabel,
-    daReversePages, daDuplicatePages, daReplacePages:
+    daReversePages, daDuplicatePages, daReplacePages, daNumberPages:
       MutatePages(CommandAction);
     daCombine: Combine;
     daCompare: CompareFiles;
@@ -4876,6 +4934,7 @@ begin
     daOcr: RecognizeScan(False);
     daOcrFolder: RecognizeScan(True);
     daEnhanceScan: EnhanceScan;
+    daEnhanceCamera: EnhanceCamera;
     daEditContent:
       begin
         FOrganizing := False;
@@ -5158,10 +5217,17 @@ end;
 procedure TMainWindow.StartControl(Port: Word; const TokenFile: string);
 begin
   FControl := TControlServer.Create(Port, TokenFile, @ControlRequest);
+  FControl.NotifyWindow(Handle);
   FControlTimer := TTimer.Create(Self);
-  FControlTimer.Interval := 30;
+  FControlTimer.Interval := 250;
   FControlTimer.OnTimer := @PollControl;
   FControlTimer.Enabled := True;
+end;
+
+procedure TMainWindow.ControlReady(var Message: TLMessage);
+begin
+  Message.Result := 0;
+  PollControl(nil);
 end;
 
 procedure TMainWindow.PollControl(Sender: TObject);

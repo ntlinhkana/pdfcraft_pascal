@@ -20,7 +20,7 @@
 extern "C" {
 #endif
 
-#define PCM_ABI_VERSION 1u
+#define PCM_ABI_VERSION 2u
 
 enum pcm_status {
     PCM_OK = 0,
@@ -70,9 +70,20 @@ typedef struct pcm_char {
     pcm_rect bounds;
 } pcm_char;
 
+enum pcm_view_kind {
+    PCM_VIEW_KEEP, PCM_VIEW_FIT, PCM_VIEW_WIDTH, PCM_VIEW_HEIGHT, PCM_VIEW_RECT
+};
+
+typedef struct pcm_destination {
+    int32_t page, kind;
+    uint32_t coordinates; /* bit 0: x present; bit 1: y present */
+    float x, y, width, height, zoom;
+} pcm_destination;
+
 typedef struct pcm_bookmark {
     const char *title;
-    int32_t page, parent;
+    int32_t parent;
+    pcm_destination destination;
 } pcm_bookmark;
 
 typedef struct pcm_field_option {
@@ -152,7 +163,7 @@ PCM_API int PCM_CALL pcm_doc_bookmarks(pcm_doc *doc, const pcm_bookmark **items,
 PCM_API int PCM_CALL pcm_doc_named_page(pcm_doc *doc, const char *name,
     int32_t *target, pcm_error *error);
 PCM_API int PCM_CALL pcm_page_link(pcm_page *page, double x, double y,
-    int32_t *target, const char **uri, pcm_error *error);
+    pcm_destination *destination, const char **uri, pcm_error *error);
 PCM_API int PCM_CALL pcm_page_fields(pcm_page *page, const pcm_field **items,
     size_t *count, pcm_error *error);
 PCM_API int PCM_CALL pcm_page_fill_candidate(pcm_page *page, double x, double y,

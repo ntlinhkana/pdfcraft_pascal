@@ -17,24 +17,23 @@ type
 function CreateFormField(Doc: TPdfDocument; Page: Integer; const Definition: TFormDefinition): TBytes;
 function ExportFormData(Doc: TPdfDocument): TJSONObject;
 function ImportFormData(Doc: TPdfDocument; Values: TJSONObject): TBytes;
-function IsResetFormButton(Doc: TPdfDocument; Page: Integer; const Name: string): Boolean;
+function TryResetFormButton(Doc: TPdfDocument; Page: Integer; const Name: string; X, Y: Double; out Fields: TJSONArray): Boolean;
 function FullFieldName(Q: TQPdf; Widget: TQObj): string;
 function FormFieldCount(Doc: TPdfDocument): Integer;
 
 implementation
 
-uses Classes, Math, pcedits, pcformappearance;
+uses Classes, Math, StrUtils, pcedits, pcformappearance;
 
-function FormFieldCount(Doc: TPdfDocument): Integer;
+function WalkFields(Q: TQPdf; Names: TStrings): Integer;
 var
-  Q: TQPdf;
   Fields: TQObj;
   Budget, I: Integer;
 
-  function CountEntry(Field: TQObj; Depth: Integer; const InheritedType: string): Integer;
+  function CountEntry(Field: TQObj; Depth: Integer; const InheritedType, Prefix: string): Integer;
   var
     Kids, Entry: TQObj;
-    Kind: string;
+    Kind, Name, Part: string;
     J: Integer;
     HasSubfield: Boolean;
   begin
@@ -43,6 +42,13 @@ var
     if (Depth > 64) or (Budget < 0) then raise EPdf.Create('Form field tree exceeds its limit');
     Kind := Q.NameValue(Q.Key(Field, '/FT'));
     if Kind = '' then Kind := InheritedType;
+    Name := Prefix;
+    if Names <> nil then
+    begin
+      Part := Q.TextValue(Q.Key(Field, '/T'));
+      if Part <> '' then
+        if Name = '' then Name := Part else Name := Name + '.' + Part;
+    end;
     Kids := Q.Key(Field, '/Kids');
     Result := 0;
     HasSubfield := False;
@@ -52,19 +58,30 @@ var
       if (Q.NameValue(Q.Key(Entry, '/Subtype')) = '/Widget') and
         not (Q.Has(Entry, '/T') or Q.Has(Entry, '/FT')) then Continue;
       HasSubfield := True;
-      Inc(Result, CountEntry(Entry, Depth + 1, Kind));
+      Inc(Result, CountEntry(Entry, Depth + 1, Kind, Name));
     end;
-    if not HasSubfield and ((Kind = '/Btn') or (Kind = '/Tx') or (Kind = '/Ch') or (Kind = '/Sig')) then Result := 1;
+    if not HasSubfield and ((Kind = '/Btn') or (Kind = '/Tx') or (Kind = '/Ch') or (Kind = '/Sig')) then
+    begin
+      Result := 1;
+      if (Names <> nil) and (Name <> '') then Names.Add(Name);
+    end;
   end;
 
 begin
   Result := 0;
-  if Doc.FormType <> 1 then Exit;
+  Fields := Q.Key(Q.Key(Q.Root, '/AcroForm'), '/Fields');
+  Budget := 100000;
+  for I := 0 to Q.Count(Fields) - 1 do Inc(Result, CountEntry(Q.Item(Fields, I), 1, '', ''));
+end;
+
+function FormFieldCount(Doc: TPdfDocument): Integer;
+var
+  Q: TQPdf;
+begin
+  if Doc.FormType <> 1 then Exit(0);
   Q := Doc.OpenObjects;
   try
-    Fields := Q.Key(Q.Key(Q.Root, '/AcroForm'), '/Fields');
-    Budget := 100000;
-    for I := 0 to Q.Count(Fields) - 1 do Inc(Result, CountEntry(Q.Item(Fields, I), 1, ''));
+    Result := WalkFields(Q, nil);
   finally
     Q.Free;
   end;
@@ -466,13 +483,69 @@ begin
   Result := SetFormValuesPdf(Doc, Values, False);
 end;
 
-function IsResetFormButton(Doc: TPdfDocument; Page: Integer; const Name: string): Boolean;
+function ResetTargets(Q: TQPdf; Action: TQObj): TJSONArray;
+var
+  Targets, Entry: TQObj;
+  I, Count, Dot: Integer;
+  Exclude, Listed: Boolean;
+  All, TargetNames: TStringList;
+  Candidate: string;
+begin
+  Result := nil;
+  Targets := Q.Key(Action, '/Fields');
+  if Q.IsNull(Targets) then Exit;
+  if Q.IsArray(Targets) then Count := Q.Count(Targets) else Count := 1;
+  if Count = 0 then Exit;
+  if Count > 100000 then raise EPdf.Create('Too many reset button targets');
+  TargetNames := TStringList.Create;
+  All := TStringList.Create;
+  try
+    TargetNames.CaseSensitive := True;
+    for I := 0 to Count - 1 do
+    begin
+      if Q.IsArray(Targets) then Entry := Q.Item(Targets, I) else Entry := Targets;
+      if Q.IsDict(Entry) then Candidate := FullFieldName(Q, Entry) else Candidate := Q.TextValue(Entry);
+      if Candidate <> '' then TargetNames.Add(Candidate);
+    end;
+    TargetNames.Sorted := True;
+    Exclude := (Q.IntegerValue(Q.Key(Action, '/Flags')) and 1) <> 0;
+    if TargetNames.Count = 0 then raise EPdf.Create('The reset button has no readable field targets');
+    WalkFields(Q, All);
+    All.CaseSensitive := True;
+    All.Sort;
+    Result := TJSONArray.Create;
+    try
+      for I := 0 to All.Count - 1 do
+      begin
+        Candidate := All[I];
+        if (I > 0) and (Candidate = All[I - 1]) then Continue;
+        repeat
+          Listed := TargetNames.IndexOf(Candidate) >= 0;
+          Dot := RPos('.', Candidate);
+          if Dot = 0 then Break;
+          SetLength(Candidate, Dot - 1);
+        until Listed;
+        if Listed <> Exclude then Result.Add(All[I]);
+      end;
+    except
+      Result.Free;
+      raise;
+    end;
+  finally
+    All.Free;
+    TargetNames.Free;
+  end;
+end;
+
+function TryResetFormButton(Doc: TPdfDocument; Page: Integer; const Name: string; X, Y: Double; out Fields: TJSONArray): Boolean;
 var
   Q: TQPdf;
-  Annots, Widget, Action: TQObj;
-  I: Integer;
+  Annots, Widget, Holder, Box, Action: TQObj;
+  I, J: Integer;
+  X1, Y1, X2, Y2: Double;
 begin
   Result := False;
+  Fields := nil;
   if Name = '' then Exit;
   Q := Doc.OpenObjects;
   try
@@ -481,8 +554,25 @@ begin
     begin
       Widget := Q.Item(Annots, I);
       if (Q.NameValue(Q.Key(Widget, '/Subtype')) <> '/Widget') or (FullFieldName(Q, Widget) <> Name) then Continue;
-      Action := Q.Key(Widget, '/A');
-      if (Q.NameValue(Q.Key(Action, '/S')) = '/ResetForm') and not Q.Has(Action, '/Fields') then Exit(True);
+      Box := Q.Key(Widget, '/Rect');
+      if Q.Count(Box) <> 4 then Continue;
+      X1 := Q.NumberValue(Q.Item(Box, 0));
+      Y1 := Q.NumberValue(Q.Item(Box, 1));
+      X2 := Q.NumberValue(Q.Item(Box, 2));
+      Y2 := Q.NumberValue(Q.Item(Box, 3));
+      if (X < Min(X1, X2)) or (X > Max(X1, X2)) or (Y < Min(Y1, Y2)) or (Y > Max(Y1, Y2)) then Continue;
+      Holder := Widget;
+      for J := 1 to 64 do
+      begin
+        Action := Q.Key(Holder, '/A');
+        if Q.IsNull(Action) then Action := Q.Key(Q.Key(Holder, '/AA'), '/U');
+        if not Q.IsNull(Action) then Break;
+        Holder := Q.Key(Holder, '/Parent');
+        if not Q.IsDict(Holder) then Break;
+      end;
+      if Q.NameValue(Q.Key(Action, '/S')) <> '/ResetForm' then Exit;
+      Fields := ResetTargets(Q, Action);
+      Exit(True);
     end;
   finally
     Q.Free;
