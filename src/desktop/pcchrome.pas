@@ -4,7 +4,7 @@ unit pcchrome;
 
 interface
 
-uses Classes, SysUtils, Types, Windows, Graphics, Controls, ExtCtrls, LCLType, LMessages;
+uses Classes, SysUtils, Types, Windows, Graphics, Controls, ExtCtrls, Forms, LCLType, LMessages;
 
 type
   TChromeTheme = record
@@ -19,6 +19,53 @@ type
     procedure Paint; override;
   public
     procedure UseFrame(Outside, Edge: TColor);
+  end;
+
+  TDarkScrollContainer = class;
+
+  TDarkOverlayScrollbar = class(TCustomControl)
+  private
+    FContainer: TDarkScrollContainer;
+    FHover, FDragging: Boolean;
+    FDragStart, FStartPosition: Integer;
+    procedure UpdateMetrics;
+  protected
+    procedure Paint; override;
+    procedure MouseEnter; override;
+    procedure MouseLeave; override;
+    procedure MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
+    procedure MouseMove(Shift: TShiftState; X, Y: Integer); override;
+    procedure MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
+  public
+    constructor Create(AOwner: TComponent); override;
+    procedure UseTheme(const Theme: TChromeTheme);
+    procedure RefreshMetrics;
+  end;
+
+  TDarkScrollContainer = class(TScrollBox)
+  private
+    FOverlay: TDarkOverlayScrollbar;
+    FTimer: TTimer;
+    FTheme: TChromeTheme;
+    FTarget, FCurrent: Double;
+    FWheelRemainder: Integer;
+    FAnimating: Boolean;
+    procedure Tick(Sender: TObject);
+    function MaxScroll: Integer;
+    procedure SetScroll(Value: Integer);
+  protected
+    procedure CreateWnd; override;
+    procedure Resize; override;
+    function DoMouseWheel(Shift: TShiftState; WheelDelta: Integer; MousePos: TPoint): Boolean; override;
+    procedure KeyDown(var Key: Word; Shift: TShiftState); override;
+  public
+    constructor Create(AOwner: TComponent); override;
+    destructor Destroy; override;
+    procedure UseTheme(const Theme: TChromeTheme);
+    procedure ScrollBySmooth(Delta: Integer);
+    procedure ScrollWheel(WheelDelta: Integer);
+    procedure StopScroll;
+    procedure RefreshScrollbar;
   end;
 
   TChromeButton = class(TCustomControl)
@@ -259,6 +306,272 @@ begin
   Canvas.Brush.Color := Fill;
   Canvas.Pen.Color := Edge;
   Canvas.RoundRect(Bounds.Left, Bounds.Top, Bounds.Right, Bounds.Bottom, Radius, Radius);
+end;
+
+constructor TDarkOverlayScrollbar.Create(AOwner: TComponent);
+begin
+  inherited Create(AOwner);
+  FContainer := TDarkScrollContainer(AOwner);
+  ControlStyle := ControlStyle - [csOpaque];
+  Width := Scale96ToForm(6);
+  TabStop := False;
+  AccessibleRole := larScrollBar;
+  AccessibleName := 'Vertical scroll bar';
+  Cursor := crSizeNS;
+end;
+
+procedure TDarkOverlayScrollbar.UseTheme(const Theme: TChromeTheme);
+begin
+  if FContainer <> nil then FContainer.FTheme := Theme;
+  Invalidate;
+end;
+
+procedure TDarkOverlayScrollbar.UpdateMetrics;
+begin
+  if FContainer = nil then Exit;
+  SetBounds(Max(0, FContainer.ClientWidth - Scale96ToForm(6)), 0,
+    Scale96ToForm(6), FContainer.ClientHeight);
+  BringToFront;
+  Invalidate;
+end;
+
+procedure TDarkOverlayScrollbar.RefreshMetrics;
+begin
+  UpdateMetrics;
+end;
+
+procedure TDarkOverlayScrollbar.Paint;
+var
+  Range, Page, Travel, Thumb, ThumbTop: Integer;
+  R: TRect;
+begin
+  if FContainer = nil then Exit;
+  Range := FContainer.VertScrollBar.Range;
+  Page := Max(1, FContainer.VertScrollBar.Page);
+  if (Range <= Page) or not Visible then Exit;
+  Thumb := Max(Scale96ToForm(24), MulDiv(Height, Page, Range));
+  Thumb := Min(Height, Thumb);
+  Travel := Max(1, Height - Thumb);
+  ThumbTop := MulDiv(FContainer.VertScrollBar.Position, Travel, FContainer.MaxScroll);
+  R := Types.Rect(0, ThumbTop, Width, ThumbTop + Thumb);
+  if not FHover and not FDragging and not FContainer.FAnimating then Exit;
+  ChromeCard(Canvas, R, FContainer.FTheme.Accent, FContainer.FTheme.Accent, Width);
+end;
+
+procedure TDarkOverlayScrollbar.MouseEnter;
+begin
+  inherited MouseEnter;
+  FHover := True;
+  Invalidate;
+end;
+
+procedure TDarkOverlayScrollbar.MouseLeave;
+begin
+  inherited MouseLeave;
+  if not FDragging then FHover := False;
+  Invalidate;
+end;
+
+procedure TDarkOverlayScrollbar.MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
+var
+  Range, Page, Travel, Thumb, ThumbTop: Integer;
+begin
+  inherited MouseDown(Button, Shift, X, Y);
+  if (Button <> mbLeft) or (FContainer = nil) then Exit;
+  Range := FContainer.VertScrollBar.Range;
+  Page := Max(1, FContainer.VertScrollBar.Page);
+  if Range <= Page then Exit;
+  Thumb := Max(Scale96ToForm(24), MulDiv(Height, Page, Range));
+  Thumb := Min(Height, Thumb);
+  Travel := Max(1, Height - Thumb);
+  ThumbTop := MulDiv(FContainer.VertScrollBar.Position, Travel, FContainer.MaxScroll);
+  if (Y >= ThumbTop) and (Y < ThumbTop + Thumb) then
+  begin
+    FDragging := True;
+    FDragStart := Y;
+    FStartPosition := FContainer.VertScrollBar.Position;
+    MouseCapture := True;
+    FContainer.StopScroll;
+  end
+  else if Y < ThumbTop then FContainer.ScrollBySmooth(-FContainer.ClientHeight)
+  else FContainer.ScrollBySmooth(FContainer.ClientHeight);
+  Invalidate;
+end;
+
+procedure TDarkOverlayScrollbar.MouseMove(Shift: TShiftState; X, Y: Integer);
+var
+  Range, Page, Travel, Thumb, Value: Integer;
+begin
+  inherited MouseMove(Shift, X, Y);
+  if not FDragging or (FContainer = nil) or not (ssLeft in Shift) then Exit;
+  Range := FContainer.VertScrollBar.Range;
+  Page := Max(1, FContainer.VertScrollBar.Page);
+  Thumb := Max(Scale96ToForm(24), MulDiv(Height, Page, Range));
+  Thumb := Min(Height, Thumb);
+  Travel := Max(1, Height - Thumb);
+  Value := FStartPosition + MulDiv(Y - FDragStart, FContainer.MaxScroll, Travel);
+  FContainer.StopScroll;
+  FContainer.VertScrollBar.Position := EnsureRange(Value, 0, FContainer.MaxScroll);
+  FContainer.RefreshScrollbar;
+end;
+
+procedure TDarkOverlayScrollbar.MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
+begin
+  inherited MouseUp(Button, Shift, X, Y);
+  if Button <> mbLeft then Exit;
+  FDragging := False;
+  MouseCapture := False;
+  FHover := PtInRect(ClientRect, Types.Point(X, Y));
+  Invalidate;
+end;
+
+constructor TDarkScrollContainer.Create(AOwner: TComponent);
+begin
+  inherited Create(AOwner);
+  BorderStyle := bsNone;
+  HorzScrollBar.Visible := False;
+  VertScrollBar.Visible := False;
+  VertScrollBar.Tracking := True;
+  AccessibleRole := larScrollBar;
+  AccessibleName := 'Scrollable panel';
+  FTheme := WorkbenchTheme(False);
+  FOverlay := TDarkOverlayScrollbar.Create(Self);
+  FOverlay.Parent := Self;
+  FOverlay.Anchors := [akTop, akRight, akBottom];
+  FTimer := TTimer.Create(Self);
+  FTimer.Interval := 16;
+  FTimer.OnTimer := @Tick;
+  FTimer.Enabled := False;
+end;
+
+destructor TDarkScrollContainer.Destroy;
+begin
+  if FTimer <> nil then FTimer.Enabled := False;
+  inherited Destroy;
+end;
+
+function TDarkScrollContainer.MaxScroll: Integer;
+begin
+  Result := Max(0, VertScrollBar.Range - VertScrollBar.Page);
+end;
+
+procedure TDarkScrollContainer.CreateWnd;
+begin
+  inherited CreateWnd;
+  if HandleAllocated then
+  begin
+    ShowScrollBar(Handle, SB_VERT, False);
+    ShowScrollBar(Handle, SB_HORZ, False);
+  end;
+  RefreshScrollbar;
+end;
+
+procedure TDarkScrollContainer.Resize;
+begin
+  inherited Resize;
+  RefreshScrollbar;
+end;
+
+procedure TDarkScrollContainer.SetScroll(Value: Integer);
+begin
+  Value := EnsureRange(Value, 0, MaxScroll);
+  FTarget := Value;
+  FCurrent := Value;
+  VertScrollBar.Position := Value;
+  RefreshScrollbar;
+end;
+
+procedure TDarkScrollContainer.ScrollBySmooth(Delta: Integer);
+begin
+  if MaxScroll <= 0 then Exit;
+  if not FAnimating then
+  begin
+    FCurrent := VertScrollBar.Position;
+    FTarget := FCurrent;
+  end;
+  FTarget := EnsureRange(Round(FTarget + Delta), 0, MaxScroll);
+  FAnimating := True;
+  FTimer.Enabled := True;
+  RefreshScrollbar;
+end;
+
+function TDarkScrollContainer.DoMouseWheel(Shift: TShiftState; WheelDelta: Integer; MousePos: TPoint): Boolean;
+begin
+  ScrollWheel(WheelDelta);
+  Result := True;
+end;
+
+procedure TDarkScrollContainer.ScrollWheel(WheelDelta: Integer);
+var
+  Notches: Integer;
+begin
+  Inc(FWheelRemainder, WheelDelta);
+  Notches := FWheelRemainder div WHEEL_DELTA;
+  FWheelRemainder := FWheelRemainder mod WHEEL_DELTA;
+  if Notches <> 0 then ScrollBySmooth(-Notches * Scale96ToForm(100));
+end;
+
+procedure TDarkScrollContainer.StopScroll;
+begin
+  FAnimating := False;
+  FTimer.Enabled := False;
+  FTarget := VertScrollBar.Position;
+  FCurrent := FTarget;
+  RefreshScrollbar;
+end;
+
+procedure TDarkScrollContainer.Tick(Sender: TObject);
+var
+  Position: Integer;
+begin
+  if not FAnimating then Exit;
+  FCurrent := FCurrent + (FTarget - FCurrent) * 0.28;
+  if Abs(FTarget - FCurrent) < 0.5 then
+  begin
+    FCurrent := FTarget;
+    FAnimating := False;
+    FTimer.Enabled := False;
+  end;
+  Position := EnsureRange(Round(FCurrent), 0, MaxScroll);
+  VertScrollBar.Position := Position;
+  RefreshScrollbar;
+end;
+
+procedure TDarkScrollContainer.KeyDown(var Key: Word; Shift: TShiftState);
+begin
+  StopScroll;
+  case Key of
+    VK_UP: ScrollBySmooth(-Scale96ToForm(40));
+    VK_DOWN: ScrollBySmooth(Scale96ToForm(40));
+    VK_PRIOR: ScrollBySmooth(-ClientHeight);
+    VK_NEXT: ScrollBySmooth(ClientHeight);
+    VK_HOME: SetScroll(0);
+    VK_END: SetScroll(MaxScroll);
+    else begin inherited KeyDown(Key, Shift); Exit; end;
+  end;
+  Key := 0;
+end;
+
+procedure TDarkScrollContainer.UseTheme(const Theme: TChromeTheme);
+begin
+  FTheme := Theme;
+  Color := Theme.Surface;
+  FOverlay.UseTheme(Theme);
+  RefreshScrollbar;
+end;
+
+procedure TDarkScrollContainer.RefreshScrollbar;
+begin
+  if HandleAllocated then
+  begin
+    ShowScrollBar(Handle, SB_VERT, False);
+    ShowScrollBar(Handle, SB_HORZ, False);
+  end;
+  if FOverlay <> nil then
+  begin
+    FOverlay.Visible := MaxScroll > 0;
+    FOverlay.RefreshMetrics;
+  end;
 end;
 
 function ApplyWindowTheme(Window: HWND; AppName, ClassNames: PWideChar): HResult; stdcall;

@@ -92,7 +92,7 @@ type
     FLayoutMenu, FPageMenu, FArtworkMenu, FReviewMenu: TPopupMenu;
     FHeader, FBar, FFindBar, FReplaceBar, FOrganizerBar, FBody, FContentArea, FTools, FInspector: TPanel;
     FStatusBand, FInspectorRail, FInspectorPages, FInspectorHeader, FRailNavigation, FRailContent: TPanel;
-    FRailScroll: TScrollBox;
+    FRailScroll: TDarkScrollContainer;
     FRailWheelRemainder: Integer;
     FReader, FFormBand, FCommandsTray, FBarSeparator, FHome, FHomeGreeting, FStartCard, FHomeCard,
       FRecentPanel, FRecentHeader: TPanel;
@@ -1036,7 +1036,7 @@ begin
 
     FInspectorRail := AddPanel(Self, FBody, alRight, 52);
     FInspectorRail.Left := FBody.Width;
-    FRailScroll := TScrollBox.Create(Self);
+    FRailScroll := TDarkScrollContainer.Create(Self);
     FRailScroll.Parent := FInspectorRail;
     FRailScroll.Align := alClient;
     FRailScroll.BorderStyle := bsNone;
@@ -1945,7 +1945,7 @@ begin
     FHomeCards[I].GlyphTone := ToolTone(HomeCards[I], FDark);
   FToolsSplit.Color := FTheme.Border;
   FInspectorSplit.Color := FTheme.Border;
-  FRailScroll.Color := FTheme.Surface;
+  FRailScroll.UseTheme(FTheme);
   SetNativeTheme(FRailScroll, FDark);
   FBookmarkTree.UseTheme(FTheme);
   FTabs.UseTheme(FTheme);

@@ -25,11 +25,11 @@ type
     FCommands: TToolbarCommands;
     FFixed, FPinned: TIntArray;
     FSlots, FFixedSlots: array of TChromeButton;
-    FScroll: TScrollBox;
+    FScroll: TDarkScrollContainer;
     FGear: TChromeButton;
     FEditor: TChromeFrame;
     FSearch: TEdit;
-    FCommandScroll: TScrollBox;
+    FCommandScroll: TDarkScrollContainer;
     FCommandButtons: array of TChromeButton;
     FSelectedId: Integer;
     FToggle, FEarlier, FLater: TChromeButton;
@@ -206,7 +206,7 @@ begin
   FGear.ShowHint := True;
   FSelectedId := -1;
   FGear.OnClick := @ToggleEditor;
-  FScroll := TScrollBox.Create(Self);
+  FScroll := TDarkScrollContainer.Create(Self);
   FScroll.Parent := Self;
   FScroll.Align := alClient;
   FScroll.BorderStyle := bsNone;
@@ -469,12 +469,12 @@ begin
   Reset := AddButton(Footer, 'Restore Defaults', @RestoreDefaults);
   Reset.Style := cbOutline;
   Reset.SetBounds(0, Scale96ToForm(41), Scale96ToForm(146), Scale96ToForm(32));
-  FCommandScroll := TScrollBox.Create(FEditor);
+  FCommandScroll := TDarkScrollContainer.Create(FEditor);
   FCommandScroll.Parent := FEditor;
   FCommandScroll.Align := alClient;
   FCommandScroll.BorderStyle := bsNone;
   FCommandScroll.HorzScrollBar.Visible := False;
-  FCommandScroll.VertScrollBar.Visible := True;
+  FCommandScroll.VertScrollBar.Visible := False;
   FCommandScroll.AccessibleName := 'Toolbar commands';
   ApplyTheme(FTheme);
 end;
