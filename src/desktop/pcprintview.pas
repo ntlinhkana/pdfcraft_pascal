@@ -66,23 +66,23 @@ type
     procedure DoExit; override;
   end;
 
-  TPrintForm = class(TForm)
+  TPrintForm = class(TThemedForm)
   private
     FSession: TPdfSession;
     FCurrentPage, FSheet, FSheets: Integer;
     FSelection: TPdfRect;
     FSelectedPages: string;
-    FPageRange, FScaleValue, FGrid, FCopies, FMargin, FDpi: TEdit;
-    FPaper, FOrientation, FScale, FMode, FSide: TComboBox;
-    FRightBinding, FGray, FMarks, FReverse, FBorders, FCollate, FImagePdf: TCheckBox;
-    FParity: TComboBox;
+    FPrinter, FPaper, FOrientation, FScale, FMode, FSide, FParity, FTwoSided: TDarkComboBox;
+    FHandlingTabs: TDarkSegmentTabs;
+    FPageRange, FScaleValue, FGrid, FCopies, FMargin, FDpi: TDarkEdit;
+    FRightBinding, FGray, FMarks, FReverse, FBorders, FCollate, FImagePdf: TDarkCheckBox;
     FStatus, FSheetNumber, FGridLabel, FSideLabel, FScaleLabel: TLabel;
     FOptions, FAdvanced: TPanel;
     FPreview: TSheetPreview;
     FTimers: TTimer;
     FWorker: TPreviewTask;
-    FPrevious, FNext, FAllPages, FCurrent, FSelected, FAdvancedButton: TChromeButton;
-    FSave, FPrint: TButton;
+    FPrevious, FNext, FAllPages, FCurrent, FSelected, FAdvancedButton, FDriverButton: TDarkPillButton;
+    FSave, FPrint: TDarkPillButton;
     FQueued, FUpdating, FAsImage: Boolean;
     FDue: QWord;
     FConfig: TPrintConfig;
@@ -97,6 +97,7 @@ type
     procedure ChoosePages(Sender: TObject);
     procedure ToggleAdvanced(Sender: TObject);
     function ReadOptions(out Config: TPrintConfig; out Paper: TPageSize): Boolean;
+    procedure HandlingTabChanged(Sender: TObject);
   protected
     procedure DoShow; override;
     procedure KeyDown(var Key: Word; Shift: TShiftState); override;
@@ -247,7 +248,8 @@ var
   OptionScroll: TDarkScrollContainer;
   Heading: TLabel;
   P: Integer;
-  PageText: string;
+  PageText, PrinterName: string;
+  Printers: TStringArray;
 
   function Panel(Parent: TWinControl; Align: TAlign; Width, Height: Integer): TPanel;
   begin
@@ -272,81 +274,61 @@ var
   end;
 
   function Input(Parent: TWinControl; const Title, Value: string; X, Y, Width: Integer;
-    ALabel: TLabel = nil): TEdit;
+    ALabel: TLabel = nil): TDarkEdit;
   begin
-    Result := TEdit.Create(Self);
+    Result := TDarkEdit.Create(Self);
     Result.Parent := Parent;
-    Result.SetBounds(X, Y + 20, Width, 26);
+    Result.SetBounds(X, Y + 20, Width, 30);
     Result.Text := Value;
-    Result.Color := Theme.Surface;
-    Result.Font.Color := Theme.Text;
-    Result.AccessibleName := Title;
+    Result.UseTheme(Theme);
+    Result.TextHint := Title;
     if ALabel = nil then ALabel := LabelAt(Parent, Title, X, Y);
-    ALabel.FocusControl := Result;
     Result.OnChange := @Changed;
   end;
 
   function Picker(Parent: TWinControl; const Title, Value: string; const Values: array of string;
-    X, Y, Width: Integer; AllowText: Boolean = False; ALabel: TLabel = nil): TComboBox;
-  var
-    Item: string;
+    X, Y, Width: Integer; AllowText: Boolean = False; ALabel: TLabel = nil): TDarkComboBox;
+  var Item: string;
   begin
-    Result := TComboBox.Create(Self);
+    Result := TDarkComboBox.Create(Self);
     Result.Parent := Parent;
-    Result.SetBounds(X, Y + 20, Width, 26);
-    if AllowText then Result.Style := csDropDown else Result.Style := csDropDownList;
+    Result.SetBounds(X, Y + 20, Width, 30);
     for Item in Values do Result.Items.Add(Item);
-    Result.ItemIndex := Result.Items.IndexOf(Value);
-    if AllowText then Result.Text := Value;
-    if (Result.ItemIndex < 0) and not AllowText then Result.ItemIndex := 0;
-    Result.Color := Theme.Surface;
-    Result.Font.Color := Theme.Text;
-    Result.AccessibleName := Title;
+    Result.Text := Value;
+    Result.UseTheme(Theme);
     if ALabel = nil then ALabel := LabelAt(Parent, Title, X, Y);
-    ALabel.FocusControl := Result;
     Result.OnChange := @Changed;
   end;
 
-  function Check(Parent: TWinControl; const Title: string; Checked: Boolean; X, Y, Width: Integer): TCheckBox;
-  var
-    CheckBox: TPrintCheckBox;
+  function Check(Parent: TWinControl; const Title: string; Checked: Boolean; X, Y, Width: Integer): TDarkCheckBox;
   begin
-    CheckBox := TPrintCheckBox.Create(Self);
-    CheckBox.Parent := Parent;
-    CheckBox.AutoSize := False;
-    CheckBox.SetBounds(X, Y, Width, 22);
-    CheckBox.AccessibleName := Title;
-    CheckBox.FTheme := Theme;
-    CheckBox.FLabel := LabelAt(Parent, Title, X + 20, Y);
-    CheckBox.FLabel.SetBounds(X + 20, Y, Width - 20, 22);
-    CheckBox.FLabel.Layout := tlCenter;
-    CheckBox.FLabel.Transparent := True;
-    CheckBox.FLabel.AccessibleRole := larIgnore;
-    CheckBox.Checked := Checked;
-    CheckBox.OnChange := @Changed;
-    Result := CheckBox;
+    Result := TDarkCheckBox.Create(Self);
+    Result.Parent := Parent;
+    Result.SetBounds(X, Y, Width, 28);
+    Result.Caption := Title;
+    Result.Checked := Checked;
+    Result.UseTheme(Theme);
+    Result.OnChange := @Changed;
   end;
 
   function Button(Parent: TWinControl; const Title: string; X, Y, Width: Integer;
-    Click: TNotifyEvent): TChromeButton;
+    Click: TNotifyEvent): TDarkPillButton;
   begin
-    Result := TChromeButton.Create(Self);
+    Result := TDarkPillButton.Create(Self);
     Result.Parent := Parent;
-    Result.SetBounds(X, Y, Width, 32);
+    Result.SetBounds(X, Y, Width, 34);
     Result.Caption := Title;
-    Result.AccessibleName := Title;
     Result.UseTheme(Theme);
-    Result.Style := cbOutline;
     Result.OnClick := Click;
   end;
 
-  function FooterButton(const Title: string; X, Width: Integer; Click: TNotifyEvent): TButton;
+  function FooterButton(const Title: string; X, Width: Integer; Click: TNotifyEvent): TDarkPillButton;
   begin
-    Result := TButton.Create(Self);
+    Result := TDarkPillButton.Create(Self);
     Result.Parent := FooterButtons;
-    Result.SetBounds(X, 10, Width, 31);
+    Result.SetBounds(X, 10, Width, 34);
     Result.Caption := Title;
-    Result.AccessibleName := Title;
+    Result.UseTheme(Theme);
     Result.OnClick := Click;
   end;
 
@@ -360,8 +342,8 @@ begin
   FSelection := Selection;
   FSheet := 1;
   Caption := 'Print';
-  AccessibleName := Caption;
-  Color := Theme.Surface;
+  Color := Theme.Workspace;
+  SetTitleTheme(Self, GetRValue(ColorToRGB(Theme.Surface)) < 128);
   Font.Name := AOwner.Font.Name;
   Font.Size := AOwner.Font.Size;
   Font.Color := Theme.Text;
@@ -381,10 +363,9 @@ begin
   FStatus.Width := ClientWidth - FooterButtons.Width - 32;
   FStatus.Height := 37;
   FStatus.Anchors := [akLeft, akTop, akRight];
-  FooterButton('Cancel', 10, 77, @Cancel).Cancel := True;
-  FPrint := FooterButton('Choose printer…', 98, 147, @Confirm);
-  FSave := FooterButton('Save as PDF…', 257, 128, @Confirm);
-  FSave.Default := True;
+  FooterButton('Cancel', 10, 77, @Cancel);
+  FPrint := FooterButton('Print', 98, 110, @Confirm);
+  FSave := FooterButton('Save as PDF…', 216, 138, @Confirm);
   OptionScroll := TDarkScrollContainer.Create(Self);
   OptionScroll.Parent := Self;
   OptionScroll.Align := alLeft;
@@ -394,52 +375,71 @@ begin
   OptionScroll.HorzScrollBar.Visible := False;
   OptionScroll.UseTheme(Theme);
   OptionScroll.Color := Theme.Surface;
-  FOptions := Panel(OptionScroll, alNone, 325, 437);
-  Heading := LabelAt(FOptions, 'Paper', 16, 13);
+  FOptions := Panel(OptionScroll, alNone, 325, 770);
+  Heading := LabelAt(FOptions, 'Printer', 16, 13);
+  Heading.Font.Style := [fsBold];
+  Printers := AvailablePrinters;
+  SetLength(Printers, Length(Printers) + 1);
+  for P := High(Printers) downto 1 do Printers[P] := Printers[P - 1];
+  Printers[0] := 'Save as PDF';
+  PrinterName := Settings.Get('print_printer', 'Save as PDF');
+  FPrinter := Picker(FOptions, 'Printer', PrinterName, Printers, 16, 37, 293, True);
+  FDriverButton := Button(FOptions, 'Properties…', 16, 78, 126, @Confirm);
+  FTwoSided := Picker(FOptions, 'Two-sided', 'Printer default',
+    ['Printer default', 'Off', 'Long edge', 'Short edge'], 170, 78, 139);
+  FCopies := Input(FOptions, 'Copies', '1', 16, 115, 140);
+  Heading := LabelAt(FOptions, 'Paper', 16, 155);
   Heading.Font.Style := [fsBold];
   PageText := Settings.Get('print_paper', 'Letter');
   if SameText(PageText, 'page') then PageText := 'Match page';
   FPaper := Picker(FOptions, 'Paper size', PageText,
-    ['Letter', 'Legal', 'Tabloid', 'A0', 'A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'Match page'], 16, 37, 140, True);
-  FOrientation := Picker(FOptions, 'Orientation', 'Auto', ['Auto', 'Portrait', 'Landscape'], 170, 37, 139);
-  Heading := LabelAt(FOptions, 'Pages to Print', 16, 102);
+    ['Letter', 'Legal', 'Tabloid', 'A0', 'A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'Match page'], 16, 179, 140, True);
+  FOrientation := Picker(FOptions, 'Orientation', 'Auto', ['Auto', 'Portrait', 'Landscape'], 170, 179, 139);
+  Heading := LabelAt(FOptions, 'Pages to Print', 16, 262);
   Heading.Font.Style := [fsBold];
   for P in Selected do
   begin
     if FSelectedPages <> '' then FSelectedPages := FSelectedPages + ',';
     FSelectedPages := FSelectedPages + IntToStr(P);
   end;
-  FAllPages := Button(FOptions, 'All', 16, 126, 58, @ChoosePages);
+  FAllPages := Button(FOptions, 'All', 16, 286, 58, @ChoosePages);
   FAllPages.AccessibleDescription := 'Print every page';
-  FCurrent := Button(FOptions, 'Current page', 82, 126, 110, @ChoosePages);
-  FSelected := Button(FOptions, 'Selected', 200, 126, 109, @ChoosePages);
+  FCurrent := Button(FOptions, 'Current page', 82, 286, 110, @ChoosePages);
+  FSelected := Button(FOptions, 'Selected', 200, 286, 109, @ChoosePages);
   FSelected.AccessibleName := 'Selected pages';
   FSelected.Visible := FSelectedPages <> '';
   PageText := FSelectedPages;
   if PageText = '' then PageText := 'all';
-  FPageRange := Input(FOptions, 'Pages', PageText, 16, 164, 293);
+  FPageRange := Input(FOptions, 'Pages', PageText, 16, 324, 293);
   FPageRange.AccessibleDescription := 'Enter all, current, or a range such as 1, 3-5.';
-  Heading := LabelAt(FOptions, 'Page Sizing and Handling', 16, 228);
+  Heading := LabelAt(FOptions, 'Page Sizing and Handling', 16, 388);
   Heading.Font.Style := [fsBold];
+  FHandlingTabs := TDarkSegmentTabs.Create(Self);
+  FHandlingTabs.Parent := FOptions;
+  FHandlingTabs.SetBounds(16, 412, 293, 34);
+  FHandlingTabs.Items.AddStrings(['Size', 'Poster', 'Multiple', 'Booklet', 'Label']);
+  FHandlingTabs.ItemIndex := 0;
+  FHandlingTabs.UseTheme(Theme);
+  FHandlingTabs.OnChange := @HandlingTabChanged;
   FMode := Picker(FOptions, 'Layout', 'Single page',
-    ['Single page', 'Two per sheet', 'Four per sheet', 'Booklet', 'Multiple pages'], 16, 252, 140);
-  FScale := Picker(FOptions, 'Page sizing', 'Fit', ['Fit', 'Actual size', 'Shrink oversized', 'Custom scale'], 170, 252, 139);
+    ['Single page', 'Two per sheet', 'Four per sheet', 'Booklet', 'Multiple pages'], 16, 412, 140);
+  FMode.Visible := False;
+  FScale := Picker(FOptions, 'Page sizing', 'Fit', ['Fit', 'Actual size', 'Shrink oversized', 'Custom scale'], 170, 412, 139);
   FScale.ItemIndex := Ord(PrintScale(Settings.Get('print_scale', 'fit')));
   FGridLabel := LabelAt(FOptions, 'Columns × rows', 16, 304);
-  FGrid := Input(FOptions, 'Columns × rows', '2x2', 16, 304, 140, FGridLabel);
+  FGrid := Input(FOptions, 'Columns × rows', '2x2', 16, 464, 140, FGridLabel);
   FSideLabel := LabelAt(FOptions, 'Booklet sides', 16, 304);
   FSide := Picker(FOptions, 'Booklet sides', 'Both sides',
-    ['Both sides', 'Front only', 'Back only'], 16, 304, 140, False, FSideLabel);
+    ['Both sides', 'Front only', 'Back only'], 16, 464, 140, False, FSideLabel);
   FScaleLabel := LabelAt(FOptions, 'Scale (%)', 170, 304);
-  FScaleValue := Input(FOptions, 'Scale (%)', Settings.Get('print_percent', '100'), 170, 304, 139, FScaleLabel);
-  FRightBinding := Check(FOptions, 'Right binding', False, 170, 330, 139);
-  FMarks := Check(FOptions, 'Include comments and forms', Settings.Get('print_marks', True), 16, 364, 293);
-  FAdvancedButton := Button(FOptions, 'More options', 16, 397, 293, @ToggleAdvanced);
+  FScaleValue := Input(FOptions, 'Scale (%)', Settings.Get('print_percent', '100'), 170, 464, 139, FScaleLabel);
+  FRightBinding := Check(FOptions, 'Right binding', False, 170, 490, 139);
+  FMarks := Check(FOptions, 'Include comments and forms', Settings.Get('print_marks', True), 16, 524, 293);
+  FAdvancedButton := Button(FOptions, 'More options', 16, 557, 293, @ToggleAdvanced);
   FAdvanced := Panel(FOptions, alNone, 325, 168);
-  FAdvanced.Top := 431;
+  FAdvanced.Top := 601;
   FAdvanced.Visible := False;
   FParity := Picker(FAdvanced, 'Page filter', 'All pages', ['All pages', 'Odd pages', 'Even pages'], 16, 8, 140);
-  FCopies := Input(FAdvanced, 'Copies', '1', 170, 8, 139);
   FMargin := Input(FAdvanced, 'Margins (points)', Settings.Get('print_margin', '0'), 16, 56, 140);
   FDpi := Input(FAdvanced, 'Resolution (DPI)', Settings.Get('print_dpi', '300'), 170, 56, 139);
   if not (pcPrintHigh in FSession.Doc.Access.Allowed) and (StrToIntDef(FDpi.Text, 300) > 150) then FDpi.Text := '150';
@@ -451,7 +451,7 @@ begin
   if HasArea(FSelection) then
   begin
     FPageRange.Text := IntToStr(CurrentPage);
-    FPageRange.ReadOnly := True;
+    FPageRange.Editor.ReadOnly := True;
     FAllPages.Visible := False;
     FCurrent.Visible := False;
     FSelected.Visible := False;
@@ -491,6 +491,13 @@ begin
   end;
   if FDevice <> 0 then DeleteDC(FDevice);
   inherited Destroy;
+end;
+
+procedure TPrintForm.HandlingTabChanged(Sender: TObject);
+begin
+  if FHandlingTabs = nil then Exit;
+  FMode.ItemIndex := FHandlingTabs.ItemIndex;
+  Changed(Sender);
 end;
 
 procedure TPrintForm.Changed(Sender: TObject);

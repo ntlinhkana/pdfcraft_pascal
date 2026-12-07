@@ -46,11 +46,12 @@ type
   TDarkScrollContainer = class(TScrollBox)
   private
     FOverlay: TDarkOverlayScrollbar;
+    FContent: TPanel;
     FTimer: TTimer;
     FTheme: TChromeTheme;
     FTarget, FCurrent: Double;
     FWheelRemainder: Integer;
-    FAnimating: Boolean;
+    FAnimating, FAdopting: Boolean;
     procedure Tick(Sender: TObject);
     function MaxScroll: Integer;
     procedure SetScroll(Value: Integer);
@@ -67,6 +68,10 @@ type
     procedure ScrollWheel(WheelDelta: Integer);
     procedure StopScroll;
     procedure RefreshScrollbar;
+    procedure ScrollInView(Control: TControl); reintroduce;
+    property Content: TPanel read FContent;
+    property ScrollPosition: Double read FCurrent;
+    property Overflow: Integer read MaxScroll;
   end;
 
   TChromeButton = class(TCustomControl)
@@ -109,6 +114,8 @@ type
     property OnDragOver;
     property OnDragDrop;
   end;
+
+{$I pcchrome_controls.inc}
 
   TTabIndexEvent = procedure(Sender: TObject; Index: Integer) of object;
   TDocumentStrip = class(TCustomControl)
@@ -207,6 +214,7 @@ procedure DrawChromeIcon(Canvas: TCanvas; const Bounds: TRect; Glyph: Word; Colo
   Size: Integer = 16);
 procedure ChromeCard(Canvas: TCanvas; const Bounds: TRect; Fill, Edge: TColor; Radius: Integer = 8);
 procedure SetNativeTheme(Control: TWinControl; Dark: Boolean);
+function SafeScale(Control: TControl; Value: Integer): Integer;
 function AccessibilityReady(Control: TControl): Boolean;
 procedure ApplyChromeControls(Control: TWinControl; const Theme: TChromeTheme; Dark: Boolean);
 procedure SetTitleTheme(Control: TWinControl; Dark: Boolean);
@@ -214,6 +222,8 @@ procedure SetTitleTheme(Control: TWinControl; Dark: Boolean);
 implementation
 
 uses Math, LCLIntf, pcicons;
+
+{$I pcchrome_controls_impl.inc}
 
 function WorkbenchTheme(Dark: Boolean): TChromeTheme;
 begin
@@ -278,31 +288,35 @@ begin
   Canvas.TextRect(Bounds, Bounds.Left, Bounds.Top, Value, Style);
 end;
 
+procedure DrawFallbackIcon(Canvas: TCanvas; const Bounds: TRect; Glyph: Word; Color: TColor);
+var R: TRect; MidX, MidY, S: Integer;
+begin
+  R := Bounds; S := Max(2, Min(R.Width, R.Height) div 4);
+  MidX := (R.Left + R.Right) div 2; MidY := (R.Top + R.Bottom) div 2;
+  Canvas.Pen.Color := Color; Canvas.Pen.Width := Max(1, S div 3); Canvas.Brush.Style := bsClear;
+  case Glyph mod 12 of
+    0: begin Canvas.MoveTo(R.Left + S, R.Top + S); Canvas.LineTo(MidX, R.Bottom - S); Canvas.LineTo(R.Right - S, R.Top + S); Canvas.LineTo(R.Left + S, R.Top + S); end;
+    1: begin Canvas.RoundRect(R.Left + S, R.Top + S, R.Right - S, R.Bottom - S, S, S); Canvas.MoveTo(MidX, R.Top); Canvas.LineTo(MidX, R.Top + S); end;
+    2: begin Canvas.Ellipse(R.Left + S, R.Top + S, R.Right - S, R.Bottom - S); Canvas.MoveTo(R.Right - S, R.Bottom - S); Canvas.LineTo(R.Right, R.Bottom); end;
+    3: begin Canvas.MoveTo(MidX, R.Top + S); Canvas.LineTo(MidX, R.Bottom - S); Canvas.MoveTo(R.Left + S, MidY); Canvas.LineTo(R.Right - S, MidY); end;
+    4: begin Canvas.MoveTo(R.Left + S, MidY); Canvas.LineTo(R.Right - S, MidY); Canvas.MoveTo(R.Right - 2*S, R.Top + S); Canvas.LineTo(R.Right - S, MidY); Canvas.LineTo(R.Right - 2*S, R.Bottom - S); end;
+    5: begin Canvas.Rectangle(R.Left + S, R.Top + S, R.Right - S, R.Bottom - S); Canvas.MoveTo(R.Left, R.Top); Canvas.LineTo(R.Left + S, R.Top + S); end;
+    6: begin Canvas.Ellipse(R.Left + S, R.Top + S, R.Right - S, R.Bottom - S); Canvas.MoveTo(R.Left, MidY); Canvas.LineTo(R.Right, MidY); end;
+    7: begin Canvas.MoveTo(R.Left + S, R.Bottom - S); Canvas.LineTo(R.Right - S, R.Top + S); Canvas.MoveTo(R.Left + S, R.Top + S); Canvas.LineTo(R.Right - S, R.Bottom - S); end;
+    8: begin Canvas.MoveTo(R.Left + S, R.Bottom - S); Canvas.LineTo(MidX, R.Top + S); Canvas.LineTo(R.Right - S, R.Bottom - S); end;
+    9: begin Canvas.RoundRect(R.Left + S, R.Top + S, R.Right - S, R.Bottom - S, S, S); Canvas.LineTo(R.Left + S, R.Top + S); end;
+    10: begin Canvas.MoveTo(R.Left + S, MidY); Canvas.LineTo(R.Right - S, MidY); Canvas.MoveTo(MidX, R.Top + S); Canvas.LineTo(MidX, R.Bottom - S); Canvas.Ellipse(MidX-S div 2, MidY-S div 2, MidX+S div 2, MidY+S div 2); end;
+    else begin Canvas.Ellipse(R.Left + S, R.Top + S, R.Right - S, R.Bottom - S); Canvas.MoveTo(R.Left + S, R.Top + S); Canvas.LineTo(R.Right - S, R.Bottom - S); end;
+  end;
+  Canvas.Pen.Width := 1; Canvas.Brush.Style := bsSolid;
+end;
+
 procedure DrawChromeIcon(Canvas: TCanvas; const Bounds: TRect; Glyph: Word; Color: TColor;
   Size: Integer);
-var
-  OldName: string;
-  OldHeight: Integer;
-  OldStyle: TFontStyles;
-  S: UnicodeString;
 begin
   if Glyph = 0 then Exit;
   if DrawAtlasIcon(Canvas.Handle, Bounds, Glyph, Size, Color) then Exit;
-  Glyph := $E8A5;
-  OldName := Canvas.Font.Name;
-  OldHeight := Canvas.Font.Height;
-  OldStyle := Canvas.Font.Style;
-  try
-    Canvas.Font.Name := 'Segoe MDL2 Assets';
-    Canvas.Font.Height := -Size;
-    Canvas.Font.Style := [];
-    S := WideChar(Glyph);
-    DrawChromeText(Canvas, Bounds, UTF8Encode(S), Color, taCenter);
-  finally
-    Canvas.Font.Name := OldName;
-    Canvas.Font.Height := OldHeight;
-    Canvas.Font.Style := OldStyle;
-  end;
+  DrawFallbackIcon(Canvas, Bounds, Glyph, Color);
 end;
 
 procedure ChromeCard(Canvas: TCanvas; const Bounds: TRect; Fill, Edge: TColor; Radius: Integer);
@@ -318,7 +332,7 @@ begin
   inherited Create(AOwner);
   FContainer := TDarkScrollContainer(AOwner);
   ControlStyle := ControlStyle - [csOpaque];
-  Width := Scale96ToForm(6);
+  Width := SafeScale(Self, 6);
   TabStop := False;
   Cursor := crSizeNS;
 end;
@@ -332,8 +346,8 @@ end;
 procedure TDarkOverlayScrollbar.UpdateMetrics;
 begin
   if FContainer = nil then Exit;
-  SetBounds(Max(0, FContainer.ClientWidth - Scale96ToForm(6)), 0,
-    Scale96ToForm(6), FContainer.ClientHeight);
+  SetBounds(Max(0, FContainer.ClientWidth - SafeScale(FContainer, 6)), 0,
+    SafeScale(FContainer, 6), FContainer.ClientHeight);
   BringToFront;
   Invalidate;
 end;
@@ -349,13 +363,13 @@ var
   R: TRect;
 begin
   if FContainer = nil then Exit;
-  Range := FContainer.VertScrollBar.Range;
-  Page := Max(1, FContainer.VertScrollBar.Page);
+  Range := FContainer.FContent.Height;
+  Page := Max(1, FContainer.ClientHeight);
   if (Range <= Page) or not Visible then Exit;
   Thumb := Max(Scale96ToForm(24), MulDiv(Height, Page, Range));
   Thumb := Min(Height, Thumb);
   Travel := Max(1, Height - Thumb);
-  ThumbTop := MulDiv(FContainer.VertScrollBar.Position, Travel, FContainer.MaxScroll);
+  ThumbTop := MulDiv(Round(FContainer.FCurrent), Travel, FContainer.MaxScroll);
   R := Types.Rect(0, ThumbTop, Width, ThumbTop + Thumb);
   if not FHover and not FDragging and not FContainer.FAnimating then Exit;
   ChromeCard(Canvas, R, FContainer.FTheme.Accent, FContainer.FTheme.Accent, Width);
@@ -381,18 +395,18 @@ var
 begin
   inherited MouseDown(Button, Shift, X, Y);
   if (Button <> mbLeft) or (FContainer = nil) then Exit;
-  Range := FContainer.VertScrollBar.Range;
-  Page := Max(1, FContainer.VertScrollBar.Page);
+  Range := FContainer.FContent.Height;
+  Page := Max(1, FContainer.ClientHeight);
   if Range <= Page then Exit;
   Thumb := Max(Scale96ToForm(24), MulDiv(Height, Page, Range));
   Thumb := Min(Height, Thumb);
   Travel := Max(1, Height - Thumb);
-  ThumbTop := MulDiv(FContainer.VertScrollBar.Position, Travel, FContainer.MaxScroll);
+  ThumbTop := MulDiv(Round(FContainer.FCurrent), Travel, FContainer.MaxScroll);
   if (Y >= ThumbTop) and (Y < ThumbTop + Thumb) then
   begin
     FDragging := True;
     FDragStart := Y;
-    FStartPosition := FContainer.VertScrollBar.Position;
+    FStartPosition := Round(FContainer.FCurrent);
     MouseCapture := True;
     FContainer.StopScroll;
   end
@@ -407,15 +421,14 @@ var
 begin
   inherited MouseMove(Shift, X, Y);
   if not FDragging or (FContainer = nil) or not (ssLeft in Shift) then Exit;
-  Range := FContainer.VertScrollBar.Range;
-  Page := Max(1, FContainer.VertScrollBar.Page);
+  Range := FContainer.FContent.Height;
+  Page := Max(1, FContainer.ClientHeight);
   Thumb := Max(Scale96ToForm(24), MulDiv(Height, Page, Range));
   Thumb := Min(Height, Thumb);
   Travel := Max(1, Height - Thumb);
   Value := FStartPosition + MulDiv(Y - FDragStart, FContainer.MaxScroll, Travel);
   FContainer.StopScroll;
-  FContainer.VertScrollBar.Position := EnsureRange(Value, 0, FContainer.MaxScroll);
-  FContainer.RefreshScrollbar;
+  FContainer.SetScroll(Value);
 end;
 
 procedure TDarkOverlayScrollbar.MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
@@ -432,10 +445,19 @@ constructor TDarkScrollContainer.Create(AOwner: TComponent);
 begin
   inherited Create(AOwner);
   BorderStyle := bsNone;
+  AutoScroll := False;
   HorzScrollBar.Visible := False;
   VertScrollBar.Visible := False;
-  VertScrollBar.Tracking := True;
   FTheme := WorkbenchTheme(False);
+  FContent := TPanel.Create(Self);
+  FContent.Parent := Self;
+  FContent.Align := alNone;
+  FContent.BevelOuter := bvNone;
+  FContent.ParentBackground := False;
+  FContent.Left := 0;
+  FContent.Top := 0;
+  FContent.Width := ClientWidth;
+  FContent.Height := ClientHeight;
   FOverlay := TDarkOverlayScrollbar.Create(Self);
   FOverlay.Parent := Self;
   FOverlay.Anchors := [akTop, akRight, akBottom];
@@ -452,8 +474,16 @@ begin
 end;
 
 function TDarkScrollContainer.MaxScroll: Integer;
+var I, Bottom: Integer;
 begin
-  Result := Max(0, VertScrollBar.Range - VertScrollBar.Page);
+  Result := 0;
+  if FContent = nil then Exit;
+  Bottom := ClientHeight;
+  for I := 0 to FContent.ControlCount - 1 do
+    Bottom := Max(Bottom, FContent.Controls[I].Top + FContent.Controls[I].Height);
+  if FContent.Width < ClientWidth then FContent.Width := ClientWidth;
+  if FContent.Height <> Bottom then FContent.Height := Bottom;
+  Result := Max(0, Bottom - ClientHeight);
 end;
 
 procedure TDarkOverlayScrollbar.CreateWnd;
@@ -473,9 +503,34 @@ begin
 end;
 
 procedure TDarkScrollContainer.Resize;
+var I: Integer;
 begin
   inherited Resize;
+  if FContent = nil then Exit;
+  if FAdopting then Exit;
+  FAdopting := True;
+  try
+    if FContent.Width <> ClientWidth then FContent.Width := ClientWidth;
+    for I := ControlCount - 1 downto 0 do
+      if (Controls[I] <> FContent) and (Controls[I] <> FOverlay) then
+        Controls[I].Parent := FContent;
+    FContent.Top := -EnsureRange(Round(FCurrent), 0, MaxScroll);
+  finally
+    FAdopting := False;
+  end;
   RefreshScrollbar;
+end;
+
+procedure TDarkScrollContainer.ScrollInView(Control: TControl);
+var TopAt, BottomAt, Position: Integer;
+begin
+  if (Control = nil) or (Control.Parent <> FContent) then Exit;
+  TopAt := Control.Top;
+  BottomAt := TopAt + Control.Height;
+  Position := Round(FCurrent);
+  if TopAt < Position then Position := TopAt
+  else if BottomAt > Position + ClientHeight then Position := BottomAt - ClientHeight;
+  SetScroll(Position);
 end;
 
 procedure TDarkScrollContainer.SetScroll(Value: Integer);
@@ -483,7 +538,7 @@ begin
   Value := EnsureRange(Value, 0, MaxScroll);
   FTarget := Value;
   FCurrent := Value;
-  VertScrollBar.Position := Value;
+  if FContent <> nil then FContent.Top := -Value;
   RefreshScrollbar;
 end;
 
@@ -492,7 +547,7 @@ begin
   if MaxScroll <= 0 then Exit;
   if not FAnimating then
   begin
-    FCurrent := VertScrollBar.Position;
+    FCurrent := EnsureRange(Round(FCurrent), 0, MaxScroll);
     FTarget := FCurrent;
   end;
   FTarget := EnsureRange(Round(FTarget + Delta), 0, MaxScroll);
@@ -514,15 +569,16 @@ begin
   Inc(FWheelRemainder, WheelDelta);
   Notches := FWheelRemainder div WHEEL_DELTA;
   FWheelRemainder := FWheelRemainder mod WHEEL_DELTA;
-  if Notches <> 0 then ScrollBySmooth(-Notches * Scale96ToForm(100));
+  if Notches <> 0 then ScrollBySmooth(-Notches * SafeScale(Self, 100));
 end;
 
 procedure TDarkScrollContainer.StopScroll;
 begin
   FAnimating := False;
   FTimer.Enabled := False;
-  FTarget := VertScrollBar.Position;
+  FTarget := EnsureRange(Round(FCurrent), 0, MaxScroll);
   FCurrent := FTarget;
+  if FContent <> nil then FContent.Top := -Round(FCurrent);
   RefreshScrollbar;
 end;
 
@@ -539,7 +595,7 @@ begin
     FTimer.Enabled := False;
   end;
   Position := EnsureRange(Round(FCurrent), 0, MaxScroll);
-  VertScrollBar.Position := Position;
+  if FContent <> nil then FContent.Top := -Position;
   RefreshScrollbar;
 end;
 
@@ -547,8 +603,8 @@ procedure TDarkScrollContainer.KeyDown(var Key: Word; Shift: TShiftState);
 begin
   StopScroll;
   case Key of
-    VK_UP: ScrollBySmooth(-Scale96ToForm(40));
-    VK_DOWN: ScrollBySmooth(Scale96ToForm(40));
+    VK_UP: ScrollBySmooth(-SafeScale(Self, 40));
+    VK_DOWN: ScrollBySmooth(SafeScale(Self, 40));
     VK_PRIOR: ScrollBySmooth(-ClientHeight);
     VK_NEXT: ScrollBySmooth(ClientHeight);
     VK_HOME: SetScroll(0);
@@ -573,11 +629,11 @@ begin
     ShowScrollBar(Handle, SB_VERT, False);
     ShowScrollBar(Handle, SB_HORZ, False);
   end;
-  if FOverlay <> nil then
-  begin
-    FOverlay.Visible := MaxScroll > 0;
-    FOverlay.RefreshMetrics;
-  end;
+  if FOverlay = nil then Exit;
+  FOverlay.Visible := False;
+  if (FContent = nil) or not HandleAllocated then Exit;
+  FOverlay.Visible := FContent.Height > ClientHeight;
+  if FOverlay.Visible then FOverlay.RefreshMetrics;
 end;
 
 function ApplyWindowTheme(Window: HWND; AppName, ClassNames: PWideChar): HResult; stdcall;
@@ -600,6 +656,24 @@ begin
   begin
     Child := Control.Controls[I];
     if Child is TWinControl then SetNativeTheme(TWinControl(Child), Dark);
+  end;
+end;
+
+function SafeScale(Control: TControl; Value: Integer): Integer;
+var
+  ParentControl: TControl;
+begin
+  Result := Value;
+  ParentControl := Control;
+  while ParentControl <> nil do
+  begin
+    if ParentControl is TCustomForm then
+    begin
+      if TCustomForm(ParentControl).HandleAllocated then
+        Result := Control.Scale96ToForm(Value);
+      Exit;
+    end;
+    ParentControl := ParentControl.Parent;
   end;
 end;
 

@@ -46,6 +46,7 @@ procedure PrintDocument(Doc: TPdfDocument; const Title, PrinterName: string;
 procedure PrintToDevice(Doc: TPdfDocument; const Title: string; DC: HDC;
   const Config: TPrintConfig);
 function PickPrintDevice(Owner: HWND; out Device: HDC; out Copies: Integer; out Collate: Boolean): Boolean;
+function AvailablePrinters: TStringArray;
 
 implementation
 
@@ -801,6 +802,40 @@ begin
   finally
     Source.Free;
     Q.Free;
+  end;
+end;
+
+function AvailablePrinters: TStringArray;
+type
+  PPrinterInfo4Pas = ^TPrinterInfo4Pas;
+  TPrinterInfo4Pas = packed record
+    PrinterName, ServerName: PWideChar;
+  end;
+var
+  Required, Returned: DWORD;
+  Buffer: TBytes;
+  Info: PPrinterInfo4Pas;
+  I: Integer;
+  Name: string;
+begin
+  Result := nil;
+  Required := 0;
+  Returned := 0;
+  EnumPrintersW(PRINTER_ENUM_LOCAL or PRINTER_ENUM_CONNECTIONS, nil, 4, nil, 0, @Required, @Returned);
+  if Required = 0 then Exit;
+  SetLength(Buffer, Required);
+  if not EnumPrintersW(PRINTER_ENUM_LOCAL or PRINTER_ENUM_CONNECTIONS, nil, 4,
+    @Buffer[0], Required, @Required, @Returned) then Exit;
+  Info := PPrinterInfo4Pas(@Buffer[0]);
+  for I := 0 to Integer(Returned) - 1 do
+  begin
+    Name := UTF8Encode(UnicodeString(Info^.PrinterName));
+    if Name <> '' then
+    begin
+      SetLength(Result, Length(Result) + 1);
+      Result[High(Result)] := Name;
+    end;
+    Inc(Info);
   end;
 end;
 
