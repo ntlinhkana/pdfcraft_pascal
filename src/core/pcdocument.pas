@@ -54,7 +54,7 @@ type
 
   TFormField = record
     Name, Value, ExportValue, Tooltip: string;
-    Kind, Flags: Integer;
+    Kind, Flags, AnnotationFlags: Integer;
     Bounds: TPdfRect;
     Options: TStringArray;
     Selected: TIntArray;

@@ -242,6 +242,8 @@ type
     procedure PageKey(Sender: TObject; var Key: Word; Shift: TShiftState);
     procedure UpdateStatus(const Detail: string = '');
     procedure ShowError(const Detail: string);
+    procedure ConfirmDocumentWebLink(const Address: string);
+    procedure ActivateFormButton(Session: TPdfSession; Page: Integer; const FieldName: string; X, Y: Double);
     procedure DelayInspector(Sender: TObject);
     procedure ViewerError(Sender: TObject; const Error: string);
     function ViewerActivate(Sender: TObject; Page: Integer; X, Y: Double): Boolean;
@@ -556,6 +558,14 @@ begin
   Result.OnClick := Click;
 end;
 
+function FormWidgetOnScreen(const FieldInfo: TFormField): Boolean;
+const
+  Hidden = $02;
+  NoView = $20;
+begin
+  Result := (FieldInfo.AnnotationFlags and (1 or Hidden or NoView)) = 0;
+end;
+
 function ToolLabel(Action: TDesktopAction; Mode: TToolMode): string; forward;
 function ToolGlyph(Action: TDesktopAction): Word; forward;
 function ToolTone(Action: TDesktopAction; Dark: Boolean): TColor; forward;
@@ -620,6 +630,7 @@ begin
   FCommentScan.Free;
   FFillDraft.Free;
   FreeAndNil(FInlineText);
+  FreeAndNil(FEditPanel);
   FreeAndNil(FViewer);
   FreeAndNil(FGrid);
   FreeAndNil(FThumbs);
@@ -3191,7 +3202,11 @@ begin
     try
       FFields.Clear;
       for I := 0 to High(FFormItems) do
-        FFields.Items.Add(FFormItems[I].Name + UTF8String('  ·  ') + FFormItems[I].Value);
+      begin
+        if FormWidgetOnScreen(FFormItems[I]) then DisplayText := FFormItems[I].Value
+        else DisplayText := 'Hidden on screen';
+        FFields.Items.Add(FFormItems[I].Name + UTF8String('  ·  ') + DisplayText);
+      end;
       if Selected < FFields.Count then FFields.ItemIndex := Selected;
     finally
       FFields.Items.EndUpdate;
@@ -4299,6 +4314,7 @@ var
 begin
   if not (pcForm in ActiveSession.Doc.Access.Allowed) then Exit;
   if FieldInfo.Name = '' then raise EPdf.Create('The form field does not have a name');
+  if not FormWidgetOnScreen(FieldInfo) then raise EPdf.Create('This form field is hidden on screen');
   if (FieldInfo.Flags and 1) <> 0 then raise EPdf.Create('This form field is read-only');
   Value := FieldInfo.Value;
   case FieldInfo.Kind of
@@ -4345,14 +4361,82 @@ begin
   UpdateStatus('Updated ' + FieldInfo.Name);
 end;
 
+procedure TMainWindow.ConfirmDocumentWebLink(const Address: string);
+var
+  Url: UnicodeString;
+  SchemeEnd: Integer;
+  Ch: WideChar;
+begin
+  if SameText(Copy(Address, 1, 8), 'https://') then SchemeEnd := 8
+  else if SameText(Copy(Address, 1, 7), 'http://') then SchemeEnd := 7
+  else raise EPdf.Create('This document link must use http or https');
+  Url := UTF8Decode(Address);
+  if (Length(Url) <= SchemeEnd) or (Length(Url) > 2048) then
+    raise EPdf.Create('This document has an invalid web address');
+  if Url[SchemeEnd + 1] in ['/', '?', '#'] then
+    raise EPdf.Create('This document link is missing a host');
+  for Ch in Url do
+    case Ord(Ch) of
+      0..32, 34, 92, 127..160, $1680, $2000..$200F, $2028..$202F, $205F..$2069, $3000, $FEFF:
+        raise EPdf.Create('This document link contains an invalid character');
+    end;
+  if ConfirmPdfAction(Self, 'Open web link', 'Open this address in your browser?' + LineEnding + Address,
+    'Open link', 'Cancel', False, FTheme) = mrYes then
+    if PtrUInt(ShellExecuteW(Handle, 'open', PWideChar(Url), nil, nil, SW_SHOWNORMAL)) <= 32 then
+      raise EPdf.Create('Windows could not open the link');
+end;
+
+procedure TMainWindow.ActivateFormButton(Session: TPdfSession; Page: Integer;
+  const FieldName: string; X, Y: Double);
+var
+  Button: TPdfFormButtonAction;
+  Arguments: TJSONObject;
+begin
+  if not ReadFormButtonAction(Session.Doc, Page, FieldName, X, Y, Button) then Exit;
+  try
+    case Button.Kind of
+      pbaReset:
+        begin
+          Session.Doc.Require(pcForm);
+          if ConfirmPdfAction(Self, 'Reset form fields', 'Restore the fields this button controls to their defaults?',
+            'Reset fields', 'Cancel', False, FTheme) <> mrYes then Exit;
+          Arguments := TJSONObject.Create(['doc', Session.Number]);
+          if Button.Fields <> nil then
+          begin
+            Arguments.Add('fields', Button.Fields);
+            Button.Fields := nil;
+          end;
+          Apply('form_reset', Arguments);
+        end;
+      pbaGoTo: ViewerNavigate(FViewer, Button.Page);
+      pbaUri: ConfirmDocumentWebLink(Button.Value);
+      pbaNamed:
+        case Button.Value of
+          'Print':
+            begin
+              Session.Doc.Require(pcPrint);
+              DispatchAction(daPrint);
+            end;
+          'SaveAs': DispatchAction(daSaveAs);
+          'FirstPage': ViewerNavigate(FViewer, 1);
+          'LastPage': ViewerNavigate(FViewer, Session.Doc.PageCount);
+          'NextPage': ViewerNavigate(FViewer, Page + 1);
+          'PrevPage': ViewerNavigate(FViewer, Page - 1);
+          else UpdateStatus('This form button requests an unsupported command: ' + Button.Value);
+        end;
+      pbaUnsupported: UpdateStatus('This form button uses an unsupported action: ' + Button.Value);
+    end;
+  finally
+    Button.Fields.Free;
+  end;
+end;
+
 function TMainWindow.ViewerActivate(Sender: TObject; Page: Integer; X, Y: Double): Boolean;
 var
   Destination: TPdfDestination;
   F: TFormField;
   S: TPdfSession;
   Url: string;
-  ResetFields: TJSONArray;
-  Arguments: TJSONObject;
 begin
   Result := False;
   S := ActiveSession;
@@ -4367,34 +4451,15 @@ begin
   end;
   if Url <> '' then
   begin
-    if MessageDlg('Open this link in your browser?' + LineEnding + Url, mtConfirmation,
-      [mbYes, mbNo], 0) = mrYes then
-      if PtrUInt(ShellExecuteW(Handle, 'open', PWideChar(UTF8Decode(Url)), nil, nil, SW_SHOWNORMAL)) <= 32 then
-        raise EPdf.Create('Windows could not open the link');
+    ConfirmDocumentWebLink(Url);
     Exit(True);
   end;
   for F in S.Doc.FormFields(Page) do
-    if (F.Kind in [1..7]) and (X >= F.Bounds.Left) and (X <= F.Bounds.Right) and
+    if FormWidgetOnScreen(F) and (F.Kind in [1..7]) and (X >= F.Bounds.Left) and (X <= F.Bounds.Right) and
       (Y >= F.Bounds.Bottom) and (Y <= F.Bounds.Top) then
     begin
       FViewer.Page := Page;
-      if (F.Kind = 1) and TryResetFormButton(S.Doc, Page, F.Name, X, Y, ResetFields) then
-      begin
-        try
-          S.Doc.Require(pcForm);
-          if ConfirmPdfAction(Self, 'Reset form fields', 'Restore the fields this button controls to their defaults?',
-            'Reset fields', 'Cancel', False, FTheme) <> mrYes then Exit(True);
-          Arguments := TJSONObject.Create(['doc', S.Number]);
-          if ResetFields <> nil then
-          begin
-            Arguments.Add('fields', ResetFields);
-            ResetFields := nil;
-          end;
-          Apply('form_reset', Arguments);
-        finally
-          ResetFields.Free;
-        end;
-      end
+      if F.Kind = 1 then ActivateFormButton(S, Page, F.Name, X, Y)
       else if (F.Kind = 7) and (F.Value = '') then EditSignature(daSignCertificate, F.Name)
       else if F.Kind in [2..6] then EditField(Page, F);
       Exit(True);

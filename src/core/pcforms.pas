@@ -7,6 +7,14 @@ interface
 uses SysUtils, fpjson, pcbase, pcdocument, pcqpdf, pcqpdfapi;
 
 type
+  TPdfFormButtonKind = (pbaUnsupported, pbaReset, pbaNamed, pbaGoTo, pbaUri);
+  TPdfFormButtonAction = record
+    Kind: TPdfFormButtonKind;
+    Fields: TJSONArray; // Owned by the caller; nil for an unrestricted reset.
+    Value: string;
+    Page: Integer;
+  end;
+
   TFormDefinition = record
     Name, Kind, Initial, LabelText: string;
     Choices: TStringArray;
@@ -17,13 +25,14 @@ type
 function CreateFormField(Doc: TPdfDocument; Page: Integer; const Definition: TFormDefinition): TBytes;
 function ExportFormData(Doc: TPdfDocument): TJSONObject;
 function ImportFormData(Doc: TPdfDocument; Values: TJSONObject): TBytes;
-function TryResetFormButton(Doc: TPdfDocument; Page: Integer; const Name: string; X, Y: Double; out Fields: TJSONArray): Boolean;
+function ReadFormButtonAction(Doc: TPdfDocument; Page: Integer; const Name: string; X, Y: Double;
+  out Action: TPdfFormButtonAction): Boolean;
 function FullFieldName(Q: TQPdf; Widget: TQObj): string;
 function FormFieldCount(Doc: TPdfDocument): Integer;
 
 implementation
 
-uses Classes, Math, StrUtils, pcedits, pcformappearance;
+uses Classes, Math, StrUtils, pcedits, pcpages, pcformappearance;
 
 function WalkFields(Q: TQPdf; Names: TStrings): Integer;
 var
@@ -537,15 +546,16 @@ begin
   end;
 end;
 
-function TryResetFormButton(Doc: TPdfDocument; Page: Integer; const Name: string; X, Y: Double; out Fields: TJSONArray): Boolean;
+function ReadFormButtonAction(Doc: TPdfDocument; Page: Integer; const Name: string; X, Y: Double;
+  out Action: TPdfFormButtonAction): Boolean;
 var
   Q: TQPdf;
-  Annots, Widget, Holder, Box, Action: TQObj;
+  Annots, Widget, Holder, Box, Entry, Dest: TQObj;
   I, J: Integer;
   X1, Y1, X2, Y2: Double;
 begin
   Result := False;
-  Fields := nil;
+  Action := Default(TPdfFormButtonAction);
   if Name = '' then Exit;
   Q := Doc.OpenObjects;
   try
@@ -553,7 +563,9 @@ begin
     for I := 0 to Q.Count(Annots) - 1 do
     begin
       Widget := Q.Item(Annots, I);
-      if (Q.NameValue(Q.Key(Widget, '/Subtype')) <> '/Widget') or (FullFieldName(Q, Widget) <> Name) then Continue;
+      if (Q.NameValue(Q.Key(Widget, '/Subtype')) <> '/Widget') or
+        ((Q.IntegerValue(Q.Key(Widget, '/F')) and (1 or 2 or 32)) <> 0) or
+        (FullFieldName(Q, Widget) <> Name) then Continue;
       Box := Q.Key(Widget, '/Rect');
       if Q.Count(Box) <> 4 then Continue;
       X1 := Q.NumberValue(Q.Item(Box, 0));
@@ -564,14 +576,37 @@ begin
       Holder := Widget;
       for J := 1 to 64 do
       begin
-        Action := Q.Key(Holder, '/A');
-        if Q.IsNull(Action) then Action := Q.Key(Q.Key(Holder, '/AA'), '/U');
-        if not Q.IsNull(Action) then Break;
+        Entry := Q.Key(Holder, '/A');
+        if Q.IsNull(Entry) then Entry := Q.Key(Q.Key(Holder, '/AA'), '/U');
+        if not Q.IsNull(Entry) then Break;
         Holder := Q.Key(Holder, '/Parent');
         if not Q.IsDict(Holder) then Break;
       end;
-      if Q.NameValue(Q.Key(Action, '/S')) <> '/ResetForm' then Exit;
-      Fields := ResetTargets(Q, Action);
+      if not Q.IsDict(Entry) then Exit;
+      Action.Value := Q.TextValue(Q.Key(Entry, '/S'));
+      case Action.Value of
+        'ResetForm':
+          begin
+            Action.Kind := pbaReset;
+            Action.Fields := ResetTargets(Q, Entry);
+          end;
+        'Named':
+          begin
+            Action.Value := Q.TextValue(Q.Key(Entry, '/N'));
+            if Action.Value <> '' then Action.Kind := pbaNamed;
+          end;
+        'GoTo':
+          begin
+            Dest := Q.Key(Entry, '/D');
+            if Q.IsArray(Dest) then Action.Page := PhysicalDestinationPage(Q, Dest);
+            if Action.Page > 0 then Action.Kind := pbaGoTo;
+          end;
+        'URI':
+          begin
+            Action.Value := Q.TextValue(Q.Key(Entry, '/URI'));
+            if Action.Value <> '' then Action.Kind := pbaUri;
+          end;
+      end;
       Exit(True);
     end;
   finally

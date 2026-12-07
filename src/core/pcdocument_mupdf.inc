@@ -421,6 +421,7 @@ function TPdfDocument.FormFields(Index: Integer): TFormFields;
 var
   Count: SizeUInt;
   Items: PPCMField;
+  AnnotationFlags: PLongInt;
   I, J, Selected: Integer;
   Source: PPCMField;
   Failure: TPCMError;
@@ -428,7 +429,8 @@ begin
   Result := nil;
   EnterCriticalSection(FMuLock);
   try
-    PCMCheck(PCMPageFields(RequireMuPage(Index), Items, Count, Failure), Failure, 'Read page form fields');
+    PCMCheck(PCMPageFieldsWithFlags(RequireMuPage(Index), Items, AnnotationFlags, Count, Failure),
+      Failure, 'Read page form fields');
     SetLength(Result, Count);
     for I := 0 to High(Result) do
     begin
@@ -440,6 +442,7 @@ begin
       Result[I].Bounds := PCMRect(Source^.Bounds);
       Result[I].Kind := Source^.Kind;
       Result[I].Flags := Source^.Flags;
+      Result[I].AnnotationFlags := AnnotationFlags[I];
       SetLength(Result[I].Options, Source^.OptionCount);
       SetLength(Result[I].Selected, Source^.OptionCount);
       Selected := 0;

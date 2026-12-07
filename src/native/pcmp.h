@@ -166,6 +166,10 @@ PCM_API int PCM_CALL pcm_page_link(pcm_page *page, double x, double y,
     pcm_destination *destination, const char **uri, pcm_error *error);
 PCM_API int PCM_CALL pcm_page_fields(pcm_page *page, const pcm_field **items,
     size_t *count, pcm_error *error);
+/* Both arrays have count entries and remain valid until the page is dropped.
+   annotation_flags contains each widget's /F flags. pcm_field.flags is /Ff. */
+PCM_API int PCM_CALL pcm_page_fields_with_flags(pcm_page *page, const pcm_field **items,
+    const int32_t **annotation_flags, size_t *count, pcm_error *error);
 PCM_API int PCM_CALL pcm_page_fill_candidate(pcm_page *page, double x, double y,
     int32_t *found, pcm_error *error);
 PCM_API int PCM_CALL pcm_doc_attachment_count(pcm_doc *doc, size_t *count, pcm_error *error);

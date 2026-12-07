@@ -143,6 +143,8 @@ var
     out Error: TPCMError): LongInt; cdecl;
   PCMPageFields: function(Page: Pointer; out Items: PPCMField; out Count: SizeUInt;
     out Error: TPCMError): LongInt; cdecl;
+  PCMPageFieldsWithFlags: function(Page: Pointer; out Items: PPCMField; out AnnotationFlags: PLongInt; out Count: SizeUInt;
+    out Error: TPCMError): LongInt; cdecl;
   PCMPageFillCandidate: function(Page: Pointer; X, Y: Double; out Found: LongInt;
     out Error: TPCMError): LongInt; cdecl;
   PCMDocAttachmentCount: function(Doc: Pointer; out Count: SizeUInt;
@@ -205,6 +207,7 @@ begin
       Bind(Pending, PCMDocNamedPage, 'pcm_doc_named_page');
       Bind(Pending, PCMPageLink, 'pcm_page_link');
       Bind(Pending, PCMPageFields, 'pcm_page_fields');
+      Bind(Pending, PCMPageFieldsWithFlags, 'pcm_page_fields_with_flags');
       Bind(Pending, PCMPageFillCandidate, 'pcm_page_fill_candidate');
       Bind(Pending, PCMDocAttachmentCount, 'pcm_doc_attachment_count');
       Bind(Pending, PCMDocAttachmentName, 'pcm_doc_attachment_name');

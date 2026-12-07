@@ -4,7 +4,7 @@ unit pcocr;
 
 interface
 
-uses SysUtils, Windows, Types, pcbase, pcdocument, pcedits, pctessapi;
+uses SysUtils, Windows, Types, pcbase, pcdocument, pcedits, pcqpdf, pctessapi;
 
 type
   TOcrOptions = record
@@ -38,8 +38,12 @@ type
     FCancel: TTessCancel;
     FCancelState: Pointer;
     FRenderCancel: THandle;
+    FArtwork: TQPdf;
+    FArtworkBytes: TBytes;
+    FArtworkPassword: UTF8String;
     procedure CheckCancelled;
     procedure Binarize(var Samples: TBytes; Width, Height: Integer);
+    function RenderScale(Doc: TPdfDocument; Page: Integer; const Size: TPageSize): Double;
   public
     constructor Create(const Options: TOcrOptions; Cancel: TTessCancel = nil;
       CancelState: Pointer = nil; RenderCancel: THandle = 0);
@@ -58,7 +62,7 @@ function EditableOcrPdf(Doc: TPdfDocument; const Pages: TOcrPages): TBytes;
 
 implementation
 
-uses Classes, Math, FGL, pcqpdf, pcqpdfapi, pcpages, pcgeometry, pcoutlinefonts;
+uses Classes, Math, FGL, pcqpdfapi, pcpages, pcgeometry, pcoutlinefonts, pcartwork;
 
 type
   TGrayImage = record
@@ -77,6 +81,7 @@ const
   MaxOcrWords = 100000;
   MaxScanPixels = 14500000;
   MaxScanSide = 20000;
+  A4LongSide = 842.0; // points
   GlyphsPerLeaf = 16;
 
 function DefaultOcrOptions: TOcrOptions;
@@ -194,9 +199,60 @@ end;
 
 destructor TOcrEngine.Destroy;
 begin
+  FArtwork.Free;
   if FOrientation <> nil then TessBaseAPIDelete(FOrientation);
   if FApi <> nil then TessBaseAPIDelete(FApi);
   inherited Destroy;
+end;
+
+function TOcrEngine.RenderScale(Doc: TPdfDocument; Page: Integer; const Size: TPageSize): Double;
+var
+  Images: TPageArtworkSources;
+  Image: TPageArtworkSource;
+  Display, Matrix: TPdfAffine;
+  NativeScale, SheetScale, Width, Height: Double;
+  InlineImages: Integer;
+begin
+  Result := FOptions.DPI / 72.0;
+  try
+    if (FArtwork = nil) or (Pointer(FArtworkBytes) <> Pointer(Doc.Bytes)) or
+      (FArtworkPassword <> Doc.Password) then
+    begin
+      FreeAndNil(FArtwork);
+      FArtworkBytes := nil;
+      FArtworkPassword := '';
+      FArtwork := Doc.OpenObjects;
+      FArtworkBytes := Doc.Bytes;
+      FArtworkPassword := Doc.Password;
+    end;
+    try
+      Images := PageArtworkSources(FArtwork, FArtwork.Page(Page), InlineImages);
+    finally
+      qpdf_oh_release_all(FArtwork.Handle);
+    end;
+  except
+    // A page that renders can still have content the artwork editor cannot inspect.
+    on EPdf do Exit;
+  end;
+  if (Length(Images) = 0) or (InlineImages <> 0) then Exit;
+  Display := Doc.DisplayMatrix(Page);
+  NativeScale := 0;
+  for Image in Images do
+  begin
+    // A form can contain an image with a higher sampling density.
+    if Image.IsForm then Exit;
+    if (Image.PixelWidth <= 1) or (Image.PixelHeight <= 1) then Continue;
+    Matrix := Compose(Display, Image.Placement);
+    Width := Hypot(Matrix.A, Matrix.B);
+    Height := Hypot(Matrix.C, Matrix.D);
+    if IsNan(Width) or IsInfinite(Width) or IsNan(Height) or IsInfinite(Height) then Exit;
+    NativeScale := Max(NativeScale, Max(Image.PixelWidth / Max(Width, 0.000001),
+      Image.PixelHeight / Max(Height, 0.000001)));
+  end;
+  if NativeScale <= 0 then Exit;
+  // Some scans use the image's pixel dimensions as the PDF page box.
+  SheetScale := Min(1.0, A4LongSide / Max(Size.Width, Size.Height));
+  Result := EnsureRange(NativeScale, SheetScale, Result * SheetScale);
 end;
 
 function Grayscale(const P: TPixels): TGrayImage;
@@ -547,7 +603,8 @@ begin
   Size := Doc.PageSize(Page);
   if IsNan(Size.Width) or IsNan(Size.Height) or IsInfinite(Size.Width) or IsInfinite(Size.Height) or
     (Size.Width <= 0) or (Size.Height <= 0) then raise EPdf.Create('Page dimensions are invalid for OCR');
-  Scale := Min(FOptions.DPI / 72, Sqrt(MaxScanPixels / (Size.Width * Size.Height)));
+  Scale := Min(RenderScale(Doc, Page, Size), Sqrt(MaxScanPixels / (Size.Width * Size.Height)));
+  CheckCancelled;
   Scale := Min(Scale, MaxScanSide / Max(Size.Width, Size.Height));
   Width := Max(1, Round(Size.Width * Scale));
   Height := Max(1, Round(Size.Height * Scale));

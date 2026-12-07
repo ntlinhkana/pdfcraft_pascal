@@ -36,7 +36,9 @@ static void clear_fields(pcm_page *page)
         fz_free(page->doc->ctx, (pcm_field_option *)page->fields[i].options);
     }
     fz_free(page->doc->ctx, page->fields);
+    fz_free(page->doc->ctx, page->field_annotation_flags);
     page->fields = NULL;
+    page->field_annotation_flags = NULL;
     page->field_count = 0;
 }
 
@@ -310,7 +312,9 @@ int PCM_CALL pcm_page_fields(pcm_page *page, const pcm_field **items,
                     if (capacity > MAX_PAGE_FIELDS)
                         capacity = MAX_PAGE_FIELDS;
                     page->fields = fz_realloc_array(ctx, page->fields, capacity, pcm_field);
+                    page->field_annotation_flags = fz_realloc_array(ctx, page->field_annotation_flags, capacity, int32_t);
                 }
+                page->field_annotation_flags[page->field_count] = pdf_annot_flags(ctx, widget);
                 item = &page->fields[page->field_count++];
                 memset(item, 0, sizeof(*item));
                 read_field(ctx, widget, item);
@@ -325,6 +329,21 @@ int PCM_CALL pcm_page_fields(pcm_page *page, const pcm_field **items,
     *items = page->fields;
     *count = page->field_count;
     return PCM_OK;
+}
+
+int PCM_CALL pcm_page_fields_with_flags(pcm_page *page, const pcm_field **items,
+    const int32_t **annotation_flags, size_t *count, pcm_error *error)
+{
+    if (!annotation_flags) {
+        if (items) *items = NULL;
+        if (count) *count = 0;
+        return fail(error, PCM_INVALID, "A widget annotation flag output is required");
+    }
+    *annotation_flags = NULL;
+    int status = pcm_page_fields(page, items, count, error);
+    if (status == PCM_OK)
+        *annotation_flags = page->field_annotation_flags;
+    return status;
 }
 
 int PCM_CALL pcm_page_fill_candidate(pcm_page *page, double x, double y,

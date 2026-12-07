@@ -4,13 +4,14 @@ unit pcartwork;
 
 interface
 
-uses SysUtils, pcbase, pcdocument, pcqpdf, pcqpdfapi;
+uses SysUtils, pcbase, pcdocument, pcqpdf, pcqpdfapi, pcgeometry;
 
 type
   TPageArtworkSource = record
     ObjectRef: TQObj;
     Name: string;
     Bounds, UnclippedBounds: TPdfRect;
+    Placement: TPdfAffine;
     PixelWidth, PixelHeight: Integer;
     IsForm, Cropped: Boolean;
   end;
@@ -18,11 +19,13 @@ type
 
 function EditPageArtwork(Doc: TPdfDocument; Page, Number: Integer; const Edit: TArtworkEdit): TBytes;
 function ArtworkResourceNames(Doc: TPdfDocument; Page, Expected: Integer): TStringArray;
-function PageArtworkSources(Q: TQPdf; Page: TQObj): TPageArtworkSources;
+function PageArtworkSources(Q: TQPdf; Page: TQObj): TPageArtworkSources; overload;
+function PageArtworkSources(Q: TQPdf; Page: TQObj;
+  out InlineImages: Integer): TPageArtworkSources; overload;
 
 implementation
 
-uses Classes, Math, pcgeometry, pcpdfsyntax, pccontent;
+uses Classes, Math, pcpdfsyntax, pccontent;
 
 type
   TPlacement = record
@@ -404,6 +407,7 @@ begin
     end;
   end;
   if not HasArea(Bounds) then Exit;
+  Result.Placement := M;
   Bounds := MapBox(M, Bounds);
   Result.UnclippedBounds := Bounds;
   if Placement.HasCrop then Bounds := IntersectBox(Bounds, MapBox(Local, Placement.Crop));
@@ -412,8 +416,16 @@ end;
 
 function PageArtworkSources(Q: TQPdf; Page: TQObj): TPageArtworkSources;
 var
+  InlineImages: Integer;
+begin
+  Result := PageArtworkSources(Q, Page, InlineImages);
+end;
+
+function PageArtworkSources(Q: TQPdf; Page: TQObj;
+  out InlineImages: Integer): TPageArtworkSources;
+var
   Items: TPlacements;
-  I, InlineImages: Integer;
+  I: Integer;
 begin
   Items := EnumerateArtwork(Q, Page, Q.PageProgram(Page), InlineImages);
   Result := nil;

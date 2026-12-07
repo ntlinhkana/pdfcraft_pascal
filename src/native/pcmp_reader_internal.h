@@ -40,6 +40,7 @@ struct pcm_page {
     int has_text, has_fields, has_links;
     fz_link *links;
     pcm_field *fields;
+    int32_t *field_annotation_flags;
     size_t field_count;
 };
 
