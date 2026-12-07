@@ -16,7 +16,6 @@ var
   TwoPaged, LayoutGiven, DefaultGiven, EndOfOptions: Boolean;
   Layout, DefaultLayout: TViewLayout;
   Value, TokenFile, StartupPhase: string;
-  CrashLog: TextFile;
 
 function OptionValue(const Flag: string): string;
 begin
@@ -101,16 +100,6 @@ begin
   except
     on E: Exception do
     begin
-      try
-        AssignFile(CrashLog, ExpandFileName(AppFolder + '..\\startup-crash.log'));
-        Rewrite(CrashLog);
-        DumpExceptionBackTrace(CrashLog);
-        WriteLn(CrashLog, StartupPhase);
-        WriteLn(CrashLog, E.ClassName + ': ' + E.Message);
-        CloseFile(CrashLog);
-      except
-        on ELog: Exception do ;
-      end;
       MessageDlg('PdfCraft-Pas', 'Startup failed while ' + StartupPhase + LineEnding +
         E.ClassName + ': ' + E.Message, mtError, [mbOK], 0);
       ExitCode := 1;

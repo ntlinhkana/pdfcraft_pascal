@@ -32,6 +32,7 @@ type
     FCommandScroll: TDarkScrollContainer;
     FCommandButtons: array of TChromeButton;
     FSelectedId: Integer;
+    FToggle, FEarlier, FLater: TChromeButton;
     FOnChanged: TNotifyEvent;
     function CanPin(Id: Integer): Boolean;
     function UserIndex(Id: Integer): Integer;
@@ -47,6 +48,8 @@ type
     procedure DropTool(Id: Integer; FromRail: Boolean; const At: TPoint);
     procedure CommitDrop(var Message: TLMessage); message ToolbarDropMessage;
     procedure ToggleEditor(Sender: TObject);
+    procedure ToggleTool(Sender: TObject);
+    procedure MoveTool(Sender: TObject);
     procedure RestoreDefaults(Sender: TObject);
     procedure Pin(Id, BeforeIndex: Integer);
     procedure Unpin(Id: Integer);
@@ -450,9 +453,22 @@ begin
   Footer.Height := Scale96ToForm(76);
   Footer.BevelOuter := bvNone;
   Footer.ParentBackground := False;
+  FToggle := AddButton(Footer, 'Pin tool', @ToggleTool);
+  FToggle.Style := cbOutline;
+  FToggle.SetBounds(0, Scale96ToForm(4), Scale96ToForm(118), Scale96ToForm(32));
+  FEarlier := AddButton(Footer, 'Move tool up', @MoveTool);
+  FEarlier.Glyph := IconChevronUp;
+  FEarlier.IconOnly := True;
+  FEarlier.Tag := -1;
+  FEarlier.SetBounds(Scale96ToForm(122), Scale96ToForm(4), Scale96ToForm(32), Scale96ToForm(32));
+  FLater := AddButton(Footer, 'Move tool down', @MoveTool);
+  FLater.Glyph := IconChevronDown;
+  FLater.IconOnly := True;
+  FLater.Tag := 1;
+  FLater.SetBounds(Scale96ToForm(158), Scale96ToForm(4), Scale96ToForm(32), Scale96ToForm(32));
   Reset := AddButton(Footer, 'Restore Defaults', @RestoreDefaults);
-  Reset.Style := cbPill;
-  Reset.SetBounds(0, Scale96ToForm(12), Scale96ToForm(146), Scale96ToForm(34));
+  Reset.Style := cbOutline;
+  Reset.SetBounds(0, Scale96ToForm(41), Scale96ToForm(146), Scale96ToForm(32));
   FCommandScroll := TDarkScrollContainer.Create(FEditor);
   FCommandScroll.Parent := FEditor;
   FCommandScroll.Align := alClient;
@@ -469,32 +485,15 @@ begin
 end;
 
 procedure TQuickToolbar.ShowEditor;
-var Log: TextFile;
 begin
   if not Visible then Exit;
-  try
-    if FEditor = nil then MakeEditor;
-    PositionAt(Left, Top, Parent.ClientHeight - Top - Scale96ToForm(6), Parent.ClientWidth - Left);
-    RebuildList(-1);
-    FEditor.Visible := True;
-    FEditor.BringToFront;
-    FGear.Selected := True;
-    if FSearch.CanFocus then FSearch.SetFocus;
-  except
-    on E: Exception do
-    begin
-      try
-        AssignFile(Log, ExpandFileName(AppFolder + '..\\toolbar-crash.log'));
-        Rewrite(Log);
-        DumpExceptionBackTrace(Log);
-        WriteLn(Log, E.ClassName + ': ' + E.Message);
-        CloseFile(Log);
-      except
-        on ELog: Exception do ;
-      end;
-      raise;
-    end;
-  end;
+  if FEditor = nil then MakeEditor;
+  PositionAt(Left, Top, Parent.ClientHeight - Top - Scale96ToForm(6), Parent.ClientWidth - Left);
+  RebuildList(-1);
+  FEditor.Visible := True;
+  FEditor.BringToFront;
+  FGear.Selected := True;
+  if FSearch.CanFocus then FSearch.SetFocus;
 end;
 
 procedure TQuickToolbar.CloseEditor(Sender: TObject);
@@ -523,7 +522,7 @@ begin
   if FCommandScroll = nil then Exit;
   Query := UTF8Encode(UnicodeLowerCase(UTF8Decode(Trim(FSearch.Text))));
   FSelectedId := -1;
-  while FCommandScroll.Content.ControlCount > 0 do FCommandScroll.Content.Controls[0].Free;
+  while FCommandScroll.ControlCount > 0 do FCommandScroll.Controls[0].Free;
   SetLength(FCommandButtons, 0);
   Sections := TStringList.Create;
   try
@@ -544,7 +543,7 @@ begin
         if not HasSection then
         begin
           Header := TLabel.Create(FEditor);
-          Header.Parent := FCommandScroll.Content;
+          Header.Parent := FCommandScroll;
           Header.Caption := Section;
           Header.Font.Style := [fsBold];
           Header.Font.Color := FTheme.Muted;
@@ -555,7 +554,7 @@ begin
         end;
         Button := TToolbarButton.Create(FEditor);
         TToolbarButton(Button).FToolbar := Self;
-        Button.Parent := FCommandScroll.Content;
+        Button.Parent := FCommandScroll;
         Button.Action := nil;
         Button.Enabled := Command.Action.Enabled;
         Button.Caption := Command.LabelText;
@@ -564,7 +563,7 @@ begin
         Button.ShowHint := True;
         Button.Glyph := Command.Glyph;
         Button.IconOnly := False;
-        Button.Style := cbPlain;
+        Button.Style := cbCard;
         ShortcutLabel := Command.Shortcut;
         if UserIndex(I) >= 0 then ShortcutLabel := 'Pinned'
         else if not CanPin(I) then ShortcutLabel := 'On toolbar';
@@ -617,10 +616,17 @@ end;
 
 procedure TQuickToolbar.SelectCommand(Id: Integer);
 var
+  At: Integer;
   Button: TChromeButton;
 begin
   FSelectedId := Id;
   for Button in FCommandButtons do Button.Selected := Button.Tag = Id;
+  At := UserIndex(Id);
+  if At < 0 then FToggle.Caption := 'Pin tool' else FToggle.Caption := 'Remove tool';
+  if AccessibilityReady(FToggle) then FToggle.AccessibleName := FToggle.Caption;
+  FToggle.Enabled := CanPin(Id);
+  FEarlier.Enabled := At > 0;
+  FLater.Enabled := (At >= 0) and (At < High(FPinned));
 end;
 
 procedure TQuickToolbar.FilterChanged(Sender: TObject);
@@ -666,6 +672,29 @@ begin
     end;
     if (Step < 0) and FSearch.CanFocus then FSearch.SetFocus;
   end;
+end;
+
+procedure TQuickToolbar.ToggleTool(Sender: TObject);
+var
+  Id: Integer;
+begin
+  Id := Selection;
+  if Id < 0 then Exit;
+  if UserIndex(Id) >= 0 then Unpin(Id) else Pin(Id, Length(FPinned));
+end;
+
+procedure TQuickToolbar.MoveTool(Sender: TObject);
+var
+  Id, At, Next: Integer;
+begin
+  Id := Selection;
+  At := UserIndex(Id);
+  if At < 0 then Exit;
+  Next := At + TControl(Sender).Tag;
+  if (Next < 0) or (Next > High(FPinned)) then Exit;
+  FPinned[At] := FPinned[Next];
+  FPinned[Next] := Id;
+  Changed(Id);
 end;
 
 procedure TQuickToolbar.RestoreDefaults(Sender: TObject);
