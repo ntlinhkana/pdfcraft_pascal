@@ -26,7 +26,6 @@ type
     Secret, Locked: Boolean;
   end;
   TDialogFields = array of TDialogField;
-  TPickSourceFiles = function(Multi: Boolean; out Files: TStringArray): Boolean of object;
 
 function Field(const LabelText, Value: string; Secret: Boolean = False;
   Locked: Boolean = False): TDialogField;
@@ -50,8 +49,6 @@ function WaitForPdfWork(Owner: TForm; const Theme: TChromeTheme; Poll: TValidati
 function RecoverChangesDialog(Owner: TForm; const DocumentTitle: string): Boolean;
 function ConfirmPdfAction(Owner: TForm; const Title, Detail, MainLabel, SecondLabel: string;
   IncludeCancel: Boolean; const Theme: TChromeTheme): Integer;
-function CombineFilesDialog(Owner: TForm; const Theme: TChromeTheme; PickFiles: TPickSourceFiles;
-  out Files: TStringArray): Boolean;
 function CommandPalette(Owner: TForm; const Items: TPaletteItems; const Theme: TChromeTheme;
   Dark: Boolean; TopOffset: Integer; out Choice: Integer): Boolean;
 function PropertiesDialog(Owner: TForm; Info: TJSONObject; Editable: Boolean;
@@ -79,24 +76,6 @@ type
   TPdfTextEditForm = class(TModalLayoutForm)
   protected
     procedure KeyDown(var Key: Word; Shift: TShiftState); override;
-  end;
-
-  TCombineFilesForm = class(TForm)
-  private
-    FFiles: TListBox;
-    FPath: TEdit;
-    FPathStatus: TLabel;
-    FPick: TPickSourceFiles;
-    FAdd, FEarlier, FLater, FRemove, FCombine: TButton;
-    procedure AddFiles(Sender: TObject);
-    procedure AddPath(Sender: TObject);
-    procedure PathKey(Sender: TObject; var Key: Word; Shift: TShiftState);
-    procedure MoveFile(Sender: TObject);
-    procedure RemoveFile(Sender: TObject);
-    procedure SelectionChanged(Sender: TObject; User: Boolean);
-    procedure UpdateButtons;
-  public
-    constructor CreateCombine(AOwner: TForm; const Theme: TChromeTheme; PickFiles: TPickSourceFiles);
   end;
 
   TSavePathForm = class(TForm)
@@ -451,165 +430,6 @@ begin
   Result.ModalResult := ModalCode;
   Result.Default := ModalCode = mrOk;
   Result.Cancel := ModalCode = mrCancel;
-end;
-
-constructor TCombineFilesForm.CreateCombine(AOwner: TForm; const Theme: TChromeTheme; PickFiles: TPickSourceFiles);
-var
-  PathLabel: TLabel;
-  AddPathButton: TButton;
-
-  function SourceButton(const LabelText: string; X, Width: Integer; Handler: TNotifyEvent): TButton;
-  begin
-    Result := TButton.Create(Self);
-    Result.Parent := Self;
-    Result.Caption := LabelText;
-    Result.SetBounds(X, 13, Width, 30);
-    Result.OnClick := Handler;
-  end;
-
-begin
-  inherited CreateNew(AOwner);
-  FPick := PickFiles;
-  Caption := 'Combine files';
-  Position := poOwnerFormCenter;
-  BorderStyle := bsDialog;
-  ClientWidth := 660;
-  ClientHeight := 400;
-  Font.Assign(AOwner.Font);
-  Color := Theme.Surface;
-  Font.Color := Theme.Text;
-  FAdd := SourceButton('Add files…', 16, 106, @AddFiles);
-  FEarlier := SourceButton('Move earlier', 130, 104, @MoveFile);
-  FEarlier.Tag := -1;
-  FLater := SourceButton('Move later', 242, 94, @MoveFile);
-  FLater.Tag := 1;
-  FRemove := SourceButton('Remove', 344, 82, @RemoveFile);
-  PathLabel := TLabel.Create(Self);
-  PathLabel.Parent := Self;
-  PathLabel.Caption := 'File path';
-  PathLabel.SetBounds(16, 57, 65, 20);
-  FPath := TEdit.Create(Self);
-  FPath.Parent := Self;
-  FPath.SetBounds(91, 52, 451, 30);
-  FPath.AccessibleName := PathLabel.Caption;
-  FPath.Color := Theme.Surface;
-  FPath.Font.Color := Theme.Text;
-  FPath.OnKeyDown := @PathKey;
-  PathLabel.FocusControl := FPath;
-  AddPathButton := SourceButton('Add path', 550, 94, @AddPath);
-  AddPathButton.Top := 50;
-  FPathStatus := TLabel.Create(Self);
-  FPathStatus.Parent := Self;
-  FPathStatus.SetBounds(16, 83, 628, 20);
-  FPathStatus.AutoSize := False;
-  FFiles := TListBox.Create(Self);
-  FFiles.Parent := Self;
-  FFiles.SetBounds(16, 112, 628, 225);
-  FFiles.Color := Theme.Surface;
-  FFiles.Font.Color := Theme.Text;
-  FFiles.AccessibleName := 'Files to combine';
-  FFiles.AccessibleDescription := 'Documents are combined in order from top to bottom.';
-  FFiles.OnSelectionChange := @SelectionChanged;
-  AddButton(Self, 'Cancel', 16, mrCancel);
-  FCombine := AddButton(Self, 'Combine', 126, mrOk);
-  ActiveControl := FAdd;
-  UpdateButtons;
-end;
-
-procedure TCombineFilesForm.SelectionChanged(Sender: TObject; User: Boolean);
-begin
-  UpdateButtons;
-end;
-
-procedure TCombineFilesForm.UpdateButtons;
-begin
-  FRemove.Enabled := FFiles.ItemIndex >= 0;
-  FEarlier.Enabled := FFiles.ItemIndex > 0;
-  FLater.Enabled := FRemove.Enabled and (FFiles.ItemIndex < FFiles.Count - 1);
-  FCombine.Enabled := FFiles.Count >= 2;
-end;
-
-procedure TCombineFilesForm.AddFiles(Sender: TObject);
-var
-  Files: TStringArray;
-  Path: string;
-begin
-  if not FPick(True, Files) then Exit;
-  for Path in Files do FFiles.Items.Add(Path);
-  FFiles.ItemIndex := FFiles.Count - 1;
-  FPathStatus.Caption := '';
-  UpdateButtons;
-end;
-
-procedure TCombineFilesForm.AddPath(Sender: TObject);
-var
-  Path: string;
-begin
-  Path := Trim(FPath.Text);
-  if (Length(Path) >= 2) and (Path[1] = '"') and (Path[Length(Path)] = '"') then
-    Path := Copy(Path, 2, Length(Path) - 2);
-  try
-    if Path = '' then raise EPdf.Create('Enter the path of an existing document.');
-    Path := AbsolutePath(Path);
-    if not FileExists(Path) then raise EPdf.Create('The file at that path could not be found.');
-    FFiles.ItemIndex := FFiles.Items.Add(Path);
-    FPath.Clear;
-    FPathStatus.Caption := '';
-    UpdateButtons;
-  except
-    on E: EPdf do FPathStatus.Caption := E.Message;
-  end;
-  FPath.SetFocus;
-end;
-
-procedure TCombineFilesForm.PathKey(Sender: TObject; var Key: Word; Shift: TShiftState);
-begin
-  if Key <> VK_RETURN then Exit;
-  Key := 0;
-  AddPath(Sender);
-end;
-
-procedure TCombineFilesForm.MoveFile(Sender: TObject);
-var
-  Index, Destination: Integer;
-begin
-  Index := FFiles.ItemIndex;
-  Destination := Index + TButton(Sender).Tag;
-  if (Index < 0) or (Destination < 0) or (Destination >= FFiles.Count) then Exit;
-  FFiles.Items.Exchange(Index, Destination);
-  FFiles.ItemIndex := Destination;
-  UpdateButtons;
-end;
-
-procedure TCombineFilesForm.RemoveFile(Sender: TObject);
-var
-  Index: Integer;
-begin
-  Index := FFiles.ItemIndex;
-  if Index < 0 then Exit;
-  FFiles.Items.Delete(Index);
-  FFiles.ItemIndex := Min(Index, FFiles.Count - 1);
-  UpdateButtons;
-end;
-
-function CombineFilesDialog(Owner: TForm; const Theme: TChromeTheme; PickFiles: TPickSourceFiles;
-  out Files: TStringArray): Boolean;
-var
-  Dialog: TCombineFilesForm;
-  I: Integer;
-begin
-  Files := nil;
-  Dialog := TCombineFilesForm.CreateCombine(Owner, Theme, PickFiles);
-  try
-    Result := (Dialog.ShowModal = mrOk) and (Dialog.FFiles.Count >= 2);
-    if Result then
-    begin
-      SetLength(Files, Dialog.FFiles.Count);
-      for I := 0 to High(Files) do Files[I] := Dialog.FFiles.Items[I];
-    end;
-  finally
-    Dialog.Free;
-  end;
 end;
 
 procedure AddLabel(Owner: TComponent; Parent: TWinControl; const Text: string;

@@ -104,6 +104,7 @@ var
   Captions: array[0..7] of string;
 begin
   inherited Create(AOwner);
+  if AOwner is TWinControl then Parent := TWinControl(AOwner);
   BorderStyle := bsNone;
   HorzScrollBar.Visible := False;
   VertScrollBar.Tracking := True;

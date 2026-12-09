@@ -7,7 +7,7 @@ interface
 uses Classes, SysUtils, Types, Controls, Graphics, Forms, StdCtrls, ExtCtrls,
   ComCtrls, Dialogs, Menus, ActnList, LCLType, LMessages, fpjson, pcbase, pcdocument, pcsession,
   pccommands, pccontrol, pcview, pcgrid, pcdialogs, pcsettings, pcedits, pcchrome, pcbookmarktree, pcreviewpanel, pcfind,
-  pctoolbaredit, pcworkbenchstate, pcfillpanel, pcinlineedit, pceditpanel;
+  pctoolbaredit, pcworkbenchstate, pcfillpanel, pcinlineedit, pceditpanel, pccombineview;
 
 type
   TDesktopAction = (daOpen, daNew, daSave, daSaveAs, daClose, daReopen, daReveal,
@@ -92,10 +92,11 @@ type
     FLayoutMenu, FPageMenu, FArtworkMenu, FReviewMenu: TPopupMenu;
     FHeader, FBar, FFindBar, FReplaceBar, FOrganizerBar, FBody, FContentArea, FTools, FInspector: TPanel;
     FStatusBand, FInspectorRail, FInspectorPages, FInspectorHeader, FRailNavigation, FRailContent: TPanel;
-    FRailScroll: TDarkScrollContainer;
+    FRailScroll: TScrollBox;
     FRailWheelRemainder: Integer;
     FReader, FFormBand, FCommandsTray, FBarSeparator, FHome, FHomeGreeting, FStartCard, FHomeCard,
       FRecentPanel, FRecentHeader: TPanel;
+    FCombineView: TCombineView;
     FQuickTools: TQuickToolbar;
     FInlineText: TInlineTextEditor;
     FInlineTextSessionId: string;
@@ -144,7 +145,8 @@ type
     FFindCachedPages: Integer;
     FFindInputAt, FFindStartedAt, FFindFirstAt: QWord;
     FFindFollowing, FFindPending: Boolean;
-    FInitialized, FChanging, FNeedsInspector, FDark, FOrganizing, FReading: Boolean;
+    FInitialized, FChanging, FNeedsInspector, FDark, FOrganizing, FReading, FCombining: Boolean;
+    FCombinePrior: TPdfSession;
     FScreenMode: TDesktopScreenMode;
     FPresentationFill: Boolean;
     FToolBeforePresentation: string;
@@ -155,6 +157,8 @@ type
     procedure BuildActions;
     procedure BuildLayout;
     procedure SetTheme;
+    procedure EnsureCombineView;
+    procedure EnsureToolPanels;
     procedure ChangeVisibility;
     procedure ResizeCommands(Sender: TObject);
     procedure ApplyPanelDocking;
@@ -211,6 +215,12 @@ type
     procedure OpenRecent(Sender: TObject);
     procedure RecordRecent(const Path: string);
     procedure DropFiles(Sender: TObject; const FileNames: array of string);
+    procedure ShowCombineWorkspace;
+    procedure CloseCombineWorkspace(Sender: TObject);
+    procedure CombineOpenDocuments(Sender: TObject);
+    function CombinePassword(Sender: TObject; const FileName, Problem: string;
+      out Password: string): Boolean;
+    procedure CombineResult(Sender: TObject; const Data: TBytes; const ACaption: string);
     procedure RunAction(Sender: TObject);
     procedure DispatchAction(CommandAction: TDesktopAction);
     function Command(const ToolName: string; Values: TJSONObject): TJSONData;
@@ -291,7 +301,6 @@ type
     function PageJson(const Pages: TIntArray): TJSONArray;
     procedure RotateSelection(Degrees: Integer);
     procedure MutatePages(CommandAction: TDesktopAction);
-    procedure Combine;
     procedure CompareFiles;
     procedure Extract;
     procedure Split;
@@ -612,8 +621,6 @@ begin
   ApplyPanelDocking;
   FitNavigationRail(Self);
   SetTheme;
-  ChangeVisibility;
-  UpdateCommands;
   OnCloseQuery := @QueryClose;
 end;
 
@@ -631,6 +638,7 @@ begin
   FFillDraft.Free;
   FreeAndNil(FInlineText);
   FreeAndNil(FEditPanel);
+  FreeAndNil(FCombineView);
   FreeAndNil(FViewer);
   FreeAndNil(FGrid);
   FreeAndNil(FThumbs);
@@ -652,9 +660,34 @@ begin
   if (BorderStyle = bsSizeable) and not SystemTitleBar then Params.Style := Params.Style and not WS_CAPTION;
 end;
 
+procedure TMainWindow.EnsureCombineView;
+begin
+  if FCombineView <> nil then Exit;
+  FCombineView := TCombineView.Create(Self);
+  FCombineView.Parent := FContentArea;
+  FCombineView.Align := alClient;
+  FCombineView.Visible := False;
+  FCombineView.OnPickFiles := @PickFile;
+  FCombineView.OnPassword := @CombinePassword;
+  FCombineView.OnResult := @CombineResult;
+  FCombineView.OnOpenDocuments := @CombineOpenDocuments;
+  FCombineView.OnClose := @CloseCombineWorkspace;
+  FCombineView.UseTheme(FTheme, FDark);
+end;
+
+procedure TMainWindow.EnsureToolPanels;
+begin
+  PopulateTools;
+end;
+
 procedure TMainWindow.CreateWnd;
 begin
   inherited CreateWnd;
+  EnsureToolPanels;
+  EnsureCombineView;
+  ResizeCommands(FBar);
+  ResizeHomeStart(FStartCard);
+  ResizeHomeTools(FHomeCard);
   if not SystemTitleBar then IntegrateCaption(Self);
   if FFindWorker <> nil then FFindWorker.NotifyWindow(Handle);
   if FControl <> nil then FControl.NotifyWindow(Handle);
@@ -1038,22 +1071,9 @@ begin
     FToolList.OnDrawItem := @PaintTool;
     FToolList.OnMouseUp := @ToolMouseUp;
     FToolList.OnKeyDown := @PageKey;
-    FFillPanel := TFillSignPanel.Create(Self);
-    FFillPanel.Parent := FTools;
-    SafeAccessibleName(FFillPanel, 'Fill & Sign');
-    FFillPanel.Align := alClient;
-    FFillPanel.Visible := False;
-    FFillPanel.OnTool := @FillToolChosen;
-    FFillPanel.OnItem := @FillItemCommand;
-    FFillPanel.LoadDefaults(FSettings.Data);
+    FFillPanel := nil;
+    FEditPanel := nil;
     FFillVersion := -1;
-    FEditPanel := TEditPdfPanel.Create(Self);
-    FEditPanel.Parent := FTools;
-    SafeAccessibleName(FEditPanel, 'Edit PDF');
-    FEditPanel.Align := alClient;
-    FEditPanel.Visible := False;
-    FEditPanel.OnCommand := @EditPanelCommand;
-    PopulateTools;
 
     FToolsSplit := TSplitter.Create(Self);
     FToolsSplit.Parent := FBody;
@@ -1065,7 +1085,7 @@ begin
 
     FInspectorRail := AddPanel(Self, FBody, alRight, 52);
     FInspectorRail.Left := FBody.Width;
-    FRailScroll := TDarkScrollContainer.Create(Self);
+    FRailScroll := TScrollBox.Create(Self);
     FRailScroll.Parent := FInspectorRail;
     FRailScroll.Align := alClient;
     FRailScroll.BorderStyle := bsNone;
@@ -1402,9 +1422,6 @@ begin
   finally
     EnableAlign;
   end;
-  ResizeCommands(FBar);
-  ResizeHomeStart(FStartCard);
-  ResizeHomeTools(FHomeCard);
 end;
 
 procedure TMainWindow.RememberPanelWidth(Sender: TObject);
@@ -1494,7 +1511,8 @@ begin
     Inc(WidthAtDpi, Win32Int.GetSystemMetricsForDpi(SM_CXVSCROLL, PixelsPerInch));
   FInspectorRail.Width := WidthAtDpi;
   FRailContent.Height := Max(FInspectorRail.ClientHeight, MinimumHeight);
-  FRailScroll.UpdateScrollbars;
+  FRailScroll.VertScrollBar.Position := EnsureRange(FRailScroll.VertScrollBar.Position,
+    0, Max(0, FRailScroll.VertScrollBar.Range - FRailScroll.VertScrollBar.Page));
 end;
 
 procedure TMainWindow.RevealRailControl(Sender: TObject);
@@ -1508,7 +1526,7 @@ var
   Steps: Integer;
 begin
   Handled := True;
-  if not FRailScroll.VertScrollBar.IsScrollBarVisible then
+  if not FRailScroll.VertScrollBar.Visible then
   begin
     FRailWheelRemainder := 0;
     Exit;
@@ -1982,7 +2000,6 @@ begin
     FHomeCards[I].GlyphTone := ToolTone(HomeCards[I], FDark);
   FToolsSplit.Color := FTheme.Border;
   FInspectorSplit.Color := FTheme.Border;
-  FRailScroll.UseTheme(FTheme);
   SetNativeTheme(FRailScroll, FDark);
   FBookmarkTree.UseTheme(FTheme);
   FTabs.UseTheme(FTheme);
@@ -1994,9 +2011,10 @@ begin
   SetNativeTheme(FViewer, FDark);
   SetTitleTheme(Self, FDark);
   FQuickTools.ApplyTheme(FTheme);
-  FFillPanel.ApplyTheme(FTheme);
+  if FFillPanel <> nil then FFillPanel.ApplyTheme(FTheme);
   FInlineText.UseTheme(FTheme);
-  FEditPanel.ApplyTheme(FTheme);
+  if FEditPanel <> nil then FEditPanel.ApplyTheme(FTheme);
+  if FCombineView <> nil then FCombineView.UseTheme(FTheme, FDark);
   TChromeFrame(FHomeCard).UseFrame(FTheme.Workspace, FTheme.Border);
   TChromeFrame(FStartCard).UseFrame(FTheme.Workspace, FTheme.Border);
   Invalidate;
@@ -2016,24 +2034,26 @@ begin
     FHeader.Visible := ShowChrome;
     for I := 0 to High(FCaptionButtons) do
       FCaptionButtons[I].Visible := (FScreenMode = smWindowed) and not SystemTitleBar;
-    FTools.Visible := FToolsShown and ShowChrome;
+    FTools.Visible := FToolsShown and ShowChrome and not FCombining;
     FToolsSplit.Visible := FTools.Visible;
-    FInspector.Visible := HasDocument and FInspectorShown and ShowChrome;
+    FInspector.Visible := HasDocument and FInspectorShown and ShowChrome and not FCombining;
     FInspectorSplit.Visible := FInspector.Visible;
-    FInspectorRail.Visible := HasDocument and ShowChrome;
+    FInspectorRail.Visible := HasDocument and ShowChrome and not FCombining;
+    if FCombineView <> nil then FCombineView.Visible := FCombining and ShowChrome;
     FBar.Visible := ShowChrome;
     FStatusBand.Visible := ((FLastError <> '') or (FStatusUntil > GetTickCount64) or
       (FViewer.Mode = 'fill-sign') or (FViewer.Mode = 'print area')) and ShowChrome;
     FFindBar.Visible := HasDocument and FFindShown;
     FReplaceBar.Visible := FFindBar.Visible and FReplaceShown and AllowAction(daFindReplace);
     UpdateReplaceButtons;
-    FOrganizerBar.Visible := HasDocument and FOrganizing and ShowChrome;
+    FOrganizerBar.Visible := HasDocument and FOrganizing and ShowChrome and not FCombining;
     FGrid.Visible := FOrganizerBar.Visible;
-    FViewer.Visible := HasDocument and not FGrid.Visible;
-    FFormBand.Visible := HasDocument and not FOrganizing and ShowChrome and (FView <> nil) and
+    FViewer.Visible := HasDocument and not FGrid.Visible and not FCombining;
+    FFormBand.Visible := HasDocument and not FOrganizing and ShowChrome and not FCombining and (FView <> nil) and
       ((FView.FormCount > 0) or FSecurityButton.Visible) and not FView.FormNoticeDismissed;
-    FHome.Visible := not HasDocument;
-    FQuickTools.Visible := HasDocument and not FOrganizing and ShowChrome and (FScreenMode = smWindowed);
+    FHome.Visible := not HasDocument and not FCombining;
+    if FCombining and (FCombineView <> nil) then FCombineView.BringToFront;
+    FQuickTools.Visible := HasDocument and not FOrganizing and ShowChrome and not FCombining and (FScreenMode = smWindowed);
     if FQuickTools.Visible then
     begin
       LayoutToolbar(Self);
@@ -2103,6 +2123,11 @@ end;
 
 procedure TMainWindow.ShowHome(Sender: TObject);
 begin
+  if FCombining then
+  begin
+    CloseCombineWorkspace(Self);
+    Exit;
+  end;
   FWorkspace.Active := nil;
   FOrganizing := False;
   SyncView;
@@ -2326,6 +2351,7 @@ var
   Mode: TToolMode;
   I, Count: Integer;
   S: TPdfSession;
+  FillVisible, EditVisible: Boolean;
   procedure Add(const Actions: array of TDesktopAction);
   var
     A: TDesktopAction;
@@ -2341,10 +2367,20 @@ begin
     FToolsTitle.Caption := ToolLabel(TDesktopAction(FToolGroup), tmAll);
   end
   else FToolsTitle.Left := 16;
-  FFillPanel.Visible := FToolGroup = Ord(daTypedSignature);
-  FEditPanel.Visible := FToolGroup = Ord(daEditContent);
-  FToolList.Visible := not FFillPanel.Visible and not FEditPanel.Visible;
-  if FEditPanel.Visible then
+  FillVisible := False;
+  if FFillPanel <> nil then
+  begin
+    FillVisible := FToolGroup = Ord(daTypedSignature);
+    FFillPanel.Visible := FillVisible;
+  end;
+  EditVisible := False;
+  if FEditPanel <> nil then
+  begin
+    EditVisible := FToolGroup = Ord(daEditContent);
+    FEditPanel.Visible := EditVisible;
+  end;
+  FToolList.Visible := not FillVisible and not EditVisible;
+  if (FEditPanel <> nil) and FEditPanel.Visible then
   begin
     S := ActiveSession;
     FEditPanel.SetAvailability(S <> nil, (S <> nil) and (pcModify in S.Doc.Access.Allowed),
@@ -2535,12 +2571,75 @@ procedure TMainWindow.DropFiles(Sender: TObject; const FileNames: array of strin
 var
   FileName: string;
 begin
+  if FCombining then
+  begin
+    FCombineView.AddDropped(FileNames);
+    Exit;
+  end;
   for FileName in FileNames do
     try
       OpenPath(FileName, FDefaultLayout);
     except
       on E: Exception do ViewerError(Self, E.Message);
     end;
+end;
+
+procedure TMainWindow.ShowCombineWorkspace;
+begin
+  if not FCombining then
+  begin
+    FCombinePrior := ActiveSession;
+    FCombining := True;
+    ChangeVisibility;
+    UpdateCommands;
+  end
+  else
+  begin
+    ChangeVisibility;
+    FCombineView.BringToFront;
+  end;
+  if FCombineView.CanFocus then FCombineView.SetFocus;
+end;
+
+procedure TMainWindow.CloseCombineWorkspace(Sender: TObject);
+begin
+  FCombining := False;
+  FCombineView.Clear;
+  if FCombinePrior <> nil then FWorkspace.Active := FCombinePrior;
+  FCombinePrior := nil;
+  SyncView;
+end;
+
+procedure TMainWindow.CombineOpenDocuments(Sender: TObject);
+var
+  I: Integer;
+  V: TDocumentView;
+  DocName: string;
+begin
+  for I := 0 to FViews.Count - 1 do
+  begin
+    V := ViewAt(I);
+    DocName := V.Session.Title;
+    if not EndsText('.pdf', LowerCase(DocName)) then DocName := DocName + '.pdf';
+    FCombineView.AddOpenDocument(DocName, V.Session.Path, V.Session.Doc.Bytes,
+      V.Session.Doc.Password, IfThen(V.Session.Dirty, 'Includes unsaved changes', ''));
+  end;
+end;
+
+function TMainWindow.CombinePassword(Sender: TObject; const FileName, Problem: string;
+  out Password: string): Boolean;
+begin
+  Result := PasswordDialog(Self, 'Unlock ' + FileName, Password);
+end;
+
+procedure TMainWindow.CombineResult(Sender: TObject; const Data: TBytes; const ACaption: string);
+begin
+  FCombineView.Clear;
+  FCombining := False;
+  FCombinePrior := nil;
+  FWorkspace.Add(Data, '', '', ACaption);
+  SyncView;
+  UpdateStatus('Combined files. The new PDF is unsaved.');
 end;
 
 function TMainWindow.ActiveSession: TPdfSession;
@@ -4198,48 +4297,6 @@ begin
   end;
 end;
 
-procedure TMainWindow.Combine;
-var
-  Files: TStringArray;
-  Path, Password, DocumentTitle: string;
-  Bytes: TBytes;
-  Paths, Passwords: TJSONArray;
-  Doc: TPdfDocument;
-begin
-  if not CombineFilesDialog(Self, FTheme, @PickFile, Files) then Exit;
-  Paths := TJSONArray.Create;
-  Passwords := TJSONArray.Create;
-  try
-    for Path in Files do
-    begin
-      Password := '';
-      if not IsConvertibleSource(Path) then
-        repeat
-          try
-            Doc := TPdfDocument.Create(ReadBytes(Path), Password);
-            Doc.Free;
-            Break;
-          except
-            on E: EPdfPassword do
-              if not PasswordDialog(Self, 'Unlock ' + ExtractFileName(Path), Password) then Exit;
-          end;
-        until False;
-      Paths.Add(Path);
-      Passwords.Add(Password);
-    end;
-    if OpenWithProgress(Self, 'Combine files', 'Combining documents…', 'doc_combine',
-      TJSONObject.Create(['paths', Paths.Clone, 'passwords', Passwords.Clone]), FTheme, Bytes, DocumentTitle) then
-    begin
-      FWorkspace.Add(Bytes, '', '', DocumentTitle);
-      SyncView;
-      UpdateStatus('Combined ' + IntToStr(Length(Files)) + ' files');
-    end;
-  finally
-    Paths.Free;
-    Passwords.Free;
-  end;
-end;
-
 procedure TMainWindow.Extract;
 const
   NewTab = 'Open selected pages in a new tab';
@@ -4955,7 +5012,7 @@ begin
     daRotatePages, daDeletePages, daMoveEarlier, daMoveLater, daInsertBlank, daInsertPdf, daPageLabel,
     daReversePages, daDuplicatePages, daReplacePages, daNumberPages:
       MutatePages(CommandAction);
-    daCombine: Combine;
+    daCombine: ShowCombineWorkspace;
     daCompare: CompareFiles;
     daExtract: Extract;
     daSplit: Split;

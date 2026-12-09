@@ -25,7 +25,7 @@ type
     FCommands: TToolbarCommands;
     FFixed, FPinned: TIntArray;
     FSlots, FFixedSlots: array of TChromeButton;
-    FScroll: TDarkScrollContainer;
+    FScroll: TScrollBox;
     FGear: TChromeButton;
     FEditor: TChromeFrame;
     FSearch: TEdit;
@@ -205,7 +205,7 @@ begin
   FGear.ShowHint := True;
   FSelectedId := -1;
   FGear.OnClick := @ToggleEditor;
-  FScroll := TDarkScrollContainer.Create(Self);
+  FScroll := TScrollBox.Create(Self);
   FScroll.Parent := Self;
   FScroll.Align := alClient;
   FScroll.BorderStyle := bsNone;

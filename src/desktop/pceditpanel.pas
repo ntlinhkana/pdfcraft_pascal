@@ -59,6 +59,7 @@ var
   I: Integer;
 begin
   inherited Create(AOwner);
+  if AOwner is TWinControl then Parent := TWinControl(AOwner);
   BorderStyle := bsNone;
   HorzScrollBar.Visible := False;
   VertScrollBar.Tracking := True;
